@@ -17,6 +17,11 @@ key    = ["sender", "recipient"]  # their home nodes keep it first
 parity = 1                        # one extra copy per home: survives a lost node
 spread = "all"                    # later, in the background, every node
 
+[tables.attachment]
+type   = "roaming"
+key    = "recipient"
+parity = 1                        # large files: two nodes only, never spread
+
 [tables.prekey]
 type = "roaming"
 key  = "device"                   # DELETE ... RETURNING hands a key out once

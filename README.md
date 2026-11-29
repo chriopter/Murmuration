@@ -36,37 +36,49 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ## Examples
 
+<table>
+<tr><td>👤&nbsp;<b>User creation</b></td><td>Names must be unique, so the write goes through the leader; it answers at once if the name is taken.<details><summary>toml</summary><pre>[tables.account]
+type = &quot;synchronized&quot;</pre></details></td></tr>
+<tr><td>✉️&nbsp;<b>Message delivery</b></td><td>A message goes at once to the nodes where its sender and recipient live; later, when nothing is waiting, to all nodes. The recipient reads it, confirms it, then deletes it.<details><summary>toml</summary><pre>[tables.message]
+type   = &quot;roaming&quot;
+key    = [&quot;sender&quot;, &quot;recipient&quot;]  # their home nodes keep it first
+parity = 1                        # one extra copy: survives a lost node
+spread = &quot;all&quot;                    # later, in the background, every node</pre></details></td></tr>
+<tr><td>📎&nbsp;<b>Distributing attachments</b></td><td>A photo follows its row through the sync service. Large files stay on the recipient's nodes only and never spread, to save space.<details><summary>toml</summary><pre>[tables.attachment]
+type   = &quot;roaming&quot;
+key    = &quot;recipient&quot;
+parity = 1                        # two nodes keep the file</pre></details></td></tr>
+<tr><td>🔑&nbsp;<b>Handing out one-time keys</b></td><td>Keys live on their owner's nodes; <code>DELETE … RETURNING</code> gives each key to exactly one caller.<details><summary>toml</summary><pre>[tables.prekey]
+type = &quot;roaming&quot;
+key  = &quot;device&quot;</pre></details></td></tr>
+<tr><td>📢&nbsp;<b>Announcements</b></td><td>A copy on every node at once.<details><summary>toml</summary><pre>[tables.announcement]
+type   = &quot;roaming&quot;
+parity = &quot;all&quot;</pre></details></td></tr>
+<tr><td>🗄️&nbsp;<b>Audit log</b></td><td>Kept on two fixed nodes.<details><summary>toml</summary><pre>[tables.audit]
+type    = &quot;roaming&quot;
+holders = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></details></td></tr>
+<tr><td>📊&nbsp;<b>Statistics</b></td><td>Stay on their node; also the default for tables not listed.<details><summary>toml</summary><pre>[tables.stat]
+type = &quot;local&quot;</pre></details></td></tr>
+</table>
+
 One config file per node; only `[node]` differs. Every option is in [murmuration.example.toml](murmuration.example.toml).
 
-<table>
-<tr><td>🖥️&nbsp;<b>A node</b></td><td>its name, the address of its sync service, its data folder and key. Five of the closest nodes elect the leader.<details><summary>toml</summary><pre>[node]
-id       = &quot;fsn-1&quot;                # unique name in the mesh
-listen   = &quot;0.0.0.0:7400&quot;         # address of the sync service
-data_dir = &quot;/var/lib/murmuration&quot; # one SQLite file per table type
-key      = &quot;node.key&quot;             # own key, created on first start
+<details>
+<summary>Node setup</summary>
+
+```toml
+[node]
+id       = "fsn-1"                # unique name in the mesh
+listen   = "0.0.0.0:7400"         # address of the sync service
+data_dir = "/var/lib/murmuration" # one SQLite file per table type
+key      = "node.key"             # own key, created on first start
 
 [cluster]
 voters = 5                        # the closest nodes elect the leader
-seeds  = [&quot;fsn-1.example.net:7400&quot;, &quot;hel-1.example.net:7400&quot;]  # first contact at start</pre></details></td></tr>
-<tr><td>👑&nbsp;<b>User names</b></td><td>must be unique, so every write goes through the leader; the same for profiles that change.<details><summary>toml</summary><pre>[tables.account]
-type = &quot;synchronized&quot;</pre></details></td></tr>
-<tr><td>✉️&nbsp;<b>A message</b></td><td>goes at once to the nodes where its sender and its recipient live, and later, when nothing is waiting, to all nodes.<details><summary>toml</summary><pre>[tables.message]
-type   = &quot;roaming&quot;
-key    = [&quot;sender&quot;, &quot;recipient&quot;]  # their home nodes keep it first
-parity = 1                        # one extra copy per home: survives a lost node
-spread = &quot;all&quot;                    # later, in the background, every node</pre></details></td></tr>
-<tr><td>🔑&nbsp;<b>One-time keys</b></td><td>live on the owner's nodes; <code>DELETE … RETURNING</code> hands each key to exactly one caller.<details><summary>toml</summary><pre>[tables.prekey]
-type = &quot;roaming&quot;
-key  = &quot;device&quot;</pre></details></td></tr>
-<tr><td>📢&nbsp;<b>An announcement</b></td><td>a copy on every node at once.<details><summary>toml</summary><pre>[tables.announcement]
-type   = &quot;roaming&quot;
-parity = &quot;all&quot;</pre></details></td></tr>
-<tr><td>🗄️&nbsp;<b>An audit log</b></td><td>kept on two fixed nodes.<details><summary>toml</summary><pre>[tables.audit]
-type    = &quot;roaming&quot;
-holders = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></details></td></tr>
-<tr><td>🏠&nbsp;<b>Statistics</b></td><td>stay on their node; also the default for tables not listed.<details><summary>toml</summary><pre>[tables.stat]
-type = &quot;local&quot;</pre></details></td></tr>
-</table>
+seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+```
+
+</details>
 
 ## Under the hood
 
