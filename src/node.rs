@@ -36,6 +36,7 @@ use tokio::{
 };
 mod rpc;
 
+const POINT_PROBES: usize = 8;
 const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
 const REPAIR_BATCH_SIZE: usize = 128;
 const ELECTION_MIN_MS: u64 = 2000;
@@ -61,7 +62,7 @@ struct Inner {
     cfg: Config,
     peer: crate::Peer,
     bootstrap: bool,
-    sql_lock: Arc<tokio::sync::Mutex<()>>,
+    sql_lock: tokio::sync::Mutex<()>,
     membership_lock: tokio::sync::Mutex<()>,
     links: Links,
     raft: Group,
@@ -86,9 +87,31 @@ impl Node {
     }
     async fn launch(cfg: Config, socket: TcpListener, token: Option<&str>) -> Result<Self> {
         cfg.validate()?;
-        let dir = &cfg.node.data_dir;
-        std::fs::create_dir_all(dir)?;
-        let identity = Arc::new(crate::auth::Identity::open(&dir.join(&cfg.node.key))?);
+        let dir = cfg.node.data_dir.clone();
+        let key_path = dir.join(&cfg.node.key);
+        let tables = cfg.tables.clone();
+        let (identity, store, target) = tokio::task::spawn_blocking(move || -> Result<_> {
+            std::fs::create_dir_all(&dir)?;
+            let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
+            let app_path = dir.join("app.db");
+            let app = Connection::open(&app_path).map_err(err)?;
+            let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
+            let store = Store::init_at(app_path, meta, app)?;
+            let target = Target::open(dir.clone(), &tables, store.events().clone())?;
+            Connection::open(dir.join("local.db"))
+                .map_err(err)?
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA wal_autocheckpoint=16384;
+                 PRAGMA busy_timeout=5000;",
+                )
+                .map_err(err)?;
+            attached(&dir)?;
+            Ok((identity, store, target))
+        })
+        .await
+        .map_err(err)??;
         let key = identity.key();
         let mut addr = socket.local_addr()?;
         if addr.ip().is_unspecified() {
@@ -112,17 +135,6 @@ impl Node {
             addr,
             key,
         };
-        migrate_database(dir, "coordinated.db", "synchronized.db")?;
-        migrate_database(dir, "roaming.db", "stray.db")?;
-        migrate_database(dir, "partitioned.db", "stray.db")?;
-        migrate_database(dir, "targeted.db", "stray.db")?;
-        let app_path = dir.join("app.db");
-        let c = Connection::open(dir.join("synchronized.db")).map_err(err)?;
-        let store = Store::init_at(
-            Some(app_path.clone()),
-            c,
-            Connection::open(&app_path).map_err(err)?,
-        )?;
         let saved = store.roster();
         let restarting = !saved.peers.is_empty() && token.is_none();
         if restarting && saved.removed.contains(&peer.key) {
@@ -142,8 +154,8 @@ impl Node {
                 if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
                     return Err(err("invite belongs to an unknown leader"));
                 }
-                let (r, index) = Link::new(&leader, &identity)?
-                    .call("join", &(peer.clone(), secret))
+                let (r, index) = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?
+                    .call("join", &(peer.clone(), identity.sign(&peer)?))
                     .await?;
                 tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
                 (r, Some(index))
@@ -152,7 +164,10 @@ impl Node {
                 r.peers.insert(peer.id, peer.clone());
                 (r, None)
             };
-            store.seed(roster, through)?;
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.seed(roster, through))
+                .await
+                .map_err(err)??;
         }
         let roster = store.roster();
         if !roster.peers.get(&peer.id).is_some_and(|member| {
@@ -164,35 +179,21 @@ impl Node {
         }
         let bootstrap = roster.peers.len() == 1;
         let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone())?);
-        let seen: SeenMap = Arc::new(Mutex::new(
-            roster
+        let seen: SeenMap = Arc::new(Mutex::new(crate::mesh::Contacts {
+            peers: roster
                 .peers
                 .keys()
-                .map(|&id| (id, (Instant::now(), Duration::MAX)))
+                .map(|&id| (id, crate::mesh::Contact::Seen(Instant::now())))
                 .collect(),
-        ));
+            changed: Default::default(),
+        }));
         let links = Links {
             store: store.clone(),
             identity,
             cache: Default::default(),
             seen,
-            seen_gen: Default::default(),
             rpc_count: Default::default(),
         };
-        let target = Target::open(dir.clone(), &cfg.tables, store.events().clone())?;
-        // Ensure local.db runs in WAL mode with synchronous=NORMAL.
-        {
-            let local = Connection::open(dir.join("local.db")).map_err(err)?;
-            local
-                .execute_batch(
-                    "PRAGMA journal_mode=WAL;
-                     PRAGMA synchronous=NORMAL;
-                     PRAGMA wal_autocheckpoint=16384;
-                     PRAGMA busy_timeout=5000;",
-                )
-                .map_err(err)?;
-        }
-        attached(dir)?;
         let settings = openraft::Config {
             cluster_name: "murmur".into(),
             heartbeat_interval: HEARTBEAT_TICK.as_millis() as u64,
@@ -226,7 +227,7 @@ impl Node {
             stop,
             tasks: Mutex::new(vec![]),
         }));
-        // Snapshot and attachment requests can exceed tonic's default 4 MiB limit.
+        // Snapshot and file requests can exceed tonic's default 4 MiB limit.
         let service = MeshServer::new(n.clone()).max_decoding_message_size(u32::MAX as usize);
         let server = tokio::spawn(async move {
             if let Err(e) = tonic::transport::Server::builder()
@@ -299,18 +300,13 @@ impl Node {
     /// Receive committed row arrivals and removals on this node. On
     /// broadcast::error::RecvError::Lagged, re-query the table to recover missed changes.
     pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
-        if matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
-            let _target = self.0.target.lock().unwrap();
-            self.0.links.store.events().subscribe(table)
-        } else {
-            self.0.links.store.subscribe(table)
-        }
+        self.0.links.store.subscribe(table)
     }
     pub fn id(&self) -> u64 {
         self.0.peer.id
     }
     pub fn connection(&self) -> Result<Connection> {
-        attached(&self.0.cfg.node.data_dir)
+        sync_io(|| attached(&self.0.cfg.node.data_dir))
     }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
@@ -319,15 +315,12 @@ impl Node {
     pub fn outbound_rpc_count(&self) -> u64 {
         self.0.links.rpc_count()
     }
-    pub fn live_members(&self) -> Vec<u64> {
-        self.live()
-    }
     fn live_ttl(peer_count: usize) -> Duration {
         let remote = peer_count.saturating_sub(1) as u64;
         let cycle_ms = remote.saturating_mul(HEARTBEAT_TICK.as_millis() as u64);
         Duration::from_millis(cycle_ms.saturating_mul(2).max(4000))
     }
-    fn live(&self) -> Vec<u64> {
+    pub fn live_members(&self) -> Vec<u64> {
         self.members()
             .into_iter()
             .filter(|p| p.live)
@@ -347,31 +340,15 @@ impl Node {
                 name: p.name.clone(),
                 zone: p.zone.clone(),
                 live: p.id == self.id()
-                    || seen
-                        .get(&p.id)
-                        .is_some_and(|(last, _)| last.elapsed() < ttl),
+                    || seen.peers.get(&p.id).is_some_and(|last| last.recent(ttl)),
             })
             .collect()
     }
     fn note_inbound_peer(&self, id: u64) {
-        if id == self.id() {
-            return;
-        }
-        let existing_rtt = self
-            .0
-            .links
-            .seen
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map_or(Duration::MAX, |(_, rtt)| *rtt);
-        self.0.links.mark_seen(id, existing_rtt);
+        self.0.links.seen.lock().unwrap().touch(id);
     }
-    pub fn holders(&self, addr: &str) -> Vec<u64> {
-        self.placement(addr, &[])
-    }
-    fn placement(&self, addr: &str, aliases: &[String]) -> Vec<u64> {
-        self.placement_on(addr, aliases, self.live())
+    pub fn placement(&self, addr: &str, aliases: &[String]) -> Vec<u64> {
+        self.placement_on(addr, aliases, self.live_members())
     }
     fn ideal_holders(&self, r: &Record) -> Vec<u64> {
         let all: Vec<u64> = self.0.links.store.roster().peers.keys().copied().collect();
@@ -379,10 +356,10 @@ impl Node {
     }
     fn placement_on(&self, addr: &str, aliases: &[String], live: Vec<u64>) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
-            return live.into_iter().take(2).collect();
+            return Vec::new();
         };
         let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
-            return live.into_iter().take(2).collect();
+            return Vec::new();
         };
         let Some(rule) = parity else { return live };
         let roster = self.0.links.store.roster();
@@ -442,37 +419,59 @@ impl Node {
     pub async fn put_stray(&self, table: &str, row: Row) -> Result<()> {
         self.put_stray_source(table, row, None).await
     }
+    async fn incoming_file(&self) -> Result<(tempfile::TempPath, tokio::fs::File)> {
+        let dir = self.0.cfg.node.data_dir.join("blobs");
+        tokio::task::spawn_blocking(move || {
+            let (file, path) = tempfile::Builder::new()
+                .prefix("incoming")
+                .tempfile_in(dir)?
+                .into_parts();
+            Ok((path, tokio::fs::File::from_std(file)))
+        })
+        .await
+        .map_err(err)?
+    }
     pub async fn put_stray_reader(
         &self,
         table: &str,
         row: Row,
         mut reader: impl tokio::io::AsyncRead + Unpin,
     ) -> Result<()> {
-        if row.blob.is_some() {
-            return Err(err("two file sources"));
+        let (tmp, mut file) = self.incoming_file().await?;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+            file.write_all(&buf[..n]).await?;
         }
-        let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir)?;
-        let mut file = tokio::fs::File::from_std(tmp.reopen()?);
-        tokio::io::copy(&mut reader, &mut file).await?;
         tokio::io::AsyncWriteExt::flush(&mut file).await?;
-        self.put_stray_source(table, row, Some(tmp.path().to_owned()))
-            .await
+        self.put_stray_source(
+            table,
+            row,
+            Some((tmp.to_path_buf(), digest.finish().as_ref().to_vec())),
+        )
+        .await
     }
-    async fn put_stray_source(
+    fn addresses(
         &self,
         table: &str,
-        mut row: Row,
-        path: Option<std::path::PathBuf>,
-    ) -> Result<()> {
+        id: &str,
+        values: Option<&serde_json::Value>,
+    ) -> Result<Option<(String, Vec<String>)>> {
         let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return Err(err("expected stray table"));
         };
         let mut addresses = Vec::new();
         if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
             let roster = self.0.links.store.roster();
-            let values = serde_json::from_str::<serde_json::Value>(&row.value).ok();
+
             for column in entries {
-                let field = values.as_ref().and_then(|v| v.get(column));
+                let field = values.and_then(|v| v.get(column));
                 let fixed = roster.peers.values().any(|p| p.name == *column);
                 let value = if fixed {
                     if column == "id" || field.is_some() {
@@ -482,8 +481,11 @@ impl Node {
                     }
                     column
                 } else if column == "id" {
-                    &row.id
+                    id
                 } else {
+                    if values.is_none() {
+                        return Ok(None);
+                    }
                     field.and_then(|v| v.as_str()).ok_or_else(|| {
                         err(format!("missing string preferred_nodes column {column}"))
                     })?
@@ -491,15 +493,32 @@ impl Node {
                 addresses.push(format!("{table}\0{value}"));
             }
         } else {
-            addresses.push(format!("{table}\0{}", row.id));
+            addresses.push(format!("{table}\0{}", id));
         }
         let addr = addresses.remove(0);
         addresses.retain(|a| a != &addr);
         addresses.sort();
         addresses.dedup();
+        Ok(Some((addr, addresses)))
+    }
+    async fn put_stray_source(
+        &self,
+        table: &str,
+        mut row: Row,
+        file: Option<(std::path::PathBuf, Vec<u8>)>,
+    ) -> Result<()> {
+        let values = serde_json::from_str(&row.value).unwrap_or(serde_json::Value::Null);
+        let (addr, addresses) = self
+            .addresses(table, &row.id, Some(&values))?
+            .ok_or_else(|| err("missing row address"))?;
         row.id = format!("{table}\0{}", row.id);
+        if row.blob.is_some() {
+            return Err(err("use put_stray_reader for files"));
+        }
+        let (path, digest) = file.unzip();
         let record = Record {
             path,
+            digest,
             addr,
             aliases: addresses,
             row,
@@ -516,10 +535,6 @@ impl Node {
             candidates.retain(|id| !tried.contains(id));
             if candidates.is_empty() {
                 break;
-            }
-            {
-                let seen = self.0.links.seen.lock().unwrap();
-                candidates.sort_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt));
             }
             for id in candidates {
                 tried.insert(id);
@@ -539,75 +554,6 @@ impl Node {
         }
         Err(last_err.unwrap_or_else(|| not_connected("no valid holder")))
     }
-    async fn put_record(&self, record: &Record) -> Result<()> {
-        let dest = loop {
-            let dest = self.record_holders(record);
-            self.check_placement(&dest, record)?;
-            let mut unavailable = Vec::new();
-            for &id in &dest {
-                if id != self.id()
-                    && self
-                        .0
-                        .links
-                        .get(id)?
-                        .call::<_, BTreeMap<u64, Duration>>("ping", &())
-                        .await
-                        .is_err()
-                {
-                    unavailable.push(id);
-                }
-            }
-            if unavailable.is_empty() {
-                break dest;
-            }
-            for id in unavailable {
-                self.0.links.evict(id);
-            }
-        };
-        let mut inserted = Vec::new();
-        for id in dest {
-            let result = if id == self.id() {
-                self.insert_copy(record).await
-            } else {
-                match self.0.links.get(id) {
-                    Ok(link) => link.copy_record("insert_copy", record).await,
-                    Err(e) => Err(e),
-                }
-            };
-            match result {
-                Ok(true) => inserted.push(id),
-                Ok(false) => (),
-                Err(error) => {
-                    let tomb = Record::tomb(
-                        (record.addr.clone(), record.aliases.clone()),
-                        record.row.id.clone(),
-                    );
-                    let _ = self.copy_to(&inserted, &tomb).await;
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-    pub async fn stray_rows(&self, table: &str, key: &str) -> Result<Vec<Row>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
-            return Err(err("expected stray table"));
-        }
-        self.rows(&format!("{table}\0{key}"))
-            .await?
-            .into_iter()
-            .map(unqualify_row)
-            .collect()
-    }
-    pub async fn delete_stray_returning(&self, table: &str, key: &str) -> Result<Option<Row>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
-            return Err(err("expected stray table"));
-        }
-        self.delete_returning(&format!("{table}\0{key}"))
-            .await?
-            .map(unqualify_row)
-            .transpose()
-    }
     pub async fn delete_stray(&self, table: &str, id: &str) -> Result<()> {
         self.delete_stray_on(table, id, &[]).await
     }
@@ -625,82 +571,51 @@ impl Node {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
-        self.0
-            .target
-            .lock()
-            .unwrap()
-            .discard(&format!("{table}\0{id}"), None, true)
+        sync_io(|| {
+            self.0
+                .target
+                .lock()
+                .unwrap()
+                .discard(&format!("{table}\0{id}"), None, true)
+        })
     }
     async fn heartbeat(&self) {
         let mut timer = tokio::time::interval(HEARTBEAT_TICK);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut probed: BTreeSet<u64> = BTreeSet::new();
-        let mut cursor = 0usize;
+        let mut cursor = 0;
         loop {
             timer.tick().await;
             let roster = self.0.links.store.roster();
-            let remotes: Vec<u64> = roster
+            let peers: Vec<_> = roster
                 .peers
                 .keys()
                 .copied()
-                .filter(|&id| id != self.id())
+                .filter(|p| *p != self.id())
                 .collect();
-            probed.retain(|id| roster.peers.contains_key(id));
-            if remotes.is_empty() {
-                continue;
-            }
-            // Probe newly admitted peers promptly (up to 4 per tick) so they become live quickly.
-            let mut batch: Vec<u64> = remotes
-                .iter()
-                .copied()
-                .filter(|id| !probed.contains(id))
-                .take(4)
-                .collect();
-            for &id in &batch {
-                probed.insert(id);
-            }
-            // Otherwise probe at most 1 peer per tick in round-robin order (<= 2 RPCs/s per node),
-            // skipping peers already seen recently via Raft heartbeats or normal traffic.
-            if batch.is_empty() {
-                let fresh_window = Duration::from_millis(
-                    ((remotes.len() as u64) * (HEARTBEAT_TICK.as_millis() as u64) / 2).max(1000),
-                );
-                let len = remotes.len();
+            let fresh = Self::live_ttl(roster.peers.len()) / 2;
+            let batch = {
                 let seen = self.0.links.seen.lock().unwrap();
-                for offset in 0..len {
-                    let idx = (cursor + offset) % len;
-                    let id = remotes[idx];
-                    let is_fresh = seen
-                        .get(&id)
-                        .is_some_and(|(last, _)| last.elapsed() < fresh_window);
-                    if !is_fresh {
-                        batch.push(id);
-                        cursor = (idx + 1) % len;
-                        break;
-                    }
-                }
-                if batch.is_empty() {
-                    cursor = (cursor + 1) % len;
-                }
+                peers
+                    .iter()
+                    .cycle()
+                    .skip(cursor)
+                    .take(peers.len())
+                    .filter(|p| seen.peers.get(p).is_none_or(|t| !t.recent(fresh)))
+                    .take(4)
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            if let Some(last) = batch.last() {
+                cursor = (peers.iter().position(|p| p == last).unwrap() + 1) % peers.len();
             }
             join_all(batch.into_iter().map(|id| async move {
-                let res = timeout(Duration::from_millis(1000), async {
-                    self.0
-                        .links
-                        .get(id)?
-                        .call::<_, BTreeMap<u64, Duration>>("ping", &())
-                        .await
+                if timeout(Duration::from_secs(1), async {
+                    self.0.links.get(id)?.call::<_, ()>("ping", &()).await
                 })
-                .await;
-                match res {
-                    Ok(Ok(_)) => (),
-                    Err(_) => {
-                        self.0.links.evict(id);
-                    }
-                    Ok(Err(e)) if is_transport_error(&e) => {
-                        self.0.links.evict(id);
-                    }
-                    Ok(Err(_)) => (),
+                .await
+                .is_err()
+                {
+                    self.0.links.evict(id);
                 }
             }))
             .await;
@@ -709,7 +624,7 @@ impl Node {
     async fn maintain(&self) {
         let mut previous_leader = None;
         let mut repaired = Vec::new();
-        let mut repaired_gen: u64 = self.0.links.seen_generation();
+        let mut registered = Vec::new();
         let mut last_full_sweep = Instant::now();
         let mut last_expire = Instant::now();
         loop {
@@ -736,22 +651,30 @@ impl Node {
             {
                 tracing::debug!(%e, "membership pending");
             }
-            let current_gen = self.0.links.seen_generation();
-            let live = self.live();
-            let periodic = last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
-            if periodic || live != repaired || current_gen != repaired_gen {
-                self.0.parity_work.notify_one();
-                // A peer can leave and return between ticks with no net change.
-                let old = (!periodic && live != repaired).then_some(repaired.as_slice());
-                match self.repair(old, &live).await {
-                    Ok(()) => {
-                        if old.is_none() {
-                            last_full_sweep = Instant::now();
-                        }
-                        repaired = live;
-                        repaired_gen = current_gen;
+            let roster: Vec<_> = self.0.links.store.roster().peers.keys().copied().collect();
+            let live = self.live_members();
+            let full = registered != roster || last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
+            let mut changed = std::mem::take(&mut self.0.links.seen.lock().unwrap().changed);
+            if full || live != repaired || !changed.is_empty() {
+                changed.extend(
+                    live.iter()
+                        .chain(&repaired)
+                        .copied()
+                        .filter(|p| live.contains(p) != repaired.contains(p)),
+                );
+                let pending = changed.iter().copied().collect::<Vec<_>>();
+                let result = self
+                    .with_target(move |t| t.queue_repair(full, &pending))
+                    .await;
+                if result.is_ok() {
+                    self.0.parity_work.notify_one();
+                    if full {
+                        last_full_sweep = Instant::now();
                     }
-                    Err(e) => tracing::debug!(%e, "repair pending"),
+                    registered = roster;
+                    repaired = live;
+                } else {
+                    self.0.links.seen.lock().unwrap().changed.extend(changed);
                 }
             }
             if last_expire.elapsed() >= Duration::from_secs(2) {
@@ -768,6 +691,30 @@ impl Node {
     }
     fn record_holders(&self, r: &Record) -> Vec<u64> {
         self.placement(&r.addr, &r.aliases)
+    }
+    fn repair_dependencies(&self, r: &Record) -> Vec<u64> {
+        let live = self.live_members();
+        let holders = self.placement_on(&r.addr, &r.aliases, live.clone());
+        let mut deps = holders.clone();
+        for peer in self
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .keys()
+            .filter(|p| !live.contains(p))
+        {
+            let mut returned = live.clone();
+            returned.push(*peer);
+            if self
+                .placement_on(&r.addr, &r.aliases, returned)
+                .contains(peer)
+            {
+                deps.push(*peer);
+            }
+        }
+        deps
     }
     async fn first_copy(&self, record: &Record) -> Result<()> {
         let rec = record.clone();
@@ -815,11 +762,16 @@ impl Node {
                             let discard = stored
                                 && !dest.contains(&self.id())
                                 && self.record_holders(&r) == dest;
+                            let node = self.clone();
                             if let Err(e) = self
                                 .with_target(move |t| {
+                                    if node.record_holders(&r) != dest {
+                                        return Ok(());
+                                    }
                                     if discard {
                                         t.discard(&r.row.id, r.deleted, false)
                                     } else {
+                                        t.dependencies(&r.row.id, &node.repair_dependencies(&r))?;
                                         t.finish_parity(&r)
                                     }
                                 })
@@ -834,6 +786,11 @@ impl Node {
                 }
                 tokio::task::yield_now().await;
             }
+            // A delete or a repair can replace an entry behind the batch cursor
+            // while its old version is in flight. Revisit it before going idle.
+            if !waiting_offline && !retry_soon {
+                retry_soon = self.with_target(|t| t.has_pending()).await.unwrap_or(true);
+            }
             if retry_soon {
                 tokio::select! {
                     _ = self.0.parity_work.notified() => (),
@@ -847,31 +804,6 @@ impl Node {
             } else {
                 self.0.parity_work.notified().await;
             }
-        }
-    }
-    async fn repair(&self, old_live: Option<&[u64]>, live: &[u64]) -> Result<()> {
-        let mut after_slot = 0i64;
-        let old_live = old_live.map(<[_]>::to_vec);
-        let live = live.to_vec();
-        loop {
-            let node = self.clone();
-            let old = old_live.clone();
-            let live = live.clone();
-            let last = self
-                .with_target(move |target| {
-                    target.queue_repair(after_slot, REPAIR_BATCH_SIZE, |addr, aliases| {
-                        old.as_ref().is_none_or(|old| {
-                            node.placement_on(addr, aliases, old.clone())
-                                != node.placement_on(addr, aliases, live.clone())
-                        })
-                    })
-                })
-                .await?;
-            let Some(last) = last else {
-                return Ok(());
-            };
-            after_slot = last;
-            self.0.parity_work.notify_one();
         }
     }
     async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
@@ -926,52 +858,37 @@ impl Node {
                     peers.len()
                 }
             }
-            _ => 2,
+            _ => return Err(err("expected qualified stray address")),
         };
         if r.deleted.is_none() && dest.len() < required {
             return Err(err("not enough holders for configured replication"));
         }
         Ok(())
     }
-    async fn insert_copy(&self, r: &Record) -> Result<bool> {
-        let rec = r.clone();
-        self.with_target(move |target| {
-            let new = target.find_addr(&rec.row.id)?.is_none();
-            target.merge(&rec, false)?.require_stored()?;
-            Ok(new)
-        })
-        .await
-    }
     async fn merge(&self, r: &Record) -> Result<CopyAck> {
         // If we are receiving a copy while not currently in our own view of holders
         // (asymmetric failure detection during handoff/repair), queue parity so we
         // either confirm the peer is down or hand it back and discard once converged.
         let queue_parity = !self.record_holders(r).contains(&self.id());
+        let dependencies = self.repair_dependencies(r);
         let rec = r.clone();
         let ack = self
-            .with_target(move |t| t.merge(&rec, queue_parity))
+            .with_target(move |t| {
+                let ack = t.merge(&rec, queue_parity)?;
+                t.dependencies(&rec.row.id, &dependencies)?;
+                Ok(ack)
+            })
             .await?;
         if queue_parity {
             self.0.parity_work.notify_one();
         }
         Ok(ack)
     }
-    pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
-        self.put_record(&Record {
-            path: None,
-            addr: addr.into(),
-            aliases: Vec::new(),
-            row,
-            written: crate::stray::write_time(),
-            deleted: None,
-        })
-        .await
-    }
     async fn visit_peer(
         &self,
         peer: u64,
         query: &crate::query::Query,
-        mut visit: impl FnMut(crate::query::Hit) -> Result<()>,
+        mut visit: impl AsyncFnMut(Vec<crate::query::Hit>) -> Result<()>,
     ) -> Result<()> {
         if peer == self.id() {
             let path = self.0.cfg.node.data_dir.join("stray.db");
@@ -984,9 +901,7 @@ impl Node {
                 }
             });
             while let Some(batch) = rx.recv().await {
-                for hit in batch? {
-                    visit(hit)?;
-                }
+                visit(batch?).await?;
             }
             return Ok(());
         }
@@ -1001,7 +916,6 @@ impl Node {
             .map_err(|e| not_connected(e.to_string()))?;
         let mut client = link.client()?;
         link.note_rpc_start();
-        let start = Instant::now();
         let mut stream = client
             .query(packet)
             .await
@@ -1009,11 +923,9 @@ impl Node {
             .into_inner();
         while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
             let hits: Vec<crate::query::Hit> = crate::codec::from_slice(&chunk.data)?;
-            for hit in hits {
-                visit(hit)?;
-            }
+            visit(hits).await?;
         }
-        link.note_success(start.elapsed());
+        link.note_success();
         Ok(())
     }
     /// Filter the declared SQL columns on their holders. A missing preferred
@@ -1044,7 +956,7 @@ impl Node {
             .cloned()
             .collect();
         let pins = crate::query::pinned(where_sql, params, preferred, &roster);
-        let live = self.live();
+        let live = self.live_members();
         let mut complete = if pins.is_empty() {
             live.len() == roster.len()
         } else {
@@ -1056,15 +968,19 @@ impl Node {
             pins.clone()
         };
         let limit = i64::try_from(limit).map_err(err)?;
-        let query = |take| Query::Sql {
+        let scan_limit = limit.max(crate::query::PAGE_LIMIT);
+        let query = |take| Query {
             table: table.into(),
             predicate: if where_sql.is_empty() { "1" } else { where_sql }.into(),
             params: params.iter().cloned().map(crate::value::Bound).collect(),
             order: if order_by.is_empty() { "id" } else { order_by }.into(),
             take,
         };
-        if pins.is_empty() && limit > 0 && crate::query::exact_id(where_sql, params) {
-            let row = self.first_row_with_hints(&query(1), &[]).await?;
+        if limit > 0
+            && let [crate::Value::Text(id)] = params
+            && crate::query::exact_id(where_sql)
+        {
+            let row = self.get_stray_from(table, id, &pins).await?;
             return Ok(StrayQueryResult {
                 rows: row.into_iter().collect(),
                 complete,
@@ -1076,8 +992,8 @@ impl Node {
         {
             let mut rows = Vec::new();
             match self
-                .visit_peer(*home, &query(limit), |hit| {
-                    if hit.deleted.is_none() {
+                .visit_peer(*home, &query(limit), async |hits| {
+                    for hit in hits.into_iter().filter(|h| h.deleted.is_none()) {
                         rows.push(unqualify_row(hit.row())?);
                     }
                     Ok(())
@@ -1116,14 +1032,10 @@ impl Node {
                     Ok((db, relation))
                 })
                 .await?;
-            let db = Mutex::new(db);
-            let request = query(take);
-            let fetch = |peer| {
-                let (db, relation, request) = (&db, &relation, &request);
-                async move {
-                    let mut count = 0;
-                    self.visit_peer(peer, request, |hit| {
-                        let db = db.lock().unwrap();
+            let (pages, mut incoming) = tokio::sync::mpsc::channel::<Vec<crate::query::Hit>>(4);
+            let worker = tokio::task::spawn_blocking(move || -> Result<_> {
+                while let Some(batch) = incoming.blocking_recv() {
+                    for hit in batch {
                         let fresh = db
                             .execute(
                                 "INSERT OR IGNORE INTO records VALUES(?,?,?)",
@@ -1140,26 +1052,44 @@ impl Node {
                             if !fresh {
                                 relation.remove(&db, id, false)?;
                             }
-                        } else {
-                            count += 1;
-                            if fresh {
-                                relation.insert(&db, id, &hit.value, false)?;
-                            }
+                        } else if fresh {
+                            relation.insert(&db, id, &hit.value, false)?;
                         }
-                        Ok(())
-                    })
-                    .await?;
-                    Ok::<_, std::io::Error>(count)
+                    }
                 }
+                Ok((db, relation))
+            });
+            let request = query(take);
+            let fetch = async |peer| {
+                let mut live_rows = 0;
+                let mut tombs = 0;
+                let result = self
+                    .visit_peer(peer, &request, async |hits| {
+                        let n = hits.iter().filter(|h| h.deleted.is_some()).count();
+                        tombs += n;
+                        live_rows += hits.len() - n;
+                        pages.send(hits).await.map_err(err)
+                    })
+                    .await;
+                (peer, result.map(|_| (live_rows, tombs)))
             };
             let mut full = false;
+            let mut saturated = Vec::new();
             let mut failed = Vec::new();
-            for (&peer, result) in peers
-                .iter()
-                .zip(join_all(peers.iter().copied().map(fetch)).await)
-            {
+            let replies = futures_util::stream::iter(peers.iter().copied().map(fetch))
+                .buffer_unordered(POINT_PROBES)
+                .collect::<Vec<_>>()
+                .await;
+            drop(pages);
+            let (db, relation) = worker.await.map_err(err)??;
+            for (peer, result) in replies {
                 match result {
-                    Ok(count) => full |= count == take,
+                    Ok((n, tombs)) => {
+                        full |= n as i64 == take;
+                        if tombs as i64 == crate::query::PAGE_LIMIT {
+                            saturated.push(peer);
+                        }
+                    }
                     Err(e) if is_transport_error(&e) => {
                         self.0.links.evict(peer);
                         failed.push(peer);
@@ -1183,10 +1113,45 @@ impl Node {
                     complete,
                 });
             }
-            let db = db.into_inner().unwrap();
+            // A capped tombstone page may omit a deleted candidate. Check only the
+            // candidate IDs on those peers before exposing any rows to the caller.
+            let (db, invalid) = if saturated.is_empty() {
+                (db, Vec::new())
+            } else {
+                let (db, keys) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let keys = db
+                        .prepare("SELECT id FROM records WHERE deleted IS NULL")
+                        .map_err(err)?
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(err)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(err)?;
+                    Ok((db, keys))
+                })
+                .await
+                .map_err(err)??;
+                let mut invalid = Vec::new();
+                for peer in saturated {
+                    for ids in keys.chunks(crate::query::PAGE_LIMIT as usize) {
+                        let deleted: Vec<String> = if peer == self.id() {
+                            let keys = ids.to_vec();
+                            self.with_target(move |t| t.deleted_ids(&keys)).await?
+                        } else {
+                            self.0.links.get(peer)?.call("deleted_ids", &ids).await?
+                        };
+                        invalid.extend(deleted);
+                    }
+                }
+                (db, invalid)
+            };
             let final_query = query(limit);
             let rows = tokio::task::spawn_blocking(move || {
                 let mut rows = Vec::new();
+                for key in invalid {
+                    if let Some((_, id)) = key.split_once('\0') {
+                        relation.remove(&db, id, false)?;
+                    }
+                }
                 final_query.visit(&db, |h| {
                     rows.push(unqualify_row(h.row())?);
                     Ok(())
@@ -1198,36 +1163,14 @@ impl Node {
             if rows.len() as i64 == limit || !full {
                 return Ok(StrayQueryResult { rows, complete });
             }
-            take = take.saturating_mul(2);
+            if take == scan_limit {
+                return Ok(StrayQueryResult {
+                    rows,
+                    complete: false,
+                });
+            }
+            take = take.saturating_mul(2).min(scan_limit);
         }
-    }
-    async fn key_hits(
-        &self,
-        query: crate::query::Query,
-    ) -> Result<BTreeMap<String, (crate::query::Hit, u64)>> {
-        use std::collections::btree_map::Entry;
-        let mut hits = BTreeMap::new();
-        let peers = self.live();
-        if peers.is_empty() {
-            return Err(not_connected("no live holders"));
-        }
-        for peer in peers {
-            self.visit_peer(peer, &query, |hit| {
-                match hits.entry(hit.id.clone()) {
-                    Entry::Vacant(slot) => {
-                        slot.insert((hit, peer));
-                    }
-                    Entry::Occupied(mut slot) => {
-                        if hit.deleted > slot.get().0.deleted {
-                            slot.insert((hit, peer));
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(hits)
     }
     async fn file_from(
         &self,
@@ -1248,22 +1191,13 @@ impl Node {
         let link = self.0.links.get(peer)?;
         let mut client = link.client()?;
         link.note_rpc_start();
-        let start = Instant::now();
         let response = client
             .read_file(packet)
             .await
             .map_err(|s| link.handle_status(s))?;
-        link.note_success(start.elapsed());
+        link.note_success();
         Ok(Box::pin(packet_reader(response.into_inner())))
     }
-    pub async fn open_stray_file(
-        &self,
-        table: &str,
-        id: &str,
-    ) -> Result<impl tokio::io::AsyncRead + Unpin + use<>> {
-        self.open_stray_file_from(table, id, None).await
-    }
-    /// Try the named peer ID first, or resolve the table's preferred holders.
     pub async fn open_stray_file_from(
         &self,
         table: &str,
@@ -1274,13 +1208,13 @@ impl Node {
             return Err(err("expected stray table"));
         };
         let key = format!("{table}\0{id}");
-        let live = self.live();
+        let live = self.live_members();
         let preferred = match (
             node,
             parity.as_ref().and_then(|p| p.preferred_nodes.as_deref()),
         ) {
             (Some(peer), _) => vec![peer],
-            (None, Some(entries)) => self.preferred_file_peers(entries, id, &key, &live).await?,
+            (None, Some(_)) => self.preferred_file_peers(table, id, &key, &live).await?,
             (None, None) => vec![self.id()],
         };
         for &peer in &preferred {
@@ -1290,9 +1224,11 @@ impl Node {
                 return Ok(file);
             }
         }
+        let truncated = live.iter().filter(|p| !preferred.contains(p)).count() > POINT_PROBES;
         let mut reads: FuturesUnordered<_> = live
             .into_iter()
             .filter(|p| !preferred.contains(p))
+            .take(POINT_PROBES)
             .map(|p| self.file_from(p, &key))
             .collect();
         while let Some(reply) = reads.next().await {
@@ -1300,28 +1236,26 @@ impl Node {
                 return Ok(file);
             }
         }
+        if truncated {
+            return Err(not_connected("incomplete file lookup"));
+        }
         Err(not_found("file not found on reachable holders"))
     }
     async fn preferred_file_peers(
         &self,
-        entries: &[String],
+        table: &str,
         id: &str,
         key: &str,
         live: &[u64],
     ) -> Result<Vec<u64>> {
         let roster = self.0.links.store.roster();
         let member = |name: &str| roster.peers.values().find(|p| p.name == name).map(|p| p.id);
-        if entries.iter().all(|e| e == "id" || member(e).is_some()) {
-            return Ok(entries
-                .iter()
-                .filter_map(|e| member(if e == "id" { id } else { e }))
-                .collect());
+        let mut address = self.addresses(table, id, None)?;
+        if address.is_none() {
+            let k = key.to_owned();
+            address = self.with_target(move |t| t.find_addr(&k)).await?;
         }
-        // Column-based placement is recorded with the row. Look up just its
-        // routing metadata before opening a file stream on a preferred peer.
-        let k = key.to_owned();
-        let mut address = self.with_target(move |t| t.find_addr(&k)).await?;
-        for &peer in live {
+        for &peer in live.iter().take(POINT_PROBES) {
             if address.is_some() {
                 break;
             }
@@ -1340,11 +1274,6 @@ impl Node {
             .filter_map(|a| member(a.split_once('\0')?.1))
             .collect())
     }
-    /// Look up row metadata by immutable id, returning the first holder's hit.
-    pub async fn get_stray(&self, table: &str, id: &str) -> Result<Option<Row>> {
-        self.get_stray_from(table, id, &[]).await
-    }
-    /// Look up row metadata by immutable id, checking `self` and `hint_nodes` first.
     pub async fn get_stray_from(
         &self,
         table: &str,
@@ -1354,178 +1283,110 @@ impl Node {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
-        let query = crate::query::Query::Exact(format!("{table}\0{id}"));
-        self.first_row_with_hints(&query, hint_nodes).await
-    }
-    async fn first_row_with_hints(
-        &self,
-        query: &crate::query::Query,
-        hint_nodes: &[u64],
-    ) -> Result<Option<Row>> {
-        let fetch = async |peer| {
-            let mut found = None;
-            self.visit_peer(peer, query, |hit| {
-                found = Some(hit);
-                Ok(())
-            })
-            .await?;
-            Ok::<_, std::io::Error>(found)
-        };
-        let row = |hit: crate::query::Hit| {
+        let key = format!("{table}\0{id}");
+        let row = |hit: Record| {
             if hit.deleted.is_some() {
                 Ok(None)
             } else {
-                unqualify_row(hit.row()).map(Some)
+                unqualify_row(hit.row).map(Some)
             }
         };
-        if let Some(hit) = fetch(self.id()).await? {
+        if let Some(hit) = self.lookup(self.id(), &key).await? {
             return row(hit);
         }
-        let live = self.live();
+        let (peers, truncated) = self.point_peers(&key, hint_nodes);
+        let mut unavailable = None;
         for hinted in [true, false] {
-            let mut reads: FuturesUnordered<_> = live
-                .iter()
-                .copied()
-                .filter(|&p| p != self.id() && hint_nodes.contains(&p) == hinted)
-                .map(&fetch)
-                .collect();
-            while let Some(reply) = reads.next().await {
-                match reply {
+            let mut reads = futures_util::stream::iter(
+                peers
+                    .iter()
+                    .copied()
+                    .filter(|p| hint_nodes.contains(p) == hinted)
+                    .map(|peer| self.lookup(peer, &key)),
+            )
+            .buffer_unordered(POINT_PROBES);
+            while let Some(result) = reads.next().await {
+                match result {
                     Ok(Some(hit)) => return row(hit),
-                    Err(e) if !hinted && !is_transport_error(&e) => return Err(e),
-                    _ => (),
+                    Err(e) if !is_transport_error(&e) => return Err(e),
+                    Err(e) => unavailable = Some(e),
+                    Ok(None) => (),
                 }
             }
+        }
+        if let Some(error) = unavailable {
+            return Err(error);
+        }
+        if truncated {
+            return Err(not_connected("incomplete row lookup"));
         }
         Ok(None)
     }
-    pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
-        use tokio::io::AsyncReadExt;
-        let mut rows = Vec::new();
-        for (h, peer) in self
-            .key_hits(crate::query::Query::Key(addr.into()))
-            .await?
-            .into_values()
-        {
-            if h.deleted.is_some() {
-                continue;
+    fn point_peers(&self, key: &str, hints: &[u64]) -> (Vec<u64>, bool) {
+        let live = self.live_members();
+        let mut peers = Vec::new();
+        let holders = self
+            .deterministic_holders_for_id(key)
+            .unwrap_or_else(|| live.clone());
+        for id in hints.iter().chain(&holders) {
+            if *id != self.id() && live.contains(id) && !peers.contains(id) {
+                peers.push(*id);
             }
-            let file = h.file;
-            let mut row = h.row();
-            if file {
-                let mut bytes = Vec::new();
-                self.file_from(peer, &row.id)
-                    .await?
-                    .read_to_end(&mut bytes)
-                    .await?;
-                row.blob = Some(bytes);
-            }
-            rows.push(row);
         }
-        Ok(rows)
+        let budget = POINT_PROBES.max(hints.len());
+        let truncated = peers.len() > budget;
+        peers.truncate(budget);
+        (peers, truncated)
     }
-    async fn locate_on(&self, peers: &[u64], id: &str) -> Vec<(u64, Record)> {
-        let found = join_all(peers.iter().copied().map(|peer| async move {
-            if peer == self.id() {
-                let key = id.to_owned();
-                self.with_target(move |t| t.tombstone(&key)).await
-            } else {
-                self.0
-                    .links
-                    .get(peer)?
-                    .call::<_, Option<Record>>("locate", &id)
-                    .await
-            }
-        }))
-        .await;
-        peers
-            .iter()
-            .copied()
-            .zip(found)
-            .filter_map(|(peer, result)| result.ok().flatten().map(|rec| (peer, rec)))
-            .collect()
-    }
-    async fn copies(&self, id: &str) -> Vec<(u64, Record)> {
-        let peers = self.live();
-        self.locate_on(&peers, id).await
+    async fn lookup(&self, peer: u64, id: &str) -> Result<Option<Record>> {
+        if peer == self.id() {
+            let id = id.to_owned();
+            self.with_target(move |t| t.lookup(&id)).await
+        } else {
+            self.0.links.get(peer)?.call("lookup", &id).await
+        }
     }
     fn deterministic_holders_for_id(&self, id: &str) -> Option<Vec<u64>> {
         let (table, key) = id.split_once('\0')?;
-        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
-            return None;
-        };
-        let Some(rule) = parity else {
-            return Some(self.live());
-        };
-        let Some(entries) = &rule.preferred_nodes else {
-            return Some(self.placement(id, &[]));
-        };
-        let roster = self.0.links.store.roster();
-        if entries
-            .iter()
-            .all(|e| e == "id" || roster.peers.values().any(|p| p.name == *e))
-        {
-            let mut addrs: Vec<String> = entries
-                .iter()
-                .map(|e| format!("{table}\0{}", if e == "id" { key } else { e }))
-                .collect();
-            let primary = addrs.remove(0);
-            addrs.retain(|a| a != &primary);
-            addrs.sort();
-            addrs.dedup();
-            return Some(self.placement(&primary, &addrs));
-        }
-        None
-    }
-    pub async fn delete(&self, id: &str) -> Result<()> {
-        self.delete_with_hints(id, &[]).await
+        let (addr, aliases) = self.addresses(table, key, None).ok()??;
+        Some(self.placement(&addr, &aliases))
     }
     async fn delete_with_hints(&self, id: &str, hint_nodes: &[u64]) -> Result<()> {
-        // 1. Check local target first (0 remote RPCs if this node holds the row).
-        let local_key = id.to_owned();
-        let mut copies: Vec<(u64, Record)> =
-            match self.with_target(move |t| t.tombstone(&local_key)).await? {
-                Some(tomb) => vec![(self.id(), tomb)],
-                None => Vec::new(),
-            };
-        // 2. If not local, query hinted or deterministic holders without scanning all nodes.
-        let mut searched = BTreeSet::from([self.id()]);
-        if copies.is_empty() {
-            let live = self.live();
-            let mut priority = Vec::new();
-            for &h in hint_nodes {
-                if live.contains(&h) && searched.insert(h) {
-                    priority.push(h);
-                }
-            }
-            if priority.is_empty()
-                && let Some(det) = self.deterministic_holders_for_id(id)
-            {
-                for h in det {
-                    if live.contains(&h) && searched.insert(h) {
-                        priority.push(h);
+        let mut copies = Vec::new();
+        if let Some(record) = self.lookup(self.id(), id).await? {
+            copies.push((self.id(), record));
+        } else {
+            let (peers, truncated) = self.point_peers(id, hint_nodes);
+            let mut unavailable = None;
+            for group in peers.chunks(POINT_PROBES) {
+                let replies = join_all(group.iter().map(|&peer| self.lookup(peer, id))).await;
+                for (&peer, result) in group.iter().zip(replies) {
+                    match result {
+                        Ok(Some(r)) => copies.push((peer, r)),
+                        Ok(None) => (),
+                        Err(e) => unavailable = Some(e),
                     }
                 }
+                if !copies.is_empty() {
+                    break;
+                }
             }
-            if !priority.is_empty() {
-                copies = self.locate_on(&priority, id).await;
-            }
-        }
-        // 3. Fallback to remaining live peers only if not found on local or pinned holders.
-        if copies.is_empty() {
-            let remaining: Vec<u64> = self
-                .live()
-                .into_iter()
-                .filter(|p| !searched.contains(p))
-                .collect();
-            if !remaining.is_empty() {
-                copies = self.locate_on(&remaining, id).await;
+            if copies.is_empty() {
+                if let Some(error) = unavailable {
+                    return Err(error);
+                }
+                if truncated {
+                    return Err(not_connected("incomplete delete lookup"));
+                }
             }
         }
-        let (_, tomb) = copies
+        let mut tomb = copies
             .first()
-            .ok_or_else(|| not_found("row ID not found on reachable peers"))?;
-        let tomb = tomb.clone();
+            .ok_or_else(|| not_found("row ID not found on reachable holders"))?
+            .1
+            .clone();
+        tomb.path = None;
+        tomb.deleted = Some(crate::stray::now());
         let mut dest = self.record_holders(&tomb);
         dest.extend(copies.iter().map(|(peer, _)| *peer));
         dest.sort_unstable();
@@ -1539,140 +1400,9 @@ impl Node {
         if needs_parity {
             self.first_copy(&tomb).await?;
         } else if dest.contains(&self.id()) {
-            self.with_target(move |t| t.merge(&tomb, false)).await?;
+            self.merge(&tomb).await?;
         }
         Ok(())
-    }
-    pub async fn delete_returning(&self, addr: &str) -> Result<Option<Row>> {
-        let live = self.live();
-        let holders = self.placement(addr, &[]);
-        let mut searched = BTreeSet::new();
-        let mut probe_sets: Vec<Vec<u64>> = Vec::new();
-        let primary_set: Vec<u64> = holders
-            .into_iter()
-            .filter(|p| live.contains(p) && searched.insert(*p))
-            .collect();
-        if !primary_set.is_empty() {
-            probe_sets.push(primary_set);
-        }
-        let rest: Vec<u64> = live
-            .iter()
-            .copied()
-            .filter(|p| searched.insert(*p))
-            .collect();
-        if !rest.is_empty() {
-            probe_sets.push(rest);
-        }
-        let mut best: Option<(i64, String, String)> = None;
-        let mut any_ok = false;
-        for group in probe_sets {
-            let candidates = join_all(group.into_iter().map(|peer| async move {
-                if peer == self.id() {
-                    let a = addr.to_owned();
-                    self.with_target(move |t| t.candidate(&a)).await
-                } else {
-                    self.0
-                        .links
-                        .get(peer)?
-                        .call::<_, Option<(i64, String, String)>>("candidate", &addr)
-                        .await
-                }
-            }))
-            .await;
-            for opt in candidates.into_iter().flatten() {
-                any_ok = true;
-                if let Some(cand) = opt
-                    && best.as_ref().is_none_or(|cur| cand < *cur)
-                {
-                    best = Some(cand);
-                }
-            }
-            if best.is_some() {
-                break;
-            }
-        }
-        if !any_ok {
-            return Err(not_connected("no reachable peer"));
-        }
-        let Some((_, id, primary_addr)) = best else {
-            return Ok(None);
-        };
-        // Route every alias to the same live copy, even while placement is being repaired.
-        let mut candidate_holders = self.placement(&primary_addr, &[]);
-        let home = primary_addr.split_once('\0').and_then(|(_, name)| {
-            self.0
-                .links
-                .store
-                .roster()
-                .peers
-                .values()
-                .find(|p| p.name == name)
-                .map(|p| p.id)
-        });
-        if let Some(h) = home
-            && !candidate_holders.contains(&h)
-        {
-            candidate_holders.insert(0, h);
-        }
-        let mut copies = self.locate_on(&candidate_holders, &id).await;
-        if copies.is_empty() {
-            copies = self.copies(&id).await;
-        }
-        let Some((first, _)) = copies.first() else {
-            return Ok(None);
-        };
-        let primary = home
-            .filter(|p| copies.iter().any(|(id, _)| id == p))
-            .unwrap_or(*first);
-        if primary == self.id() {
-            let a = primary_addr.clone();
-            let k = id.clone();
-            let claimed = self.with_target(move |t| t.claim(&a, &k)).await?;
-            let Some((mut row, file)) = claimed else {
-                return Ok(None);
-            };
-            self.delete(&id).await?;
-            if let Some(file) = file {
-                let mut bytes = Vec::new();
-                tokio::io::AsyncReadExt::read_to_end(
-                    &mut tokio::fs::File::from_std(file),
-                    &mut bytes,
-                )
-                .await?;
-                row.blob = Some(bytes);
-            }
-            return Ok(Some(row));
-        }
-        let packet = Packet {
-            method: "claim".into(),
-            data: crate::codec::to_vec(&(primary_addr, id))?,
-        };
-        let link = self.0.links.get(primary)?;
-        let mut client = link.client()?;
-        link.note_rpc_start();
-        let start = Instant::now();
-        let mut stream = client
-            .read_file(packet)
-            .await
-            .map_err(|s| link.handle_status(s))?
-            .into_inner();
-        let header = stream
-            .message()
-            .await
-            .map_err(|s| link.handle_status(s))?
-            .ok_or_else(|| err("missing claim result"))?;
-        let claimed: Option<(Row, bool)> = crate::codec::from_slice(&header.data)?;
-        let Some((mut row, file)) = claimed else {
-            link.note_success(start.elapsed());
-            return Ok(None);
-        };
-        if file {
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut packet_reader(stream), &mut bytes).await?;
-            row.blob = Some(bytes);
-        }
-        link.note_success(start.elapsed());
-        Ok(Some(row))
     }
     async fn client_write_classified(
         &self,
@@ -1681,10 +1411,10 @@ impl Node {
         use openraft::errors::{ClientWriteError, RaftError};
         self.0.raft.client_write(cmd).await.map_err(|e| match e {
             RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
-                not_connected(format!("forward to leader: {fwd}"))
+                retry_write(format!("forward to leader: {fwd}"))
             }
             RaftError::APIError(ClientWriteError::LogEntryDiscarded(fwd)) => {
-                not_connected(format!("log entry discarded: {fwd}"))
+                retry_write(format!("log entry discarded: {fwd}"))
             }
             RaftError::Fatal(f) => not_connected(f),
             other => err(other),
@@ -1713,7 +1443,7 @@ impl Node {
             .map(|(s, p)| (s, p.into_iter().map(crate::value::Bound).collect()))
             .collect();
         Ok(self
-            .submit_sql(statements, None)
+            .submit_sql(statements)
             .await?
             .into_iter()
             .map(|(changes, rows)| crate::WriteResult {
@@ -1725,54 +1455,18 @@ impl Node {
             })
             .collect())
     }
-    /// Attach a file to the single unique key returned by the SQL write.
-    /// Read the bytes from <table>_attachments using row_key.
-    pub async fn execute_synced_with_file(
-        &self,
-        sql: &str,
-        params: &[&str],
-        table: &str,
-        key: &str,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
-        self.submit_sql(
-            vec![(
-                sql.to_owned(),
-                params
-                    .iter()
-                    .map(|p| crate::value::Bound(crate::Value::Text((*p).into())))
-                    .collect(),
-            )],
-            Some(crate::synchronized::Attachment {
-                table: table.into(),
-                key: key.into(),
-                bytes,
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
     async fn submit_sql(
         &self,
         statements: crate::value::Statements,
-        file: Option<crate::synchronized::Attachment>,
     ) -> Result<crate::value::Results> {
         let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS);
         let mut backoff = Duration::from_millis(50);
         loop {
             let leader = self.leader();
             let response = match leader {
-                Some(id) if id == self.id() => {
-                    self.write_sql(statements.clone(), file.clone()).await
-                }
-                Some(id) => {
-                    self.0
-                        .links
-                        .get(id)?
-                        .call("write", &(&statements, &file))
-                        .await
-                }
-                None => Err(not_connected("leader election in progress")),
+                Some(id) if id == self.id() => self.write_sql(statements.clone()).await,
+                Some(id) => self.0.links.get(id)?.call("write", &statements).await,
+                None => Err(retry_write("leader election in progress")),
             };
             match response {
                 Ok((results, index)) => {
@@ -1785,7 +1479,9 @@ impl Node {
                     }
                     return Ok(results);
                 }
-                Err(e) if is_retryable_write_error(&e) && Instant::now() < deadline => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_millis(250));
                 }
@@ -1803,7 +1499,7 @@ impl Node {
                 {
                     let cur = rx.borrow_watched();
                     if cur.current_leader != Some(self.id()) {
-                        return Err(not_connected("forward to leader: leadership changed"));
+                        return Err(retry_write("forward to leader: leadership changed"));
                     }
                     if cur.last_applied.map(|id| id.leader_id) == Some(cur.vote.leader_id) {
                         return Ok(());
@@ -1823,36 +1519,23 @@ impl Node {
     async fn write_sql(
         &self,
         statements: crate::value::Statements,
-        file: Option<crate::synchronized::Attachment>,
     ) -> Result<(crate::value::Results, u64)> {
-        // Spawn-protect sql_lock + client_write so cancelling an RPC never releases
-        // sql_lock before the in-flight Raft entry finishes applying.
-        let node = self.clone();
-        let guard = node.0.sql_lock.clone().lock_owned().await;
-        tokio::spawn(async move {
-            let _guard = guard;
-            node.wait_leader_caught_up().await?;
-            for _ in 0..3 {
-                let (cmd, results) = node
-                    .0
-                    .links
-                    .store
-                    .prepare_async(statements.clone(), file.clone())
-                    .await?;
-                let resp = node.client_write_classified(cmd).await?;
-                if resp.data {
-                    return Ok((results, resp.log_id.index));
-                }
+        self.wait_leader_caught_up().await?;
+        loop {
+            let (cmd, results) = {
+                let _guard = self.0.sql_lock.lock().await;
+                self.0.links.store.prepare_async(statements.clone()).await?
+            };
+            let resp = self.client_write_classified(cmd).await?;
+            if resp.data {
+                return Ok((results, resp.log_id.index));
             }
-            Err(err("synced database changed during write"))
-        })
-        .await
-        .map_err(err)?
+        }
     }
     pub async fn leave(&self) -> Result<()> {
         if self.leader() == Some(self.id()) {
             let find_next = || {
-                let live = self.live();
+                let live = self.live_members();
                 self.0
                     .raft
                     .metrics()
@@ -1886,12 +1569,12 @@ impl Node {
             .await
             .map_err(timed_out)?;
         }
-        let _ = timeout(Duration::from_secs(3), self.handoff()).await;
+        self.handoff().await?;
         self.stop().await
     }
     async fn handoff(&self) -> Result<()> {
         let peers: Vec<_> = self
-            .live()
+            .live_members()
             .into_iter()
             .filter(|id| *id != self.id())
             .collect();
@@ -1913,7 +1596,7 @@ impl Node {
             slot = k;
             for id in self.placement_on(&record.addr, &record.aliases, peers.clone()) {
                 if let Ok(link) = self.0.links.get(id) {
-                    let _ = link.copy_record::<()>("first_copy", &record).await;
+                    link.copy_record::<()>("handoff", &record).await?;
                 }
             }
             tokio::task::yield_now().await;
@@ -1931,33 +1614,20 @@ impl Node {
     }
 }
 
-fn is_retryable_write_error(e: &std::io::Error) -> bool {
-    if e.kind() != std::io::ErrorKind::NotConnected {
-        return false;
+// Synchronous hub calls can hand a multi-thread runtime worker back to Tokio.
+fn sync_io<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "synchronous database access requires a thread outside the current-thread runtime",
+        )),
+        Err(_) => work(),
     }
-    let lower = e.to_string().to_ascii_lowercase();
-    lower.contains("leader election in progress")
-        || lower.contains("forward to leader")
-        || lower.contains("has to forward request")
-        || lower.contains("peer leaving")
-        || lower.contains("node stopped")
 }
 
-fn migrate_database(dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
-    let old = dir.join(old);
-    let new = dir.join(new);
-    if old.exists() && !new.exists() {
-        let db = Connection::open(&old).map_err(err)?;
-        let busy: i64 = db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .map_err(err)?;
-        if busy != 0 {
-            return Err(err("old database is busy"));
-        }
-        drop(db);
-        std::fs::rename(old, new)?;
-    }
-    Ok(())
+fn retry_write(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string())
 }
 
 fn attached(dir: &Path) -> Result<Connection> {
@@ -2048,10 +1718,16 @@ async fn refresh_roster(
             newest = Some((roster, index));
         }
     }
-    if let Some((roster, index)) = newest
-        && index >= store.membership_index()?
-    {
-        store.seed(roster, Some(index))?;
+    if let Some((roster, index)) = newest {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            if index >= store.membership_index()? {
+                store.seed(roster, Some(index))?;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(err)??;
     }
     Ok(())
 }
@@ -2063,6 +1739,12 @@ fn incoming(
 {
     use futures_util::StreamExt;
     tokio_stream::wrappers::TcpListenerStream::new(socket)
+        .then(|result| async {
+            if result.is_err() {
+                sleep(Duration::from_millis(200)).await;
+            }
+            result
+        })
         .map(move |tcp| {
             let tls = tls.clone();
             async move {
@@ -2079,7 +1761,7 @@ fn incoming(
 impl Node {
     async fn update_membership(&self) -> Result<()> {
         let _guard = self.0.membership_lock.lock().await;
-        let mut peers: Vec<crate::Peer> = self
+        let peers: Vec<crate::Peer> = self
             .0
             .links
             .store
@@ -2088,10 +1770,6 @@ impl Node {
             .values()
             .cloned()
             .collect();
-        {
-            let seen = self.0.links.seen.lock().unwrap();
-            peers.sort_by_key(|p| seen.get(&p.id).map_or(Duration::MAX, |(_, rtt)| *rtt));
-        }
         let mut m = self
             .0
             .raft
@@ -2119,7 +1797,7 @@ impl Node {
                 .membership_config
                 .clone();
         }
-        let live = self.live();
+        let live = self.live_members();
         let mut voters: BTreeSet<_> = m
             .membership()
             .voter_ids()
@@ -2145,7 +1823,7 @@ impl Node {
     pub async fn invite(&self) -> Result<String> {
         let leader = self
             .leader()
-            .ok_or_else(|| not_connected("leader election in progress"))?;
+            .ok_or_else(|| retry_write("leader election in progress"))?;
         if leader == self.id() {
             self.issue_invite().await
         } else {
@@ -2154,9 +1832,12 @@ impl Node {
     }
     async fn issue_invite(&self) -> Result<String> {
         use base64::Engine;
-        let secret = crate::auth::secret()?;
-        self.write(Command::Invite(crate::auth::hash(&secret)))
-            .await?;
+        let secret = crate::auth::invite_key()?;
+        self.write(Command::Invite {
+            key: crate::auth::Identity::from_der(secret.clone())?.key(),
+            issued: crate::auth::now(),
+        })
+        .await?;
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&(self.0.peer.clone(), secret)).map_err(err)?))
     }
@@ -2171,7 +1852,8 @@ impl Node {
                 peer,
                 signature,
                 signer: self.id(),
-                token: crate::auth::hash(&secret),
+                token: secret,
+                admitted: crate::auth::now(),
             })
             .await?
         {
@@ -2184,7 +1866,7 @@ impl Node {
     pub async fn remove(&self, name: &str) -> Result<()> {
         let leader = self
             .leader()
-            .ok_or_else(|| not_connected("leader election in progress"))?;
+            .ok_or_else(|| retry_write("leader election in progress"))?;
         if leader != self.id() {
             return self.0.links.get(leader)?.call("remove", &name).await;
         }
@@ -2251,7 +1933,7 @@ fn unqualify_row(mut row: Row) -> Result<Row> {
     Ok(row)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_queued_write_does_not_submit_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
@@ -2263,7 +1945,7 @@ async fn cancelling_a_queued_write_does_not_submit_it() {
         .unwrap();
     let guard = node.0.sql_lock.lock().await;
     let mut write =
-        Box::pin(node.write_sql(vec![("INSERT INTO account VALUES(1)".into(), vec![])], None));
+        Box::pin(node.write_sql(vec![("INSERT INTO account VALUES(1)".into(), vec![])]));
     assert!(futures_util::poll!(&mut write).is_pending());
     drop(write);
     tokio::task::yield_now().await;

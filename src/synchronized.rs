@@ -21,9 +21,13 @@ pub enum Command {
         base: u64,
         operations: Vec<Operation>,
     },
-    Invite(Vec<u8>),
+    Invite {
+        key: Vec<u8>,
+        issued: u64,
+    },
     Admit {
         token: Vec<u8>,
+        admitted: u64,
         peer: crate::Peer,
         signer: u64,
         signature: Vec<u8>,
@@ -41,7 +45,7 @@ impl std::fmt::Display for Command {
             Self::Sql { .. } => "synced SQL",
             Self::Admit { .. } => "admit",
             Self::Remove(_) => "remove",
-            Self::Invite(_) => "invite",
+            Self::Invite { .. } => "invite",
         })
     }
 }
@@ -52,7 +56,7 @@ pub type Group = Raft<C, Store>;
 pub struct Store {
     meta: Arc<Mutex<Connection>>,
     app: Arc<Mutex<Connection>>,
-    app_path: Option<PathBuf>,
+    app_path: PathBuf,
     snapshot_install: Arc<Mutex<()>>,
     roster: Arc<RwLock<Arc<Roster>>>,
     events: crate::events::Events,
@@ -86,41 +90,14 @@ struct SnapshotHeader {
     roster: Option<Roster>,
 }
 
-fn pack_snapshot(header: &SnapshotHeader, database: &[u8]) -> Result<Vec<u8>> {
-    let h = crate::codec::to_vec(header)?;
-    let hlen = u32::try_from(h.len()).map_err(err)?;
-    let mut out = Vec::with_capacity(4 + h.len() + database.len());
-    out.extend_from_slice(&hlen.to_be_bytes());
-    out.extend_from_slice(&h);
-    out.extend_from_slice(database);
-    Ok(out)
-}
-
-fn unpack_snapshot(bytes: &[u8]) -> Result<(SnapshotHeader, &[u8])> {
-    if bytes.len() < 4 {
-        return Err(err("truncated snapshot header"));
-    }
-    let hlen = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-    if bytes.len() < 4 + hlen {
-        return Err(err("truncated snapshot payload"));
-    }
-    let header: SnapshotHeader = crate::codec::from_slice(&bytes[4..4 + hlen])?;
-    Ok((header, &bytes[4 + hlen..]))
-}
-
 impl Store {
     pub fn events(&self) -> &crate::events::Events {
         &self.events
     }
     pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
-        let _app = self.app.lock().unwrap();
         self.events().subscribe(table)
     }
-    #[cfg(test)]
-    pub fn init(c: Connection, app: Connection) -> Result<Self> {
-        Self::init_at(None, c, app)
-    }
-    pub fn init_at(app_path: Option<PathBuf>, c: Connection, mut app: Connection) -> Result<Self> {
+    pub fn init_at(app_path: PathBuf, c: Connection, mut app: Connection) -> Result<Self> {
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -130,11 +107,6 @@ impl Store {
              CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);",
         )
         .map_err(err)?;
-        if c.table_exists(None, "records").map_err(err)? {
-            return Err(err(
-                "legacy fixed-schema database requires export and import into a new cluster",
-            ));
-        }
         app.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -143,12 +115,8 @@ impl Store {
              PRAGMA foreign_keys=ON;",
         )
         .map_err(err)?;
-        if let Some(bytes) = database(&c)? {
-            publish(&mut app, &bytes)?;
-            c.execute("DELETE FROM raft_meta WHERE key='database'", [])
-                .map_err(err)?;
-        }
-        if let Some(ref path) = app_path {
+        {
+            let path = &app_path;
             // The image already carries the SQL index. After a crash publish it
             // only if the matching Raft metadata transaction committed.
             let pending = path.with_added_extension("pending");
@@ -198,10 +166,9 @@ impl Store {
     pub async fn prepare_async(
         &self,
         statements: crate::value::Statements,
-        file: Option<Attachment>,
     ) -> Result<(Command, crate::value::Results)> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.prepare(&statements, file.as_ref()))
+        tokio::task::spawn_blocking(move || store.prepare(&statements))
             .await
             .map_err(err)?
     }
@@ -209,7 +176,6 @@ impl Store {
     pub fn prepare(
         &self,
         statements: &crate::value::Statements,
-        file: Option<&Attachment>,
     ) -> Result<(Command, crate::value::Results)> {
         use rusqlite::fallible_iterator::FallibleIterator;
         use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
@@ -260,7 +226,6 @@ impl Store {
         let result = (|| {
             let mut operations = Vec::new();
             let mut results = Vec::new();
-            let mut key = None;
             let mut capture = None;
             let flush = |capture: Capture, ops: &mut Vec<Operation>| {
                 internal.store(true, Relaxed);
@@ -309,12 +274,6 @@ impl Store {
                                 .collect::<rusqlite::Result<Vec<_>>>()
                                 .map_err(err)?,
                         );
-                        if file.is_some() {
-                            if key.is_some() {
-                                return Err(err("attachment requires one RETURNING key"));
-                            }
-                            key = Some(row.get::<_, rusqlite::types::Value>(0).map_err(err)?);
-                        }
                     }
                     drop(rows);
                     if write && db.total_changes() != before {
@@ -333,29 +292,6 @@ impl Store {
             }
             if let Some(c) = capture {
                 flush(c, &mut operations)?;
-            }
-            if let Some(file) = file {
-                let key = key.ok_or_else(|| err("attachment requires RETURNING key"))?;
-                let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-                let side = quote(&format!("{}_attachments", file.table));
-                let table = quote(&file.table);
-                let column = quote(&file.key);
-                let ddl = format!(
-                    "CREATE TABLE IF NOT EXISTS {side}(
-                    row_key PRIMARY KEY NOT NULL REFERENCES {table}({column})
-                    ON DELETE CASCADE ON UPDATE CASCADE, file BLOB NOT NULL)"
-                );
-                db.execute_batch(&ddl).map_err(err)?;
-                operations.push(Operation::Ddl(ddl));
-                let session = Capture::new(db)?;
-                db.execute(
-                    &format!("INSERT OR REPLACE INTO {side} VALUES(?,?)"),
-                    params![key, file.bytes],
-                )
-                .map_err(err)?;
-                internal.store(true, Relaxed);
-                session.finish(&mut operations)?;
-                internal.store(false, Relaxed);
             }
             // Preparing rolls back instead of committing, so check deferred constraints here.
             let mut deferred = 0;
@@ -475,22 +411,6 @@ impl Drop for Capture<'_> {
         unsafe { rusqlite::ffi::sqlite3session_delete(self.1) };
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Attachment {
-    pub table: String,
-    pub key: String,
-    pub bytes: Vec<u8>,
-}
-
-fn database(c: &Connection) -> Result<Option<Vec<u8>>> {
-    c.query_row(
-        "SELECT value FROM raft_meta WHERE key='database'",
-        [],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(err)
-}
 fn memory(bytes: &[u8]) -> Result<Connection> {
     let mut db = Connection::open_in_memory().map_err(err)?;
     if bytes.is_empty() {
@@ -500,11 +420,6 @@ fn memory(bytes: &[u8]) -> Result<Connection> {
             .map_err(err)?;
     }
     Ok(db)
-}
-// The image and applied index commit together. Rebuild the local reader copy on restart.
-fn publish(app: &mut Connection, bytes: &[u8]) -> Result<()> {
-    let source = memory(bytes)?;
-    copy_database(&source, app)
 }
 fn copy_database(source: &Connection, app: &mut Connection) -> Result<()> {
     rusqlite::backup::Backup::new(source, app)
@@ -713,8 +628,15 @@ fn database_index(db: &Connection) -> Result<u64> {
     Ok(u64::from(high as u32) << 32 | u64::from(low as u32))
 }
 
+fn pin_database(path: &std::path::Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+    db.execute_batch("BEGIN; SELECT rootpage FROM sqlite_schema LIMIT 1")
+        .map_err(err)?;
+    Ok(db)
+}
 fn apply_sql(
     app: &mut Connection,
+    path: &std::path::Path,
     index: u64,
     operations: Vec<Operation>,
     events: &crate::events::Events,
@@ -728,17 +650,14 @@ fn apply_sql(
         return Ok(());
     }
     // DDL can create, rename or drop populated tables outside a changeset.
-    let before = if operations.iter().any(|op| matches!(op, Operation::Ddl(_)))
-        && !events.watched_tables().is_empty()
-    {
-        Some(watched_rows(&tx, events)?)
-    } else {
-        None
-    };
-    let mut pending = Vec::new();
-    for op in operations {
+    let before = operations
+        .iter()
+        .any(|op| matches!(op, Operation::Ddl(_)))
+        .then(|| pin_database(path))
+        .transpose()?;
+    for op in &operations {
         match op {
-            Operation::Ddl(sql) => tx.execute_batch(&sql).map_err(err)?,
+            Operation::Ddl(sql) => tx.execute_batch(sql).map_err(err)?,
             Operation::Changes(bytes) => {
                 tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
                     .map_err(err)?;
@@ -753,20 +672,26 @@ fn apply_sql(
                 tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
                     .map_err(err)?;
                 result.map_err(err)?;
-                if before.is_none() && !events.watched_tables().is_empty() {
-                    changeset_events(&tx, &bytes, events, &mut pending)?;
-                }
             }
         }
-    }
-    if let Some(before) = before {
-        pending = diff_rows(before, &tx)?;
     }
     tx.pragma_update(None, "application_id", (index >> 32) as i32)
         .map_err(err)?;
     tx.pragma_update(None, "user_version", index as i32)
         .map_err(err)?;
     tx.commit().map_err(err)?;
+    // Select listeners after commit. A subscriber can register and read the
+    // old state while this transaction is still applying.
+    let mut pending = Vec::new();
+    if let Some(before) = before {
+        pending = diff_rows(watched_rows(&before, events)?, app)?;
+    } else if !events.watched_tables().is_empty() {
+        for op in operations {
+            if let Operation::Changes(bytes) = op {
+                changeset_events(app, &bytes, events, &mut pending)?;
+            }
+        }
+    }
     for event in pending {
         events.send(event);
     }
@@ -799,7 +724,7 @@ impl RaftLogReader<C> for Store {
                 r.get::<_, Vec<u8>>(0)
             })
             .map_err(err)?
-            .map(|b| crate::codec::log_entry(&b.map_err(err)?))
+            .map(|b| crate::codec::from_slice(&b.map_err(err)?))
             .collect()
         })
         .await
@@ -831,7 +756,7 @@ impl RaftLogStorage<C> for Store {
                 .optional()
                 .map_err(err)?;
             let last_log_id = bytes
-                .map(|b| crate::codec::log_entry(&b).map(|e| e.log_id()))
+                .map(|b| crate::codec::from_slice::<EntryOf<C>>(&b).map(|e| e.log_id()))
                 .transpose()?
                 .or(last_purged_log_id);
             Ok(LogState {
@@ -932,36 +857,22 @@ impl RaftSnapshotBuilder<C> for Store {
         tokio::task::spawn_blocking(move || {
             // Serialize the pin with snapshot installation, whose database copy runs off meta.
             let install = store.snapshot_install.lock().unwrap();
-            let ro = store
-                .app_path
-                .as_ref()
-                .map(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY))
-                .transpose()
-                .map_err(err)?;
             let c = store.meta.lock().unwrap();
             let (last_log_id, last_membership) = applied(&c)?;
             let header = SnapshotHeader {
                 sql_index: meta(&c, "sql_index")?.unwrap_or(0),
                 roster: meta(&c, "roster")?,
             };
-            let database = if let Some(ro) = ro {
-                ro.execute_batch("BEGIN; SELECT rootpage FROM sqlite_schema LIMIT 1")
-                    .map_err(err)?;
-                drop(c);
-                drop(install);
-                snapshot_database(&ro)?
-            } else {
-                let app = store.app.lock().unwrap();
-                drop(c);
-                drop(install);
-                snapshot_database(&app)?
-            };
+            let ro = pin_database(&store.app_path)?;
+            drop(c);
+            drop(install);
+            let database = snapshot_database(&ro)?;
             Ok(Snapshot {
                 meta: SnapshotMeta {
                     last_log_id,
                     last_membership,
                 },
-                snapshot: pack_snapshot(&header, &database)?,
+                snapshot: crate::codec::to_vec(&(&header, &database))?,
             })
         })
         .await
@@ -1006,20 +917,31 @@ impl RaftStateMachine<C> for Store {
                                 false
                             } else {
                                 let mut app = store.app.lock().unwrap();
-                                apply_sql(&mut app, id.index, operations, &store.events)?;
+                                apply_sql(
+                                    &mut app,
+                                    &store.app_path,
+                                    id.index,
+                                    operations,
+                                    &store.events,
+                                )?;
                                 set(&tx, "sql_index", &id.index)?;
                                 true
                             }
                         }
                         Normal(
-                            cmd @ (Command::Invite(_) | Command::Admit { .. } | Command::Remove(_)),
+                            cmd @ (Command::Invite { .. }
+                            | Command::Admit { .. }
+                            | Command::Remove(_)),
                         ) => {
                             if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
                                 true
                             } else {
                                 let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
                                 let changed = match cmd {
-                                    Command::Invite(t) => r.invites.insert(t),
+                                    Command::Invite { key, issued } => {
+                                        r.invites.retain(|(_, expires)| *expires > issued);
+                                        r.invites.insert((key, issued + 86400))
+                                    }
                                     Command::Remove(id) => {
                                         r.peers.remove(&id).is_some_and(|peer| {
                                             r.removed.insert(peer.key);
@@ -1028,6 +950,7 @@ impl RaftStateMachine<C> for Store {
                                     }
                                     Command::Admit {
                                         token,
+                                        admitted,
                                         peer,
                                         signer,
                                         signature,
@@ -1046,8 +969,9 @@ impl RaftStateMachine<C> for Store {
                                                 .peers
                                                 .values()
                                                 .any(|p| p.name == peer.name || p.addr == peer.addr)
-                                            && r.invites.remove(&token)
+                                            && r.valid_invite(&token, admitted)
                                         {
+                                            r.invites.retain(|(k, _)| *k != token);
                                             r.removed.remove(&peer.key);
                                             r.peers.insert(peer.id, peer);
                                             true
@@ -1090,7 +1014,7 @@ impl RaftStateMachine<C> for Store {
         let store = self.clone();
         let m = m.clone();
         tokio::task::spawn_blocking(move || {
-            let (header, db_bytes) = unpack_snapshot(&bytes)?;
+            let (header, db_bytes): (SnapshotHeader, &[u8]) = crate::codec::from_slice(&bytes)?;
             // Validate and load incoming SQLite bytes off all Store locks.
             if !db_bytes.starts_with(b"SQLite format 3\0") {
                 return Err(err("invalid SQLite snapshot"));
@@ -1100,17 +1024,14 @@ impl RaftStateMachine<C> for Store {
                 return Err(err("snapshot SQL index mismatch"));
             }
             let _install = store.snapshot_install.lock().unwrap();
-            let pending_file = store
-                .app_path
-                .as_ref()
-                .map(|p| p.with_added_extension("pending"));
-            if let Some(ref pending) = pending_file {
+            let pending = store.app_path.with_added_extension("pending");
+            {
                 use std::io::Write;
                 let tmp = pending.with_added_extension("tmp");
                 let mut staged = std::fs::File::create(&tmp)?;
                 staged.write_all(db_bytes)?;
                 staged.sync_all()?;
-                std::fs::rename(tmp, pending)?;
+                std::fs::rename(tmp, &pending)?;
                 std::fs::File::open(pending.parent().unwrap())?.sync_all()?;
             }
             let mut c = store.meta.lock().unwrap();
@@ -1134,19 +1055,11 @@ impl RaftStateMachine<C> for Store {
                 }
             }
             drop(c);
-            let pending_events = {
-                let events = if store.events.watched_tables().is_empty() {
-                    Vec::new()
-                } else {
-                    diff_rows(watched_rows(&app, &store.events)?, &source)?
-                };
-                copy_database(&source, &mut app)?;
-                events
-            };
+            let before = pin_database(&store.app_path)?;
+            copy_database(&source, &mut app)?;
             drop(app);
-            if let Some(pending) = pending_file {
-                std::fs::remove_file(pending)?;
-            }
+            let pending_events = diff_rows(watched_rows(&before, &store.events)?, &source)?;
+            std::fs::remove_file(pending)?;
             for event in pending_events {
                 store.events.send(event);
             }
@@ -1172,8 +1085,16 @@ pub(crate) struct Roster {
     pub peers: std::collections::BTreeMap<u64, crate::Peer>,
     #[serde(default)]
     pub removed: std::collections::BTreeSet<Vec<u8>>,
-    pub invites: std::collections::BTreeSet<Vec<u8>>,
+    pub invites: std::collections::BTreeSet<(Vec<u8>, u64)>,
 }
+impl Roster {
+    pub fn valid_invite(&self, key: &[u8], now: u64) -> bool {
+        self.invites
+            .iter()
+            .any(|(k, expires)| k == key && *expires > now)
+    }
+}
+
 impl Store {
     pub(crate) fn roster(&self) -> Arc<Roster> {
         self.roster.read().unwrap().clone()
@@ -1215,9 +1136,11 @@ impl Store {
 
 #[tokio::test]
 async fn snapshot_events_describe_committed_differences() {
-    let mut store = Store::init(
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init_at(
+        dir.path().join("app.db"),
         Connection::open_in_memory().unwrap(),
-        Connection::open_in_memory().unwrap(),
+        Connection::open(dir.path().join("app.db")).unwrap(),
     )
     .unwrap();
     store
@@ -1257,7 +1180,7 @@ async fn disk_snapshot_builds_from_readonly_connection_without_json_bloat() {
     let meta = Connection::open(dir.path().join("synchronized.db")).unwrap();
     let app_path = dir.path().join("app.db");
     let app = Connection::open(&app_path).unwrap();
-    let mut store = Store::init_at(Some(app_path.clone()), meta, app).unwrap();
+    let mut store = Store::init_at(app_path.clone(), meta, app).unwrap();
     store
         .app
         .lock()
@@ -1278,7 +1201,7 @@ async fn disk_snapshot_builds_from_readonly_connection_without_json_bloat() {
     let dir2 = tempfile::tempdir().unwrap();
     let app2_path = dir2.path().join("app.db");
     let mut store2 = Store::init_at(
-        Some(app2_path.clone()),
+        app2_path.clone(),
         Connection::open(dir2.path().join("synchronized.db")).unwrap(),
         Connection::open(&app2_path).unwrap(),
     )
@@ -1303,7 +1226,7 @@ async fn disk_snapshot_builds_cleanly_during_concurrent_writes() {
     let dir = tempfile::tempdir().unwrap();
     let app_path = dir.path().join("app.db");
     let mut store = Store::init_at(
-        Some(app_path.clone()),
+        app_path.clone(),
         Connection::open(dir.path().join("synchronized.db")).unwrap(),
         Connection::open(&app_path).unwrap(),
     )
@@ -1330,7 +1253,8 @@ async fn disk_snapshot_builds_cleanly_during_concurrent_writes() {
     }
     writer.await.unwrap();
     for snap in snapshots {
-        let (_hdr, db_bytes) = unpack_snapshot(&snap.snapshot).unwrap();
+        let (_hdr, db_bytes): (SnapshotHeader, &[u8]) =
+            crate::codec::from_slice(&snap.snapshot).unwrap();
         let mem = memory(db_bytes).unwrap();
         let count: i64 = mem
             .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
@@ -1345,7 +1269,7 @@ fn restart_publishes_only_a_committed_snapshot() {
     let path = dir.path().join("app.db");
     let open = || {
         Store::init_at(
-            Some(path.clone()),
+            path.clone(),
             Connection::open(dir.path().join("meta.db")).unwrap(),
             Connection::open(&path).unwrap(),
         )
@@ -1378,9 +1302,11 @@ fn restart_publishes_only_a_committed_snapshot() {
 
 #[tokio::test]
 async fn follower_wait_observes_stop_before_subscribing() {
-    let store = Store::init(
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init_at(
+        dir.path().join("app.db"),
         Connection::open_in_memory().unwrap(),
-        Connection::open_in_memory().unwrap(),
+        Connection::open(dir.path().join("app.db")).unwrap(),
     )
     .unwrap();
     let stop = watch::Sender::new(true);

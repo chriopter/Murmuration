@@ -1,6 +1,6 @@
 use futures_util::future::join_all;
 use murmuration::{Config, Node, Row};
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -87,7 +87,7 @@ fn row(i: usize) -> Row {
     Row {
         id: format!("row-{i:03}"),
         value: format!("value {i}"),
-        blob: Some(vec![0, i as u8, 255]),
+        blob: None,
     }
 }
 fn count(n: &Node, sql: &str) -> usize {
@@ -117,10 +117,10 @@ min_zones = 3"#,
     )
     .await;
     let n = &c.nodes[0];
-    let zoned = n.holders("zoned\0id");
+    let zoned = n.placement("zoned\0id", &[]);
     assert_eq!(zoned.len(), 2);
     assert!(zoned.contains(&c.nodes[2].id()));
-    assert_eq!(n.holders("two\0id").len(), 2);
+    assert_eq!(n.placement("two\0id", &[]).len(), 2);
     n.put_stray("notice", row(0)).await.unwrap();
     let mut changed = row(0);
     changed.value.push('!');
@@ -135,22 +135,11 @@ min_zones = 3"#,
     })
     .await;
     assert_eq!(
-        n.stray_rows("notice", &row(0).id).await.unwrap(),
-        vec![row(0)]
+        n.get_stray_from("notice", &row(0).id, &[]).await.unwrap(),
+        Some(row(0))
     );
     let id = row(0).id;
-    let (a, b) = tokio::join!(
-        n.delete_stray_returning("notice", &id),
-        c.nodes[1].delete_stray_returning("notice", &id)
-    );
-    assert_eq!(
-        [a.unwrap(), b.unwrap()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(),
-        vec![row(0)]
-    );
-
+    n.delete_stray("notice", &id).await.unwrap();
     n.put_stray("notice", row(1)).await.unwrap();
     n.delete_stray("notice", &row(1).id).await.unwrap();
     for holder in &c.nodes {
@@ -180,86 +169,10 @@ min_zones = 3"#,
     .await;
     n.put_stray("unplaceable", row(3)).await.unwrap();
     assert_eq!(
-        n.stray_rows("unplaceable", &row(3).id).await.unwrap(),
-        [row(3)]
-    );
-    c.finish().await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn three_node_storage_and_repair() {
-    let mut c = Cluster::start(3).await;
-    let addr = "inbox";
-    let n = &c.nodes;
-    for i in 0..12 {
-        n[i % 3].put(addr, row(i)).await.unwrap()
-    }
-    n[1].put(addr, row(3)).await.unwrap();
-    assert_eq!(n[2].rows(addr).await.unwrap().len(), 12);
-    n[2].delete(&row(3).id).await.unwrap();
-    n[0].put(addr, row(3)).await.unwrap();
-    let expected: Vec<_> = (0..12).filter(|i| *i != 3).map(row).collect();
-    assert_eq!(n[1].rows(addr).await.unwrap(), expected);
-    let dead = n
-        .iter()
-        .position(|node| node.id() == n[0].holders(addr)[0])
-        .unwrap();
-    let other = (dead + 1) % 3;
-    n[dead].stop().await.unwrap();
-    eventually(|| n[other].live_members().len() == 2).await;
-    assert_eq!(n[other].rows(addr).await.unwrap(), expected);
-    eventually(|| {
-        n.iter()
-            .enumerate()
-            .filter(|(i, _)| *i != dead)
-            .all(|(_, node)| {
-                count(
-                    node,
-                    "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
-                ) == 11
-                    && count(
-                        node,
-                        "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
-                    ) == 1
-            })
-    })
-    .await;
-    assert_eq!(n[other].rows(addr).await.unwrap(), expected);
-    c.nodes[dead] = Node::start(c.cfg[dead].clone()).await.unwrap();
-    eventually(|| {
-        c.nodes.iter().all(|node| {
-            count(node, "SELECT count(*) FROM stray.records")
-                == if node.holders(addr).contains(&node.id()) {
-                    12
-                } else {
-                    0
-                }
-        }) && c
-            .nodes
-            .iter()
-            .all(|n| n.holders(addr) == c.nodes[dead].holders(addr))
-    })
-    .await;
-    c.finish().await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn five_node_concurrent_delete_returning() {
-    let c = Cluster::start(5).await;
-    for i in 0..100 {
-        c.nodes[i % 5].put("work", row(i)).await.unwrap();
-    }
-    let batches = join_all(c.nodes.iter().map(|node| async move {
-        let mut ids = vec![];
-        while let Some(r) = node.delete_returning("work").await.unwrap() {
-            ids.push(r.id)
-        }
-        ids
-    }))
-    .await;
-    let all: Vec<_> = batches.into_iter().flatten().collect();
-    assert_eq!(all.len(), 100);
-    assert_eq!(
-        all.into_iter().collect::<BTreeSet<_>>(),
-        (0..100).map(|i| row(i).id).collect()
+        n.get_stray_from("unplaceable", &row(3).id, &[])
+            .await
+            .unwrap(),
+        Some(row(3))
     );
     c.finish().await;
 }
@@ -296,7 +209,7 @@ async fn five_node_unique_race_and_transfer() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_sql_and_tombstone_expiry() {
-    let c = Cluster::start(3).await;
+    let c = Cluster::configured(3, "[tables.box]\ntype='stray'").await;
     let db = c.nodes[0].connection().unwrap();
     db.execute_batch(
         "CREATE TABLE local.private(value TEXT); INSERT INTO local.private VALUES ('mine');",
@@ -316,8 +229,19 @@ async fn local_sql_and_tombstone_expiry() {
         ),
         3
     );
-    c.nodes[0].put("box", row(0)).await.unwrap();
-    c.nodes[0].delete(&row(0).id).await.unwrap();
+    c.nodes[0].put_stray("box", row(0)).await.unwrap();
+    c.nodes[0].delete_stray("box", &row(0).id).await.unwrap();
+    // Let every holder finish acknowledging this deletion before changing its timestamp.
+    eventually(|| {
+        c.nodes.iter().all(|n| {
+            count(
+                n,
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+            ) == 1
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
     // Age the persisted markers instead of making the suite wait out the grace.
     for n in &c.nodes {
         n.connection()
@@ -398,7 +322,7 @@ async fn token_replay_and_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn secondary_deletes_returning_without_a_raft_majority() {
+async fn secondary_deletes_without_a_raft_majority() {
     let c = Cluster::configured(3,"[tables.prekey]\ntype='stray'\n[tables.prekey.parity]\npreferred_nodes=['owner_node']\nmin_nodes=2").await;
     let n = &c.nodes;
     let r = Row {
@@ -407,23 +331,17 @@ async fn secondary_deletes_returning_without_a_raft_majority() {
         blob: None,
     };
     n[0].put_stray("prekey", r.clone()).await.unwrap();
-    let secondary = n[0].holders("prekey\0peer-0")[1];
+    let secondary = n[0].placement("prekey\0peer-0", &[])[1];
     let holder = n.iter().find(|p| p.id() == secondary).unwrap();
     eventually(|| count(holder, "SELECT count(*) FROM stray.records") == 1).await;
     for node in n.iter().filter(|p| p.id() != secondary) {
         node.stop().await.unwrap();
     }
     eventually(|| holder.live_members() == [secondary]).await;
-    assert_eq!(
-        holder
-            .delete_stray_returning("prekey", "peer-0")
-            .await
-            .unwrap(),
-        Some(r)
-    );
+    holder.delete_stray("prekey", &r.id).await.unwrap();
     assert!(
         holder
-            .delete_stray_returning("prekey", "peer-0")
+            .get_stray_from("prekey", &r.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -432,20 +350,22 @@ async fn secondary_deletes_returning_without_a_raft_majority() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn leave_hands_off_single_copies_in_write_order() {
+async fn leave_hands_off_single_copies() {
     let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\n[tables.queue.parity]\npreferred_nodes=['peer-1']\nmin_nodes=1").await;
     let home = &c.nodes[1];
     home.put_stray("queue", row(9)).await.unwrap();
     home.put_stray("queue", row(1)).await.unwrap();
     home.leave().await.unwrap();
     assert!(!c.nodes[0].live_members().contains(&home.id()));
-    assert_eq!(
-        c.nodes[0]
-            .delete_stray_returning("queue", "peer-1")
-            .await
-            .unwrap(),
-        Some(row(9))
-    );
+    for i in [9, 1] {
+        assert_eq!(
+            c.nodes[0]
+                .get_stray_from("queue", &row(i).id, &[])
+                .await
+                .unwrap(),
+            Some(row(i))
+        );
+    }
     c.finish().await;
 }
 
@@ -467,18 +387,11 @@ async fn list_home_stores_at_both_homes_with_parity() {
         })
     })
     .await;
-    for key in ["peer-1", recipient] {
-        assert_eq!(n.stray_rows("mail", key).await.unwrap(), [r.clone()]);
-    }
-    let (sender_take, recipient_take) = tokio::join!(
-        n.delete_stray_returning("mail", "peer-1"),
-        n.delete_stray_returning("mail", recipient)
+    assert_eq!(
+        n.get_stray_from("mail", &r.id, &[]).await.unwrap(),
+        Some(r.clone())
     );
-    let claimed: Vec<_> = [sender_take.unwrap(), recipient_take.unwrap()]
-        .into_iter()
-        .flatten()
-        .collect();
-    assert_eq!(claimed, [r]);
+    n.delete_stray("mail", &r.id).await.unwrap();
     for (i, node) in c.nodes.iter().enumerate() {
         assert_eq!(
             count(
@@ -541,11 +454,11 @@ async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
     .await;
     let n = &c.nodes[0];
     let r = row(0);
-    assert_eq!(n.holders("broadcast\0row-000").len(), 3);
+    assert_eq!(n.placement("broadcast\0row-000", &[]).len(), 3);
     n.put_stray("broadcast", r.clone()).await.unwrap();
     assert_eq!(
-        n.stray_rows("broadcast", &r.id).await.unwrap(),
-        std::slice::from_ref(&r)
+        n.get_stray_from("broadcast", &r.id, &[]).await.unwrap(),
+        Some(r.clone())
     );
     eventually(|| {
         c.nodes.iter().all(|p| {
@@ -591,8 +504,11 @@ async fn percentage_parity_refills_a_lost_spare() {
     assert_eq!(initial.iter().filter(|&&present| present).count(), 3);
     let reader = initial.iter().position(|present| !*present).unwrap();
     assert_eq!(
-        c.nodes[reader].stray_rows("mail", &r.id).await.unwrap(),
-        [r.clone()]
+        c.nodes[reader]
+            .get_stray_from("mail", &r.id, &[])
+            .await
+            .unwrap(),
+        Some(r.clone())
     );
     let spare = (0..5).find(|&i| i != 1 && initial[i]).unwrap();
     c.nodes[spare].stop().await.unwrap();
@@ -618,7 +534,10 @@ async fn repair_returns_a_row_to_its_restarted_home() {
     c.nodes[0].put_stray("mail", r.clone()).await.unwrap();
     let sql = "SELECT count(*) FROM stray.records";
     eventually(|| c.nodes[..2].iter().all(|n| count(n, sql) == 1)).await;
-    assert_eq!(c.nodes[1].stray_rows("mail", "peer-2").await.unwrap(), [r]);
+    assert_eq!(
+        c.nodes[1].get_stray_from("mail", &r.id, &[]).await.unwrap(),
+        Some(r)
+    );
     // A restart must also find the holders when only the seed address is current.
     c.cfg[2].cluster.seeds = vec![c.cfg[0].node.listen.to_string()];
     {
@@ -695,7 +614,13 @@ async fn stray_write_and_mesh_read_precede_parity() {
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
     eventually(|| reader.live_members().len() == 2).await;
-    assert_eq!(reader.stray_rows("triplicate", &r.id).await.unwrap(), [r]);
+    assert_eq!(
+        reader
+            .get_stray_from("triplicate", &r.id, &[])
+            .await
+            .unwrap(),
+        Some(r)
+    );
     reader
         .connection()
         .unwrap()
@@ -742,7 +667,25 @@ async fn stray_read_combines_home_and_other_holders() {
             .unwrap();
         }
     }
-    let rows = c.nodes[1].stray_rows("inbox", "peer-0").await.unwrap();
+    for node in &c.nodes[1..] {
+        node.connection()
+            .unwrap()
+            .execute_batch(
+                "BEGIN;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO stray.__murm_deleted_inbox SELECT printf('%05d',i),'msg' FROM n;
+             INSERT INTO stray.records(id,addr,value,blob,deleted)
+             SELECT 'inbox'||char(0)||id,'inbox'||char(0)||id,'',0,unixepoch()
+             FROM stray.__murm_deleted_inbox WHERE id<'a';
+             COMMIT;",
+            )
+            .unwrap();
+    }
+    let rows = c.nodes[1]
+        .query_stray("inbox", "", &[], "id", 10)
+        .await
+        .unwrap()
+        .rows;
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         ["b", "c"]
@@ -780,13 +723,7 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(a.err().or(b.err()).unwrap().to_string().contains("UNIQUE"));
     c.nodes[1]
-        .execute_synced_with_file(
-            "INSERT INTO profile(id,value) VALUES(?,?) RETURNING id",
-            &["alice", "profile"],
-            "profile",
-            "id",
-            vec![0, 255],
-        )
+        .execute_synced("INSERT INTO profile VALUES('alice','profile')", &[])
         .await
         .unwrap();
     c.nodes[2]
@@ -850,13 +787,6 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         })
         .collect();
     assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
-    assert_eq!(
-        count(
-            &c.nodes[2],
-            "SELECT count(*) FROM synchronized.profile_attachments WHERE file=x'00ff'"
-        ),
-        1
-    );
     c.nodes[1]
         .execute_synced(
             "DELETE FROM account WHERE name=?",
@@ -911,6 +841,14 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
             }
             sleep(Duration::from_millis(100)).await;
         }
+        // A client that disconnects mid-command or never finishes its request
+        // must not prevent later commands from reaching the node.
+        use std::io::Write;
+        let socket = c.dir.join("cli/admin.sock");
+        let mut broken = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        broken.write_all(&[0xff]).unwrap();
+        drop(broken);
+        let _idle = std::os::unix::net::UnixStream::connect(socket).unwrap();
         for args in [vec!["remove", "cli"], vec!["leave"]] {
             let output = command().args(args).output().unwrap();
             if !output.status.success() || output.stdout != b"ok\n" {
@@ -1060,7 +998,9 @@ min_zones=2"#).await;
     });
     written.unwrap();
     assert_eq!(
-        n[2].get_stray("inbox", "immediate").await.unwrap(),
+        n[2].get_stray_from("inbox", "immediate", &[])
+            .await
+            .unwrap(),
         Some(routed.clone())
     );
     let params = [Value::Text("peer-1".into())];
@@ -1083,7 +1023,7 @@ min_zones=2"#).await;
             )
             .unwrap();
             tx.execute(
-                "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+                "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,'',0)",
                 rusqlite::params![format!("inbox\0{rank}"), format!("inbox\0{home}")],
             )
             .unwrap();
@@ -1098,7 +1038,7 @@ min_zones=2"#).await;
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO stray.records(id,addr,value,blob,deleted,materialized) VALUES(?,?,'',0,?,1)",
+        "INSERT INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'',0,?)",
         rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2", i64::MAX],
     )
     .unwrap();
@@ -1131,7 +1071,7 @@ min_zones=2"#).await;
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+        "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,'',0)",
         ["inbox\0fallback", "inbox\0peer-1"],
     )
     .unwrap();
@@ -1198,7 +1138,10 @@ async fn large_files_stream_to_reader_and_parity_holder() {
             .put_stray_reader("files", row, tokio_util::io::StreamReader::new(source))
             .await
             .unwrap();
-        let mut reader = c.nodes[2].open_stray_file("files", &id).await.unwrap();
+        let mut reader = c.nodes[2]
+            .open_stray_file_from("files", &id, None)
+            .await
+            .unwrap();
         let qualified = format!("files\0{id}");
         let slot = || {
             c.nodes[1]
@@ -1309,7 +1252,10 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
     use tokio::io::AsyncReadExt;
     let c = Cluster::configured(3, "[tables.media]\ntype='stray'").await;
     let r = row(7);
-    c.nodes[0].put_stray("media", r.clone()).await.unwrap();
+    c.nodes[0]
+        .put_stray_reader("media", r.clone(), &[0, 7, 255][..])
+        .await
+        .unwrap();
     eventually(|| {
         c.nodes
             .iter()
@@ -1326,8 +1272,8 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
     assert!(reader.live_members().contains(&slow.id()));
     timeout(Duration::from_millis(500), async {
         let (metadata, file) = tokio::join!(
-            reader.get_stray("media", &r.id),
-            reader.open_stray_file("media", &r.id)
+            reader.get_stray_from("media", &r.id, &[]),
+            reader.open_stray_file_from("media", &r.id, None)
         );
         let query = reader
             .query_stray(
@@ -1343,7 +1289,7 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
         assert_eq!(metadata.unwrap().unwrap().value, r.value);
         let mut bytes = Vec::new();
         file.unwrap().read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(Some(bytes), r.blob);
+        assert_eq!(bytes, [0, 7, 255]);
     })
     .await
     .unwrap();
@@ -1358,24 +1304,21 @@ async fn preferred_copy_failure_does_not_hold_up_either_writer() {
     for i in 0..2 {
         let mut r = row(i);
         r.value = r#"{"home":"peer-1"}"#.into();
-        let blob = r.blob.take().unwrap();
-        if i == 0 {
-            c.nodes[0]
-                .put_stray_reader("media", r.clone(), blob.as_slice())
-                .await
-                .unwrap();
-        } else {
-            let mut inline = r.clone();
-            inline.blob = Some(blob.clone());
-            c.nodes[0].put_stray("media", inline).await.unwrap();
-        }
+        let blob = [0, i as u8, 255];
+        c.nodes[0]
+            .put_stray_reader("media", r.clone(), blob.as_slice())
+            .await
+            .unwrap();
         assert_eq!(
             count(&c.nodes[0], "SELECT count(*) FROM stray.media"),
             i + 1
         );
         assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.media"), 0);
         assert_eq!(
-            c.nodes[1].get_stray("media", &r.id).await.unwrap(),
+            c.nodes[1]
+                .get_stray_from("media", &r.id, &[])
+                .await
+                .unwrap(),
             Some(r.clone())
         );
         let pinned = c.nodes[1]
@@ -1394,7 +1337,7 @@ async fn preferred_copy_failure_does_not_hold_up_either_writer() {
         assert_eq!(pinned.rows.as_slice(), std::slice::from_ref(&r));
         let mut data = Vec::new();
         c.nodes[1]
-            .open_stray_file("media", &r.id)
+            .open_stray_file_from("media", &r.id, None)
             .await
             .unwrap()
             .read_to_end(&mut data)
@@ -1418,8 +1361,11 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
     let mut c = Cluster::configured(3, "[tables.media]\ntype='stray'\n[tables.media.parity]\npreferred_nodes=['home']\nmin_nodes=2").await;
     let mut r = row(0);
     r.value = r#"{"home":"peer-1"}"#.into();
-    c.nodes[1].put_stray("media", r.clone()).await.unwrap();
-    let holders = c.nodes[1].holders("media\0peer-1");
+    c.nodes[1]
+        .put_stray_reader("media", r.clone(), &[0, 0, 255][..])
+        .await
+        .unwrap();
+    let holders = c.nodes[1].placement("media\0peer-1", &[]);
     let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
     let reader = c
         .nodes
@@ -1433,13 +1379,13 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
     std::fs::write(c.cfg[spare].node.data_dir.join("blobs/1"), b"spare").unwrap();
     let mut bytes = Vec::new();
     reader
-        .open_stray_file("media", &r.id)
+        .open_stray_file_from("media", &r.id, None)
         .await
         .unwrap()
         .read_to_end(&mut bytes)
         .await
         .unwrap();
-    assert_eq!(bytes, r.blob.unwrap());
+    assert_eq!(bytes, [0, 0, 255]);
     bytes.clear();
     reader
         .open_stray_file_from("media", &r.id, Some(holders[1]))
@@ -1457,7 +1403,7 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
     assert!(!c.cfg[1].node.data_dir.join("blobs/1").exists());
     bytes.clear();
     reader
-        .open_stray_file("media", &r.id)
+        .open_stray_file_from("media", &r.id, None)
         .await
         .unwrap()
         .read_to_end(&mut bytes)
@@ -1532,7 +1478,7 @@ async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
         );
         let ids: Vec<_> = expected.iter().map(|p| p.id).collect();
         for writer in &c.nodes {
-            assert_eq!(writer.holders(&format!("mail\0{value}")), ids);
+            assert_eq!(writer.placement(&format!("mail\0{value}"), &[]), ids);
         }
     }
     c.finish().await;
@@ -1596,7 +1542,7 @@ async fn follower_read_your_writes_immediately_after_synced_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelled_synced_write_keeps_sql_lock_until_apply() {
+async fn cancelled_synced_write_preserves_concurrent_commits() {
     let c = Cluster::start(3).await;
     let n = &c.nodes;
     n[0].execute_synced(
@@ -1606,8 +1552,6 @@ async fn cancelled_synced_write_keeps_sql_lock_until_apply() {
     .await
     .unwrap();
     // Repeatedly cancel follower writes mid-flight while concurrent writes proceed.
-    // sql_lock must never be released before an in-flight Raft write finishes applying,
-    // so subsequent writes never hit "synced database changed during write".
     for round in 0..5 {
         let base = round * 10000;
         let follower1 = n[1].clone();
@@ -1670,7 +1614,7 @@ min_nodes = 2"#,
         tx.execute("INSERT INTO stray.inbox VALUES('planted', 'peer-1', 1)", [])
             .unwrap();
         tx.execute(
-            "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+            "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,'',0)",
             ["inbox\0planted", "inbox\0peer-1"],
         )
         .unwrap();
@@ -1713,7 +1657,7 @@ min_nodes = 2"#,
 
     // Also verify missing file returns io::ErrorKind::NotFound.
     let missing_err = n[1]
-        .open_stray_file("inbox", "nonexistent")
+        .open_stray_file_from("inbox", "nonexistent", None)
         .await
         .err()
         .unwrap();
@@ -1736,7 +1680,7 @@ min_nodes = 2"#,
     let mut r = row(42);
     r.value = r#"{"home":"peer-1"}"#.into();
     c.nodes[1].put_stray("mail", r.clone()).await.unwrap();
-    let holders = c.nodes[1].holders("mail\0peer-1");
+    let holders = c.nodes[1].placement("mail\0peer-1", &[]);
     assert_eq!(holders.len(), 2);
     let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
     eventually(|| {
@@ -1757,7 +1701,13 @@ min_nodes = 2"#,
         ),
         1
     );
-    assert!(c.nodes[1].get_stray("mail", &r.id).await.unwrap().is_none());
+    assert!(
+        c.nodes[1]
+            .get_stray_from("mail", &r.id, &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Bring the spare back online; parity must propagate the tombstone to it.
     c.nodes[spare] = Node::start(c.cfg[spare].clone()).await.unwrap();

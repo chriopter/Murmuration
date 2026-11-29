@@ -2,7 +2,7 @@ use crate::{Result, err};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
     #[serde(default)]
     pub zone: String,
@@ -10,25 +10,6 @@ pub struct Peer {
     pub name: String,
     pub addr: SocketAddr,
     pub key: Vec<u8>,
-}
-// Empty zones were omitted from signed JSON admissions before zones were supported.
-impl Serialize for Peer {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let zone = !serializer.is_human_readable() || !self.zone.is_empty();
-        let mut peer = serializer.serialize_struct("Peer", 4 + usize::from(zone))?;
-        if zone {
-            peer.serialize_field("zone", &self.zone)?;
-        }
-        peer.serialize_field("id", &self.id)?;
-        peer.serialize_field("name", &self.name)?;
-        peer.serialize_field("addr", &self.addr)?;
-        peer.serialize_field("key", &self.key)?;
-        peer.end()
-    }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,51 +63,7 @@ pub struct Config {
 }
 impl Config {
     pub fn from_toml(input: &str) -> Result<Self> {
-        let doc: toml::Table = toml::from_str(input).map_err(err)?;
-        if let Some(tables) = doc.get("tables").and_then(toml::Value::as_table) {
-            for (name, rule) in tables {
-                let kind = rule.get("type").and_then(toml::Value::as_str);
-                if kind == Some("roaming") {
-                    return Err(err("type 'roaming' was renamed to 'stray'"));
-                }
-                if rule.get("eventually_all").is_some()
-                    || rule
-                        .get("parity")
-                        .and_then(|p| p.get("eventually_all"))
-                        .is_some()
-                {
-                    return Err(err(
-                        "replace eventually_all with share = 1.0 in the parity rule",
-                    ));
-                }
-                if kind == Some("synchronized") {
-                    return Err(err("type 'synchronized' was renamed to 'synced'"));
-                }
-                if kind == Some("synced") && rule.get("parity").is_some() {
-                    return Err(err("parity on synced tables is not supported yet"));
-                }
-                for (old, new) in [
-                    ("store_on", "preferred_nodes"),
-                    ("eventually", "share = 1.0"),
-                    ("spread", "share = 1.0"),
-                    ("home", "preferred_nodes"),
-                    ("key", "preferred_nodes"),
-                    ("holders", "preferred_nodes"),
-                    ("copies", "min_nodes"),
-                    ("parity", "min_nodes or share"),
-                ] {
-                    if rule
-                        .get(old)
-                        .is_some_and(|v| old != "parity" || !v.is_table())
-                    {
-                        return Err(err(format!(
-                            "replace {old} with {new} in [tables.{name}.parity]"
-                        )));
-                    }
-                }
-            }
-        }
-        let cfg: Self = doc.try_into().map_err(err)?;
+        let cfg: Self = toml::from_str(input).map_err(err)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -189,32 +126,6 @@ fn share_alone_rounds_up_on_ten_members() {
     let rule: Parity = toml::from_str("share = 0.31").unwrap();
     assert_eq!(rule.required_copies(10, 0), 4);
 }
-
-#[test]
-fn rejects_old_configuration_with_migration_hints() {
-    let example = include_str!("../murmuration.example.toml");
-    for (rule, hint) in [
-        ("type='roaming'", "stray"),
-        (
-            "type='stray'\n[tables.old.parity]\neventually_all=true",
-            "share = 1.0",
-        ),
-        ("type='synchronized'", "synced"),
-        ("type='synced'\n[tables.old.parity]", "not supported yet"),
-        ("type='stray'\nparity='all'", "min_nodes"),
-        ("type='stray'\nstore_on='id'", "preferred_nodes"),
-        ("type='stray'\neventually='all'", "share = 1.0"),
-        ("type='stray'\nspread='all'", "share = 1.0"),
-        ("type='stray'\nhome='id'", "preferred_nodes"),
-        ("type='stray'\nkey='id'", "preferred_nodes"),
-        ("type='stray'\nholders=['id']", "preferred_nodes"),
-        ("type='stray'\ncopies=2", "min_nodes"),
-    ] {
-        let error = Config::from_toml(&format!("{example}\n[tables.old]\n{rule}")).unwrap_err();
-        assert!(error.to_string().contains(hint), "{error}");
-    }
-}
-
 #[test]
 fn rejects_invalid_parity() {
     let example = include_str!("../murmuration.example.toml");
@@ -235,6 +146,22 @@ fn rejects_invalid_parity() {
             ))
             .is_err(),
             "{field}"
+        );
+    }
+}
+
+#[test]
+fn rejects_obsolete_table_options() {
+    let example = include_str!("../murmuration.example.toml");
+    for rule in [
+        "type='roaming'",
+        "type='synchronized'",
+        "type='synced'\n[tables.old.parity]",
+        "type='stray'\nstore_on='id'",
+    ] {
+        assert!(
+            Config::from_toml(&format!("{example}\n[tables.old]\n{rule}")).is_err(),
+            "{rule}"
         );
     }
 }

@@ -43,12 +43,16 @@ impl Mesh for Node {
         req: Request<tonic::Streaming<Packet>>,
     ) -> std::result::Result<Response<Packet>, Status> {
         let sender = self.require_member(&req)?;
-        self.note_inbound_peer(sender);
         let mut stream = req.into_inner();
         let header = stream
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("missing header"))?;
+        if header.method == "handoff" {
+            self.0.links.seen.lock().unwrap().leave(sender);
+        } else {
+            self.note_inbound_peer(sender)
+        }
         if header.method == "snapshot" {
             let (v, meta, expected): (VoteOf<C>, SnapshotMetaOf<C>, u64) =
                 crate::codec::from_slice(&header.data).map_err(invalid)?;
@@ -88,29 +92,28 @@ impl Mesh for Node {
                 }));
             }
         }
-        let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir).map_err(failed)?;
-        let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(failed)?);
+        let (tmp, mut out) = self.incoming_file().await.map_err(failed)?;
         use tokio::io::AsyncWriteExt;
+        let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let mut received = 0;
         while let Some(chunk) = stream.message().await? {
             received += chunk.data.len() as u64;
             if received > expected {
                 return Err(invalid("file length exceeded"));
             }
+            digest.update(&chunk.data);
             out.write_all(&chunk.data).await.map_err(failed)?;
         }
         if received != expected {
             return Err(invalid("incomplete file"));
         }
         out.flush().await.map_err(failed)?;
-        record.path = Some(tmp.path().to_owned());
+        record.digest = Some(digest.finish().as_ref().to_vec());
+        record.path = Some(tmp.to_path_buf());
         let data = match header.method.as_str() {
             "merge" => crate::codec::to_vec(&self.merge(&record).await.map_err(io_to_status)?),
-            "first_copy" => {
+            "handoff" | "first_copy" => {
                 crate::codec::to_vec(&self.first_copy(&record).await.map_err(io_to_status)?)
-            }
-            "insert_copy" => {
-                crate::codec::to_vec(&self.insert_copy(&record).await.map_err(io_to_status)?)
             }
             _ => return Err(invalid("unknown upload")),
         }
@@ -153,55 +156,39 @@ impl Mesh for Node {
     ) -> std::result::Result<Response<PacketStream>, Status> {
         let sender = self.require_member(&req)?;
         self.note_inbound_peer(sender);
-        use futures_util::{StreamExt, stream};
         let packet = req.into_inner();
-        let mut header = None;
-        let file = if packet.method == "claim" {
-            let (addr, id): (String, String) =
-                crate::codec::from_slice(&packet.data).map_err(invalid)?;
-            let a = addr.clone();
-            let k = id.clone();
-            let claimed = self
-                .with_target(move |t| t.claim(&a, &k))
-                .await
-                .map_err(io_to_status)?;
-            let (row, file) = match claimed {
-                Some((row, file)) => {
-                    self.delete(&id).await.map_err(io_to_status)?;
-                    (Some((row, file.is_some())), file)
-                }
-                None => (None, None),
-            };
-            header = Some(Ok(Packet {
-                method: String::new(),
-                data: crate::codec::to_vec(&row).map_err(failed)?,
-            }));
-            file
-        } else {
-            let id: String = crate::codec::from_slice(&packet.data).map_err(invalid)?;
-            Some(
-                self.with_target(move |t| t.open_file(&id))
-                    .await
-                    .map_err(io_to_status)?,
-            )
-        };
-        let chunks = file.into_iter().map(|file| {
-            crate::mesh::file_chunks(tokio::fs::File::from_std(file)).map(|r| r.map_err(failed))
-        });
+        let id: String = crate::codec::from_slice(&packet.data).map_err(invalid)?;
+        let file = self
+            .with_target(move |t| t.open_file(&id))
+            .await
+            .map_err(io_to_status)?;
         Ok(Response::new(Box::pin(
-            stream::iter(header).chain(stream::iter(chunks).flatten()),
+            crate::mesh::file_chunks(tokio::fs::File::from_std(file)).map(|r| r.map_err(failed)),
         )))
     }
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
         let key = peer_key(&req)?;
         let p = req.into_inner();
         if p.method == "join" {
-            let (peer, secret): (crate::Peer, Vec<u8>) = crate::codec::from_slice(&p.data)
+            let (peer, signature): (crate::Peer, Vec<u8>) = crate::codec::from_slice(&p.data)
                 .map_err(|_| Status::invalid_argument("invalid join"))?;
-            if peer.key != key || peer.id != crate::auth::node_id(&key) {
+            if !self
+                .0
+                .links
+                .store
+                .roster()
+                .valid_invite(&key, crate::auth::now())
+                || peer.id != crate::auth::node_id(&peer.key)
+                || aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ED25519,
+                    &peer.key,
+                )
+                .verify(&serde_json::to_vec(&peer).map_err(failed)?, &signature)
+                .is_err()
+            {
                 return Err(Status::permission_denied("identity mismatch"));
             }
-            let peers = self.admit(peer, secret).await.map_err(|e| match e.kind() {
+            let peers = self.admit(peer, key).await.map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => io_to_status(e),
                 _ => Status::permission_denied(e.to_string()),
             })?;
@@ -220,9 +207,6 @@ impl Mesh for Node {
             }
             let data = if p.method == "membership" {
                 let state = if member {
-                    if let Ok(link) = self.0.links.get(id) {
-                        link.mark_returning();
-                    }
                     self.note_inbound_peer(id);
                     Some(
                         store
@@ -253,7 +237,9 @@ impl Mesh for Node {
             return Err(Status::permission_denied("unknown member"));
         }
         let sender = crate::auth::node_id(&key);
-        if p.method != "leaving" {
+        if p.method == "handoff" {
+            self.0.links.seen.lock().unwrap().leave(sender);
+        } else if p.method != "leaving" {
             self.note_inbound_peer(sender);
         }
         let data = self.dispatch(&p, sender).await.map_err(io_to_status)?;
@@ -289,20 +275,10 @@ impl Node {
         let raft = &self.0.raft;
         match p.method.as_str() {
             "leaving" => {
-                self.0.links.get(sender)?.mark_leaving();
-                self.0.links.evict(sender);
+                self.0.links.seen.lock().unwrap().leave(sender);
                 reply!(())
             }
-            "ping" => reply!(
-                self.0
-                    .links
-                    .seen
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(id, (_, rtt))| (*id, *rtt))
-                    .collect::<BTreeMap<_, _>>()
-            ),
+            "ping" => reply!(()),
             "append" => {
                 let r: StreamAppendResult<C> = raft
                     .append_entries(arg!())
@@ -315,15 +291,8 @@ impl Node {
             "prevote" => reply!(raft.pre_vote(arg!()).await.map_err(err)?),
             "transfer" => reply!(raft.handle_transfer_leader(arg!()).await.map_err(err)?),
             "invite" => reply!(self.issue_invite().await?),
-            "write" => {
-                let (statements, file): (
-                    crate::value::Statements,
-                    Option<crate::synchronized::Attachment>,
-                ) = arg!();
-                reply!(self.write_sql(statements, file).await?)
-            }
-            "first_copy" => reply!(self.first_copy(&arg!()).await?),
-            "insert_copy" => reply!(self.insert_copy(&arg!()).await?),
+            "handoff" | "first_copy" => reply!(self.first_copy(&arg!()).await?),
+            "write" => reply!(self.write_sql(arg!()).await?),
             "remove" => {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
@@ -333,13 +302,13 @@ impl Node {
                 let id: String = arg!();
                 reply!(self.with_target(move |t| t.find_addr(&id)).await?)
             }
-            "locate" => {
-                let id: String = arg!();
-                reply!(self.with_target(move |t| t.tombstone(&id)).await?)
+            "deleted_ids" => {
+                let ids: Vec<String> = arg!();
+                reply!(self.with_target(move |t| t.deleted_ids(&ids)).await?)
             }
-            "candidate" => {
-                let addr: String = arg!();
-                reply!(self.with_target(move |t| t.candidate(&addr)).await?)
+            "lookup" => {
+                let id: String = arg!();
+                reply!(self.with_target(move |t| t.lookup(&id)).await?)
             }
             _ => Err(err("unknown method")),
         }

@@ -1,7 +1,7 @@
 use crate::{Peer, Result, err, synchronized::Store};
 use aws_lc_rs::{
     digest::{SHA256, digest},
-    rand::{SecureRandom, SystemRandom},
+    rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair as _},
 };
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
@@ -35,6 +35,9 @@ impl Identity {
             }
             Err(e) => return Err(e),
         };
+        Self::from_der(der)
+    }
+    pub fn from_der(der: Vec<u8>) -> Result<Self> {
         let pair = Ed25519KeyPair::from_pkcs8(&der).map_err(err)?;
         let key = KeyPair::from_der_and_sign_algo(
             &PrivatePkcs8KeyDer::from(der.clone()).into(),
@@ -89,10 +92,14 @@ pub fn node_id(key: &[u8]) -> u64 {
 pub fn hash(data: &[u8]) -> Vec<u8> {
     digest(&SHA256, data).as_ref().to_vec()
 }
-pub fn secret() -> Result<Vec<u8>> {
-    let mut v = vec![0; 32];
-    SystemRandom::new().fill(&mut v).map_err(err)?;
-    Ok(v)
+pub fn invite_key() -> Result<Vec<u8>> {
+    Ok(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(err)?
+        .as_ref()
+        .to_vec())
+}
+pub fn now() -> u64 {
+    rustls::pki_types::UnixTime::now().as_secs()
 }
 pub fn public(cert: &CertificateDer<'_>) -> Result<Vec<u8>> {
     let (_, cert) =
@@ -121,6 +128,41 @@ use rustls::{
     pki_types::{ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
 };
+macro_rules! signature_verification {
+    () => {
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+    };
+}
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
@@ -140,37 +182,7 @@ impl ServerCertVerifier for Verifier {
         Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
+    signature_verification!();
 }
 
 impl ClientCertVerifier for Verifier {
@@ -182,13 +194,13 @@ impl ClientCertVerifier for Verifier {
         &self,
         end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         let pubkey = public(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
         if !matches!(self,Self::Members(s) if {
             let r = s.roster();
-            r.peers.values().any(|p| p.key == pubkey) || r.removed.contains(&pubkey) || !r.invites.is_empty()
+            r.peers.values().any(|p| p.key == pubkey) || r.removed.contains(&pubkey) || r.valid_invite(&pubkey,now.as_secs())
         }) {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -197,35 +209,30 @@ impl ClientCertVerifier for Verifier {
         Ok(ClientCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
-        )
-    }
+    signature_verification!();
+}
 
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+#[test]
+fn invite_tls_accepts_only_the_ticket_key_before_expiry() {
+    use rusqlite::Connection;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let app = Connection::open(&path).unwrap();
+    let store = Store::init_at(path, Connection::open_in_memory().unwrap(), app).unwrap();
+    let ticket = Identity::from_der(invite_key().unwrap()).unwrap();
+    let other = Identity::from_der(invite_key().unwrap()).unwrap();
+    let mut roster = crate::synchronized::Roster::default();
+    roster.invites.insert((ticket.key(), 100));
+    store.seed(roster, None).unwrap();
+    let verifier = Verifier::Members(store);
+    let verify = |id: &Identity, at| {
+        verifier.verify_client_cert(
+            &id.cert,
+            &[],
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(at)),
         )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
+    };
+    assert!(verify(&ticket, 99).is_ok());
+    assert!(verify(&ticket, 100).is_err());
+    assert!(verify(&other, 99).is_err());
 }

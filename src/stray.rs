@@ -18,6 +18,8 @@ pub struct Row {
 pub(crate) struct Record {
     #[serde(skip)]
     pub path: Option<PathBuf>,
+    #[serde(skip)]
+    pub digest: Option<Vec<u8>>,
     pub addr: String,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -26,10 +28,12 @@ pub(crate) struct Record {
     pub row: Row,
     pub deleted: Option<i64>,
 }
+#[cfg(test)]
 impl Record {
     pub fn tomb((addr, aliases): (String, Vec<String>), id: String) -> Self {
         Self {
             path: None,
+            digest: None,
             addr,
             aliases,
             row: Row {
@@ -48,38 +52,16 @@ pub(crate) fn write_time() -> i64 {
         .unwrap_or_default()
         .as_micros() as i64
 }
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
 }
-// A stored copy has historically been acknowledged with JSON null.
-#[derive(Serialize, Deserialize)]
-enum Release {
-    Released,
-}
 #[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(from = "Option<Release>", into = "Option<Release>")]
 pub(crate) enum CopyAck {
     Released,
     Stored,
-}
-impl From<Option<Release>> for CopyAck {
-    fn from(value: Option<Release>) -> Self {
-        match value {
-            Some(_) => Self::Released,
-            None => Self::Stored,
-        }
-    }
-}
-impl From<CopyAck> for Option<Release> {
-    fn from(value: CopyAck) -> Self {
-        match value {
-            CopyAck::Released => Some(Release::Released),
-            CopyAck::Stored => None,
-        }
-    }
 }
 impl CopyAck {
     pub fn require_stored(self) -> Result<()> {
@@ -106,33 +88,18 @@ impl Target {
             PRAGMA synchronous=NORMAL;
             PRAGMA wal_autocheckpoint=16384;
             PRAGMA busy_timeout=5000;
-            CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER);
+            CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB);
             CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);
             CREATE INDEX IF NOT EXISTS by_deleted ON records(deleted) WHERE deleted IS NOT NULL;").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
+            CREATE TABLE IF NOT EXISTS __murm_dependencies(peer INTEGER,slot INTEGER REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot));
+            CREATE INDEX IF NOT EXISTS dependency_slot ON __murm_dependencies(slot);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY);
-            DROP TABLE IF EXISTS delivered;").map_err(err)?;
-        if db.prepare("SELECT written FROM records LIMIT 0").is_err() {
-            db.execute(
-                "ALTER TABLE records ADD COLUMN written INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(err)?;
-        }
+            ").map_err(err)?;
         let tx = db.transaction().map_err(err)?;
-        if tx
-            .prepare("SELECT materialized FROM records LIMIT 0")
-            .is_err()
-        {
-            tx.execute(
-                "ALTER TABLE records ADD COLUMN materialized INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(err)?;
-        }
         let mut tables = BTreeMap::new();
         for (name, rule) in config {
             let crate::Table::Stray { schema, parity } = rule else {
@@ -167,19 +134,6 @@ impl Target {
                     .map_err(err)?;
                 }
             }
-            // Existing databases kept qualified rows in records.value.
-            let mut stmt = tx.prepare("SELECT id,value,deleted IS NOT NULL FROM records WHERE id>=?1||char(0) AND id<?1||char(1) AND materialized=0").map_err(err)?;
-            let mut rows = stmt.query([name]).map_err(err)?;
-            while let Some(row) = rows.next().map_err(err)? {
-                let key: String = row.get(0).map_err(err)?;
-                relation.insert(
-                    &tx,
-                    &key[name.len() + 1..],
-                    &row.get::<_, String>(1).map_err(err)?,
-                    row.get(2).map_err(err)?,
-                )?;
-            }
-            tx.execute("UPDATE records SET materialized=1,value='' WHERE id>=?1||char(0) AND id<?1||char(1) AND materialized=0",[name]).map_err(err)?;
             tables.insert(name.clone(), relation);
         }
         tx.commit().map_err(err)?;
@@ -233,6 +187,22 @@ impl Target {
             .collect::<rusqlite::Result<_>>()
             .map_err(err)
     }
+    pub fn deleted_ids(&self, ids: &[String]) -> Result<Vec<String>> {
+        if ids.len() > crate::query::PAGE_LIMIT as usize {
+            return Err(err("too many candidate IDs"));
+        }
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
+            .map_err(err)?;
+        let mut deleted = Vec::new();
+        for id in ids {
+            if stmt.exists([id]).map_err(err)? {
+                deleted.push(id.clone());
+            }
+        }
+        Ok(deleted)
+    }
     pub fn find_addr(&self, id: &str) -> Result<Option<(String, Vec<String>)>> {
         let row: Option<(i64, String)> = self
             .db
@@ -244,7 +214,7 @@ impl Target {
         row.map(|(slot, addr)| Ok((addr, self.aliases(slot)?)))
             .transpose()
     }
-    pub fn tombstone(&self, id: &str) -> Result<Option<Record>> {
+    pub fn lookup(&self, id: &str) -> Result<Option<Record>> {
         let mut stmt = self
             .db
             .prepare_cached(
@@ -255,10 +225,7 @@ impl Target {
         let Some(row) = rows.next().map_err(err)? else {
             return Ok(None);
         };
-        let mut record = self.record(row)?;
-        record.path = None;
-        record.deleted = Some(now());
-        Ok(Some(record))
+        self.record(row).map(Some)
     }
     pub fn batch(
         &self,
@@ -293,6 +260,7 @@ impl Target {
         };
         Ok(Record {
             path,
+            digest: None,
             aliases: self.aliases(slot)?,
             addr: r.get(2).map_err(err)?,
             row: Row {
@@ -319,87 +287,38 @@ impl Target {
     }
     // Membership maintenance only queues affected rows. The parity worker owns
     // replication and discards a temporary holder only after delivery.
-    pub fn queue_repair(
-        &mut self,
-        after: i64,
-        limit: usize,
-        changed: impl Fn(&str, &[String]) -> bool,
-    ) -> Result<Option<i64>> {
-        let mut query = self
-            .db
-            .prepare_cached("SELECT slot,addr FROM records WHERE slot>? ORDER BY slot LIMIT ?")
-            .map_err(err)?;
-        let mut rows = query.query(params![after, limit as i64]).map_err(err)?;
-        let mut slots = Vec::new();
-        let mut last = None;
-        while let Some(row) = rows.next().map_err(err)? {
-            let slot = row.get(0).map_err(err)?;
-            last = Some(slot);
-            if changed(&row.get::<_, String>(1).map_err(err)?, &self.aliases(slot)?) {
-                slots.push(slot);
+    pub fn queue_repair(&mut self, full: bool, peers: &[u64]) -> Result<()> {
+        let tx = self.db.transaction().map_err(err)?;
+        if full {
+            tx.execute("INSERT OR IGNORE INTO spread SELECT slot FROM records", [])
+                .map_err(err)?;
+        } else {
+            for peer in peers {
+                tx.execute("INSERT OR IGNORE INTO spread SELECT slot FROM __murm_dependencies WHERE peer=?",[ *peer as i64 ]).map_err(err)?;
             }
         }
-        drop(rows);
-        drop(query);
-        let tx = self.db.transaction().map_err(err)?;
-        for slot in slots {
-            tx.execute("INSERT OR IGNORE INTO spread VALUES(?)", [slot])
-                .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+    pub fn dependencies(&self, id: &str, peers: &[u64]) -> Result<()> {
+        self.db
+            .execute(
+                "DELETE FROM __murm_dependencies WHERE slot=(SELECT slot FROM records WHERE id=?)",
+                [id],
+            )
+            .map_err(err)?;
+        for peer in peers {
+            self.db.execute("INSERT OR IGNORE INTO __murm_dependencies SELECT ?,slot FROM records WHERE id=?",params![*peer as i64,id]).map_err(err)?;
         }
-        tx.commit().map_err(err)?;
-        Ok(last)
+        Ok(())
+    }
+    pub fn has_pending(&self) -> Result<bool> {
+        self.db
+            .query_row("SELECT EXISTS(SELECT 1 FROM spread)", [], |row| row.get(0))
+            .map_err(err)
     }
     pub fn finish_parity(&self, r: &Record) -> Result<()> {
         self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
         Ok(())
-    }
-    pub fn candidate(&self, addr: &str) -> Result<Option<(i64, String, String)>> {
-        self.db.query_row("SELECT written,id,addr FROM records WHERE (addr=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND deleted IS NULL ORDER BY written,id LIMIT 1",[addr],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
-    }
-    pub fn claim(&mut self, addr: &str, id: &str) -> Result<Option<(Row, Option<fs::File>)>> {
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
-        let selected=tx.query_row("SELECT slot,id,value,blob FROM records WHERE addr=?1 AND id=?2 AND deleted IS NULL ORDER BY written,id LIMIT 1",params![addr,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
-        let Some((slot, id, value, has_blob)) = selected else {
-            return Ok(None);
-        };
-        let mut event = None;
-        let value = if let Some((table, key, relation)) = named(&self.tables, &id) {
-            let payload = relation.value(&tx, key, false)?;
-            relation.move_to_tomb(&tx, key)?;
-            event = Some(deletion(table, key));
-            payload
-        } else {
-            value
-        };
-        let path = self.dir.join(slot.to_string());
-        let file = if has_blob {
-            Some(fs::File::open(&path)?)
-        } else {
-            None
-        };
-        tx.execute(
-            "UPDATE records SET deleted=?,value='',blob=0 WHERE slot=?",
-            params![now(), slot],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
-        if let Some(e) = event {
-            self.events.send(e);
-        }
-        if has_blob {
-            fs::remove_file(path)?;
-        }
-        Ok(Some((
-            Row {
-                id,
-                value,
-                blob: None,
-            },
-            file,
-        )))
     }
     pub fn released(&self, id: &str) -> Result<bool> {
         self.db
@@ -411,10 +330,13 @@ impl Target {
             .map_err(err)
     }
     pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<CopyAck> {
+        if r.row.blob.is_some() {
+            return Err(err("inline files are unsupported"));
+        }
         if r.deleted.is_none() && self.released(&r.row.id)? {
             return Ok(CopyAck::Released);
         }
-        let has_blob = r.path.is_some() || r.row.blob.is_some();
+        let has_blob = r.path.is_some();
         let existing = self.find_addr(&r.row.id)?;
         if existing
             .as_ref()
@@ -425,7 +347,7 @@ impl Target {
         let tx = self.db.transaction().map_err(err)?;
         let old = tx
             .query_row(
-                "SELECT slot,addr,value,blob,deleted FROM records WHERE id=?",
+                "SELECT slot,addr,value,blob,deleted,digest FROM records WHERE id=?",
                 [&r.row.id],
                 |s| {
                     Ok((
@@ -434,6 +356,7 @@ impl Target {
                         s.get::<_, String>(2)?,
                         s.get::<_, bool>(3)?,
                         s.get::<_, Option<i64>>(4)?,
+                        s.get::<_, Option<Vec<u8>>>(5)?,
                     ))
                 },
             )
@@ -442,7 +365,8 @@ impl Target {
         let named = named(&self.tables, &r.row.id);
         let mut event = None;
         let mut unlink = None;
-        if let Some((slot, addr, value, blob, deleted)) = old {
+        let inserted = old.is_none() && r.deleted.is_none();
+        if let Some((slot, addr, value, blob, deleted, digest)) = old {
             if addr != r.addr {
                 return Err(err("row ID belongs to another address"));
             }
@@ -464,47 +388,34 @@ impl Target {
                     Some((_, key, t)) => t.matches(&tx, key, &r.row.value)?,
                     None => value == r.row.value,
                 } || blob != has_blob
-                    || (blob && !same_file(&self.dir.join(slot.to_string()), r)?))
+                    || (blob && digest != r.digest))
             {
                 return Err(err("immutable row ID conflict"));
             }
         } else {
             tx.execute(
-                "INSERT INTO records(id,addr,value,blob,deleted,written) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO records(id,addr,value,blob,deleted,written,digest) VALUES (?,?,?,?,?,?,?)",
                 params![
                     r.row.id,
                     r.addr,
                     if named.is_some() { "" } else { &r.row.value },
                     has_blob,
                     r.deleted,
-                    r.written
+                    r.written, r.digest
                 ],
             )
             .map_err(err)?;
             let slot = tx.last_insert_rowid();
-            if let Some((table, key, relation)) = named {
+            if let Some((_, key, relation)) = named {
                 relation.insert(&tx, key, &r.row.value, r.deleted.is_some())?;
-                tx.execute("UPDATE records SET materialized=1 WHERE slot=?", [slot])
-                    .map_err(err)?;
-                if r.deleted.is_none() && self.events.listening(table) {
-                    event = Some(RowEvent {
-                        table: table.into(),
-                        id: key.into(),
-                        kind: RowEventKind::Inserted,
-                        columns: relation.columns(&tx, key)?,
-                    });
-                }
             }
             for addr in &r.aliases {
                 tx.execute("INSERT INTO aliases VALUES(?,?)", params![slot, addr])
                     .map_err(err)?;
             }
-            if has_blob {
+            if let Some(source) = &r.path {
                 let path = self.dir.join(slot.to_string());
-                let tmp = self.dir.join(format!("incoming-{slot}"));
-                let mut f = fs::File::create(&tmp)?;
-                std::io::copy(&mut r.reader()?, &mut f)?;
-                fs::rename(tmp, path)?;
+                fs::rename(source, path)?;
             }
         }
         if queue_parity {
@@ -515,6 +426,17 @@ impl Target {
             .map_err(err)?;
         }
         tx.commit().map_err(err)?;
+        if inserted
+            && let Some((table, key, relation)) = named
+            && self.events.listening(table)
+        {
+            event = Some(RowEvent {
+                table: table.into(),
+                id: key.into(),
+                kind: RowEventKind::Inserted,
+                columns: relation.columns(&self.db, key)?,
+            });
+        }
         if let Some(e) = event {
             self.events.send(e);
         }
@@ -578,37 +500,6 @@ impl Target {
     }
 }
 
-impl Record {
-    fn reader(&self) -> Result<Box<dyn std::io::Read + '_>> {
-        match &self.path {
-            Some(path) => Ok(Box::new(fs::File::open(path)?)),
-            None => Ok(Box::new(self.row.blob.as_deref().unwrap_or_default())),
-        }
-    }
-}
-fn same_file(path: &std::path::Path, r: &Record) -> Result<bool> {
-    use std::io::Read;
-    if r.path.as_deref() == Some(path) {
-        return Ok(true);
-    }
-    let mut left = fs::File::open(path)?;
-    let mut right = r.reader()?;
-    let mut a = [0; 16384];
-    let mut b = [0; 16384];
-    loop {
-        let n = left.read(&mut a)?;
-        if n == 0 {
-            return Ok(right.read(&mut b)? == 0);
-        }
-        match right.read_exact(&mut b[..n]) {
-            Ok(()) if a[..n] == b[..n] => (),
-            Ok(()) => return Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 fn named<'a, 'b>(
     tables: &'a BTreeMap<String, Relation>,
     id: &'b str,
@@ -632,9 +523,14 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let tomb = Record::tomb(("addr".into(), vec![]), "id".into());
     target.merge(&tomb, true).unwrap();
-    assert!(target.queue_repair(0, 128, |_, _| true).unwrap().is_some());
+    target.queue_repair(true, &[]).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     target.finish_parity(&tomb).unwrap();
+    target.dependencies("id", &[42]).unwrap();
+    target.queue_repair(false, &[99]).unwrap();
+    assert!(target.batch(0, 1, true).unwrap().is_empty());
+    target.queue_repair(false, &[42]).unwrap();
+    assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     target.discard("id", tomb.deleted, false).unwrap();
-    assert!(target.tombstone("id").unwrap().is_none());
+    assert!(target.lookup("id").unwrap().is_none());
 }

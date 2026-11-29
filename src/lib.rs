@@ -42,42 +42,18 @@ pub(crate) fn is_transport_error(e: &std::io::Error) -> bool {
 pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
     use std::io::ErrorKind;
     use tonic::Code;
-    let msg = status.message().to_string();
-    let lower = msg.to_ascii_lowercase();
     let kind = match status.code() {
         Code::NotFound => ErrorKind::NotFound,
         Code::DeadlineExceeded => ErrorKind::TimedOut,
-        Code::Unavailable | Code::Cancelled | Code::Aborted | Code::ResourceExhausted => {
-            if lower.contains("timed out") || lower.contains("timeout") {
-                ErrorKind::TimedOut
-            } else {
-                ErrorKind::NotConnected
-            }
-        }
-        Code::Unknown => {
-            if lower.contains("timeout") || lower.contains("timed out") {
-                ErrorKind::TimedOut
-            } else if lower.contains("broken pipe") {
-                ErrorKind::BrokenPipe
-            } else if lower.contains("connection reset") {
-                ErrorKind::ConnectionReset
-            } else if lower.contains("transport error")
-                || lower.contains("h2 protocol error")
-                || lower.contains("error trying to connect")
-                || lower.contains("reconnect backoff")
-                || lower.contains("connection refused")
-            {
-                ErrorKind::NotConnected
-            } else {
-                ErrorKind::Other
-            }
-        }
+        Code::Unavailable | Code::Cancelled => ErrorKind::NotConnected,
+        Code::Aborted => ErrorKind::WouldBlock,
         _ => ErrorKind::Other,
     };
     std::io::Error::new(kind, status.to_string())
 }
 pub(crate) fn io_to_status(e: std::io::Error) -> tonic::Status {
     match e.kind() {
+        std::io::ErrorKind::WouldBlock => tonic::Status::aborted(e.to_string()),
         std::io::ErrorKind::NotFound => tonic::Status::not_found(e.to_string()),
         std::io::ErrorKind::TimedOut => tonic::Status::deadline_exceeded(e.to_string()),
         std::io::ErrorKind::NotConnected

@@ -4,17 +4,14 @@ use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) enum Query {
-    Key(String),
-    Exact(String),
-    Sql {
-        table: String,
-        predicate: String,
-        params: Vec<Bound>,
-        order: String,
-        take: i64,
-    },
+pub(crate) struct Query {
+    pub table: String,
+    pub predicate: String,
+    pub params: Vec<Bound>,
+    pub order: String,
+    pub take: i64,
 }
+pub(crate) const PAGE_LIMIT: i64 = 4096;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Hit {
@@ -45,34 +42,16 @@ impl Query {
     pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Hit) -> Result<()>) -> Result<()> {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
             .map_err(err)?;
-        let Self::Sql {
+        let Self {
             table,
             predicate,
             params,
             order,
             take,
-        } = self
-        else {
-            let (key, sql) = match self {
-                Self::Key(key) => (
-                    key,
-                    "SELECT id,value,blob,deleted FROM records WHERE id=?1 OR addr=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1) ORDER BY id",
-                ),
-                Self::Exact(id) => (id, "SELECT id,value,blob,deleted FROM records WHERE id=?"),
-                Self::Sql { .. } => unreachable!(),
-            };
-            let mut stmt = db.prepare(sql).map_err(err)?;
-            for r in stmt.query_map([key], hit).map_err(err)? {
-                let mut h = r.map_err(err)?;
-                if let Some((table, id)) = h.id.split_once('\0')
-                    && h.deleted.is_none()
-                {
-                    h.value = Relation::load(db, table)?.value(db, id, false)?;
-                }
-                emit(h)?;
-            }
-            return Ok(());
-        };
+        } = self;
+        if *take < 0 {
+            return Err(err("invalid stray page size"));
+        }
         let relation = Relation::load(db, table)?;
         let prefix = format!("{}||char(0)||", literal(table));
         // Keep the application table on the outer side of each metadata lookup,
@@ -88,24 +67,36 @@ impl Query {
             } else {
                 relation.payload()
             };
-            let tail = if deleted {
-                String::new()
+            let (order, limit) = if deleted {
+                ("id", PAGE_LIMIT)
             } else {
-                format!("ORDER BY {order}, id LIMIT {take}")
+                (order.as_str(), *take)
             };
             let sql = format!(
                 "SELECT {prefix}id,{payload},
                 (SELECT blob FROM records WHERE records.id={prefix}{alias}.id),
                 (SELECT deleted FROM records WHERE records.id={prefix}{alias}.id)
-                FROM {source} AS {alias} WHERE ({predicate}) {tail}",
+                FROM {source} AS {alias} WHERE ({predicate}) ORDER BY {order}, id LIMIT ? OFFSET ?",
                 alias = relation.table
             );
             let mut stmt = db.prepare(&sql).map_err(err)?;
-            for r in stmt
-                .query_map(params_from_iter(params.iter().map(|p| &p.0)), hit)
-                .map_err(err)?
-            {
-                emit(r.map_err(err)?)?;
+            let mut offset = 0;
+            loop {
+                let page = (limit - offset).min(PAGE_LIMIT);
+                let bounds = [Value::Integer(page), Value::Integer(offset)];
+                let bindings = params.iter().map(|p| &p.0).chain(&bounds);
+                let mut count = 0;
+                for r in stmt
+                    .query_map(params_from_iter(bindings), hit)
+                    .map_err(err)?
+                {
+                    emit(r.map_err(err)?)?;
+                    count += 1;
+                }
+                offset += count;
+                if count < page || offset == limit {
+                    break;
+                }
             }
         }
         Ok(())
@@ -140,41 +131,26 @@ impl Query {
     }
 }
 
-// A sole id equality can finish at the first holder with a matching row.
-pub(crate) fn exact_id(predicate: &str, params: &[Value]) -> bool {
-    let Some((left, right)) = predicate.split_once('=') else {
-        return false;
-    };
-    params.len() == 1
-        && left.trim().eq_ignore_ascii_case("id")
-        && matches!(right.trim_start_matches('=').trim(), "?" | "?1")
+fn id_parameter(term: &str) -> Option<&str> {
+    let (col, test) = term.trim().split_once('=')?;
+    let rhs = test.strip_prefix('=').unwrap_or(test).trim();
+    let index = rhs.strip_prefix('?')?;
+    (col.trim().eq_ignore_ascii_case("id") && index.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(index)
 }
-
-// True when a conjunctive predicate (no OR) constrains `id = ?`.
+pub(crate) fn exact_id(predicate: &str) -> bool {
+    matches!(id_parameter(predicate), Some("" | "1"))
+}
 pub(crate) fn has_exact_id(predicate: &str) -> bool {
     let sql = predicate
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    if sql.contains(" or ") {
-        return false;
-    }
-    sql.split(" and ").any(|term| {
-        let term = term
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .unwrap_or(term)
-            .trim();
-        let Some((left, right)) = term.split_once('=') else {
-            return false;
-        };
-        let rhs = right.trim_start_matches('=').trim();
-        left.trim() == "id"
-            && rhs
-                .strip_prefix('?')
-                .is_some_and(|d| d.is_empty() || d.chars().all(|c| c.is_ascii_digit()))
-    })
+    !sql.contains(" or ")
+        && sql
+            .split(" and ")
+            .any(|term| id_parameter(term.trim_matches(['(', ')'])).is_some())
 }
 
 // Route simple bound comparisons and IN lists. For an OR every alternative
@@ -289,7 +265,7 @@ fn sends_only_tombstones_matching_the_predicate() {
         db.execute("INSERT INTO records VALUES(?,0,1)", [format!("mail\0{id}")])
             .unwrap();
     }
-    let query = Query::Sql {
+    let query = Query {
         table: "mail".into(),
         predicate: "recipient = ?".into(),
         params: vec![Bound(Value::Text("alice".into()))],
@@ -304,4 +280,34 @@ fn sends_only_tombstones_matching_the_predicate() {
         })
         .unwrap();
     assert_eq!(ids, ["mail\0a"]);
+}
+
+#[test]
+fn requested_rows_can_span_multiple_bounded_pages() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER)")
+        .unwrap();
+    Relation::init(&db, "mail", None).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4100)
+        INSERT INTO mail SELECT printf('%05d',i),'message' FROM n;
+        INSERT INTO records SELECT 'mail'||char(0)||id,0,NULL FROM mail;",
+    )
+    .unwrap();
+    let query = Query {
+        table: "mail".into(),
+        predicate: "1".into(),
+        params: vec![],
+        order: "id".into(),
+        take: 4100,
+    };
+    let mut ids = Vec::new();
+    query
+        .visit(&db, |hit| {
+            ids.push(hit.id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ids.len(), 4100);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 }
