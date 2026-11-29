@@ -23,7 +23,7 @@ type = "stray"
 min_nodes       = 3                         # at least 3 copies
 min_zones       = 2                         # in at least 2 zones
 share           = 0.3                       # or 30% of all nodes; the larger wins
-preferred_nodes = ["from_node", "to_node"]  # columns holding node names
+preferred_nodes = ["from_node", "to_node"]  # columns: each row names its own nodes, e.g. to_node = "tok-1"
 
 [tables.attachment]
 type = "stray"
