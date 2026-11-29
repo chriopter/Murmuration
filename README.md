@@ -14,7 +14,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 ## Types
 
-<img src="docs/kinds.svg" width="640" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
+<img src="docs/table-types-3.svg" width="820" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
@@ -27,7 +27,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 ## Layers
 
-<img src="docs/node-layers.svg" width="640" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
+<img src="docs/node-layers.svg" width="820" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 766 304" width="766" height="304" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<style>
+.card{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.t{font:700 15px ui-monospace,Menlo,Consolas,monospace;fill:#1d1824}
+.w{font-size:13px;fill:#6a6178} .ex{font-size:13px;font-weight:600;fill:#1d1824}
+.e{stroke:#c9c2d6;stroke-width:1.2}
+.a-am{stroke:#c58a2c;stroke-width:2.5;fill:none} .a-li{stroke:#8a5cc4;stroke-width:2.5;fill:none}
+.fa{fill:#c58a2c} .fl{fill:#8a5cc4}
+.n-hold{fill:#c58a2c} .n-none{fill:#eef3f8;stroke:#3f7cab;stroke-width:2} .n-ring{fill:none;stroke:#1d1824;stroke-width:2}
+.am{fill:#c58a2c} .li{fill:#8a5cc4} .mut{fill:#6a6178}
+.lb{font-size:12px;font-weight:700;paint-order:stroke;stroke:#eef3f8;stroke-width:4px;stroke-linejoin:round} .cap{font-size:11px}
+@media (prefers-color-scheme: dark) {
+.card{fill:#1f2a38;stroke:#6fa8d0} .t,.ex{fill:#ece6f3} .w,.mut{fill:#a89eb8} .e{stroke:#3d3550}
+.a-am{stroke:#e3a84c} .a-li{stroke:#c79bf0} .fa,.n-hold,.am{fill:#e3a84c} .fl,.li{fill:#c79bf0}
+.n-none{fill:#1f2a38;stroke:#6fa8d0} .n-ring{stroke:#ece6f3} .lb{stroke:#1f2a38} }
+.k{font-weight:700;fill:#1d1824}
+@media (prefers-color-scheme: dark){.k{fill:#ece6f3}}
+.doc{fill:#fff;stroke:#c98a2b;stroke-width:1.4;stroke-linejoin:round}
+.sub{opacity:.75}
+</style>
+<g transform="translate(10,10)">
+<rect class="card" width="240" height="248" rx="12"/>
+<text x="16" y="30" class="t">synchronized</text><text x="16" y="50" class="w sub">via the leader, to all nodes</text>
+<g transform="translate(20,58)"><defs><marker id="t4a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><line class="a-li" x1="62.9" y1="131.2" x2="94.1" y2="46.0" marker-end="url(#t4l1)"/><line class="a-am" x1="87.2" y1="39.5" x2="43.6" y2="71.9" marker-end="url(#t4a1)"/><line class="a-am" x1="112.8" y1="39.5" x2="156.4" y2="71.9" marker-end="url(#t4a1)"/><line class="a-am" x1="105.5" y1="45.0" x2="138.1" y2="134.0" marker-end="url(#t4a1)"/><circle class="n-hold" cx="100" cy="30" r="12"/><circle class="n-hold" cx="30" cy="82" r="12"/><circle class="n-hold" cx="170" cy="82" r="12"/><circle class="n-ring" cx="56" cy="150" r="17"/><circle class="n-hold" cx="56" cy="150" r="12"/><circle class="n-hold" cx="144" cy="150" r="12"/><text x="116" y="20" class="am lb">leader</text><text x="70" y="134" class="li lb">1</text><text x="144" y="50" class="am lb">2</text></g>
+</g><g transform="translate(262,10)">
+<rect class="card" width="240" height="248" rx="12"/>
+<text x="16" y="30" class="t">roaming</text><text x="16" y="50" class="w sub">straight to n+1 nodes, or all</text>
+<g transform="translate(20,58)"><defs><marker id="t4a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><line class="a-am" x1="50.0" y1="82.0" x2="153.0" y2="82.0" marker-end="url(#t4a3)"/><line class="a-am" x1="47.2" y1="92.2" x2="129.4" y2="141.3" marker-end="url(#t4a3)"/><circle class="n-none" cx="100" cy="30" r="12"/><circle class="n-ring" cx="30" cy="82" r="17"/><circle class="n-hold" cx="30" cy="82" r="12"/><circle class="n-hold" cx="170" cy="82" r="12"/><circle class="n-none" cx="56" cy="150" r="12"/><circle class="n-hold" cx="144" cy="150" r="12"/><path class="doc" d="M181 86h7l4 4v10h-11z M188 86v4h4"/><path class="doc" d="M155 154h7l4 4v10h-11z M162 154v4h4"/><path class="doc" d="M41 86h7l4 4v10h-11z M48 86v4h4"/></g>
+</g><g transform="translate(514,10)">
+<rect class="card" width="240" height="248" rx="12"/>
+<text x="16" y="30" class="t">local</text><text x="16" y="50" class="w sub">stays on this node</text>
+<g transform="translate(20,58)"><defs><marker id="t4a4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><circle class="n-none" cx="100" cy="30" r="12"/><circle class="n-none" cx="30" cy="82" r="12"/><circle class="n-none" cx="170" cy="82" r="12"/><circle class="n-ring" cx="56" cy="150" r="17"/><circle class="n-hold" cx="56" cy="150" r="12"/><circle class="n-none" cx="144" cy="150" r="12"/></g>
+</g>
+<g transform="translate(203.0,290)" class="w">
+<circle class="n-ring" cx="8" cy="-5" r="9"/><circle class="n-hold" cx="8" cy="-5" r="5"/><text x="22" y="0">writes</text>
+<circle class="n-hold" cx="100" cy="-5" r="6"/><text x="112" y="0">has a copy</text>
+<circle class="n-none" cx="220" cy="-5" r="6"/><text x="232" y="0">no copy</text><path class="doc" d="M316 -12h7l4 4v10h-11z M323 -12v4h4"/><text x="334" y="0">file</text></g>
+</svg>
