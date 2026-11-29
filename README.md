@@ -31,56 +31,106 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
-## Configuration
+## Examples
 
-One file per node; only `[node]` differs between nodes.
+One config file per node; only `[node]` differs. Every option is in [murmuration.example.toml](murmuration.example.toml).
 
-| | Option | Meaning |
-|---|---|---|
-| 🖥️ **Node** | `id` | unique name in the mesh |
-|  | `listen` | address of the sync service |
-|  | `data_dir` | one SQLite file per table type |
-|  | `key` | own key, created on first start |
-| 🗳️ **Cluster** | `voters` | how many of the closest nodes elect the leader |
-|  | `seeds` | nodes to contact at start |
-| 👑 **Synchronized** | `type` | unique or changed rows, every write through the leader |
-| 🕊️ **Roaming** | `key` | column that picks the mailbox nodes |
-|  | `parity` | extra copies: 1 survives a lost node, `"all"` = every node |
-|  | `holders` | fixed nodes instead of key and parity |
-| 🏠 **Local** | `type` | stays on this node; the default |
+- 🖥️ **A node:** its name, the address of its sync service, its data folder and key. Five of the closest nodes elect the leader.
 
-<details>
-<summary>Full example: <code>murmuration.example.toml</code></summary>
+  <details>
+  <summary>toml</summary>
 
-```toml
-[node]
-id       = "fsn-1"                # this node's name, unique in the mesh
-listen   = "0.0.0.0:7400"         # address of the sync service
-data_dir = "/var/lib/murmuration" # one SQLite file per table type
-key      = "node.key"             # this node's key, created on first start
+  ```toml
+  [node]
+  id       = "fsn-1"                # unique name in the mesh
+  listen   = "0.0.0.0:7400"         # address of the sync service
+  data_dir = "/var/lib/murmuration" # one SQLite file per table type
+  key      = "node.key"             # own key, created on first start
 
-[cluster]
-voters = 5                        # nodes that elect the leader, the closest ones
-seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+  [cluster]
+  voters = 5                        # the closest nodes elect the leader
+  seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+  ```
 
-[tables.account]
-type = "synchronized"             # unique rows: through the leader
+  </details>
 
-[tables.profile]
-type = "synchronized"             # changed rows: through the leader
+- 👑 **User names:** must be unique, so every write goes through the leader; the same for profiles that change.
 
-[tables.message]
-type   = "roaming"                # not synchronized: no leader, never changed
-key    = "recipient"              # column that picks the holders (the mailbox nodes)
-parity = 1                        # extra copies, like RAID: 1 survives one lost node
-# parity  = "all"                 # instead: a copy on every node
-# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
+  <details>
+  <summary>toml</summary>
 
-[tables.stat]
-type = "local"                    # stays on this node; default for tables not listed
-```
+  ```toml
+  [tables.account]
+  type = "synchronized"
+  ```
 
-</details>
+  </details>
+
+- ✉️ **A message:** goes at once to the nodes where its sender and its recipient live, and later, when nothing is waiting, to all nodes.
+
+  <details>
+  <summary>toml</summary>
+
+  ```toml
+  [tables.message]
+  type   = "roaming"
+  key    = ["sender", "recipient"]  # their home nodes keep it first
+  parity = 1                        # one extra copy per home: survives a lost node
+  spread = "all"                    # later, in the background, every node
+  ```
+
+  </details>
+
+- 🔑 **One-time keys:** live on the owner's nodes; `DELETE … RETURNING` hands each key to exactly one caller.
+
+  <details>
+  <summary>toml</summary>
+
+  ```toml
+  [tables.prekey]
+  type = "roaming"
+  key  = "device"
+  ```
+
+  </details>
+
+- 📢 **An announcement:** a copy on every node at once.
+
+  <details>
+  <summary>toml</summary>
+
+  ```toml
+  [tables.announcement]
+  type   = "roaming"
+  parity = "all"
+  ```
+
+  </details>
+
+- 🗄️ **An audit log:** kept on two fixed nodes.
+
+  <details>
+  <summary>toml</summary>
+
+  ```toml
+  [tables.audit]
+  type    = "roaming"
+  holders = ["fsn-1", "hel-1"]
+  ```
+
+  </details>
+
+- 🏠 **Statistics:** stay on their node; also the default for tables not listed.
+
+  <details>
+  <summary>toml</summary>
+
+  ```toml
+  [tables.stat]
+  type = "local"
+  ```
+
+  </details>
 
 ## Under the hood
 

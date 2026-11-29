@@ -1,25 +1,33 @@
 [node]
-id       = "fsn-1"                # this node's name, unique in the mesh
+id       = "fsn-1"                # unique name in the mesh
 listen   = "0.0.0.0:7400"         # address of the sync service
 data_dir = "/var/lib/murmuration" # one SQLite file per table type
-key      = "node.key"             # this node's key, created on first start
+key      = "node.key"             # own key, created on first start
 
 [cluster]
-voters = 5                        # nodes that elect the leader, the closest ones
+voters = 5                        # the closest nodes elect the leader
 seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
 
 [tables.account]
-type = "synchronized"             # unique rows: through the leader
-
-[tables.profile]
-type = "synchronized"             # changed rows: through the leader
+type = "synchronized"             # unique or changed rows: through the leader
 
 [tables.message]
-type   = "roaming"                # not synchronized: no leader, never changed
-key    = "recipient"              # column that picks the holders (the mailbox nodes)
-parity = 1                        # extra copies, like RAID: 1 survives one lost node
-# parity  = "all"                 # instead: a copy on every node
-# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
+type   = "roaming"                # records with their own id, no leader
+key    = ["sender", "recipient"]  # their home nodes keep it first
+parity = 1                        # one extra copy per home: survives a lost node
+spread = "all"                    # later, in the background, every node
+
+[tables.prekey]
+type = "roaming"
+key  = "device"                   # DELETE ... RETURNING hands a key out once
+
+[tables.announcement]
+type   = "roaming"
+parity = "all"                    # a copy on every node at once
+
+[tables.audit]
+type    = "roaming"
+holders = ["fsn-1", "hel-1"]      # fixed nodes instead of key and parity
 
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed
