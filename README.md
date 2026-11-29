@@ -15,31 +15,14 @@ to only a few nodes, so storage does not have to grow on every server. Reads sta
 
 ## Types
 
+| Type | Writes | Copies | Example |
+|---|---|---|---|
+| `coordinated` | any node, via the leader | all nodes | user names |
+| `global` | any node, newest wins | all nodes | profiles |
+| `partitioned` | any node | n+1 holders by hash(key) | messages |
+| `local` | this node | none | statistics |
+
 <img src="docs/types.svg" width="100%" alt="The four table types: coordinated writes via the leader, replicated global to all nodes, replicated partitioned to 2 holders, local stays on the node">
-
-- **`coordinated`**
-  - Writes: any node; the sync service forwards the write to the leader
-  - Copies: all nodes
-  - Two writes at once: the first wins, the second is rejected
-  - Example: user names · built on ★ [openraft](https://github.com/databendlabs/openraft)
-- **`global`** (replicated)
-  - Writes: any node
-  - Copies: all nodes
-  - Two writes at once: the newest wins
-  - Fast mode: confirmed as soon as 2 holders have the row, then copied to all in the background
-  - Example: profiles · built on ★ [Corrosion](https://github.com/superfly/corrosion)
-- **`partitioned`** (replicated)
-  - Writes: any node
-  - Copies: n+1 holders (at least 2) chosen by hash(key), or named nodes
-  - Rows are only added or removed, never changed, so there are no conflicts
-  - `take` hands a row out exactly once; `consume` removes it on every holder
-  - If a holder stops, the remaining holder copies its rows to the next one
-  - Example: messages · built on own code
-- **`local`**
-  - Writes: this node · Copies: none
-  - Example: statistics · built on ★ [rusqlite](https://github.com/rusqlite/rusqlite)
-
-★ = existing, maintained Rust library.
 
 <details>
 <summary>Terms</summary>
@@ -54,7 +37,7 @@ to only a few nodes, so storage does not have to grow on every server. Reads sta
 
 <img src="docs/layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
-Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [Corrosion](https://github.com/superfly/corrosion), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic).
+Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [Corrosion](https://github.com/superfly/corrosion), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic) (★ = existing, maintained Rust library).
 
 ## Configuration
 
