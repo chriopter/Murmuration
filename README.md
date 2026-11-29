@@ -4,9 +4,9 @@
 
 Every server runs a node. The nodes mesh through a built-in sync service and share one database; each table says how its rows spread. Reads stay local and plain SQL.
 
-> **Example: a messenger with hubs in a few regions.**
-> User names are handed out centrally, so each exists only once.
-> A message goes straight to the hubs where its sender and recipient live, and its attachment follows it.
+> **Example: a messenger with hubs in a few regions.**  
+> User names are handed out centrally, so each exists only once.  
+> A message goes straight to the hubs where its sender and recipient live, and its attachment follows it.  
 > No other hub stores them, which saves space, yet each keeps an extra copy, so a lost hub loses nothing.
 
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
