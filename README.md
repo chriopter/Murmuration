@@ -14,13 +14,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 ## Types
 
-| Type | Writes | Copies | Example |
-|---|---|---|---|
-| **coordinated** | any node, via the leader | all nodes | user names, profiles |
-| **partitioned** | any node, straight to the holders | n+1 holders by hash(key), or all | messages |
-| **local** | this node | none | statistics |
-
-<img src="docs/table-types.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
+<img src="docs/types-cards.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
