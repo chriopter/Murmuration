@@ -508,12 +508,13 @@ async fn removing_then_reusing_a_name_preserves_the_old_home() {
         .put_stray("mail", fresh.clone(), &["C"])
         .await
         .unwrap();
+    // The name finds what was addressed to it before and after it was taken again.
     let page = reader
         .query_stray("mail", "", &[], "id", 10, &["C"])
         .await
         .unwrap();
     assert!(page.complete);
-    assert_eq!(page.rows, [fresh]);
+    assert_eq!(page.rows, [original.clone(), fresh]);
     let old_id = old.id().to_string();
     let page = reader
         .query_stray("mail", "", &[], "id", 10, &[&old_id])

@@ -1213,6 +1213,14 @@ impl Node {
                 } else {
                     complete = false;
                 }
+                // A name taken again by a new node: what was addressed to it before lives with the old node's heir.
+                for id in roster.former(hint) {
+                    if live.contains(&id) {
+                        peers.insert(id);
+                    } else {
+                        complete = false;
+                    }
+                }
             }
             (peers.into_iter().collect(), complete)
         };
@@ -1874,6 +1882,7 @@ impl Node {
         )
         .await;
         let mut slot = 0;
+        let mut retried = None;
         loop {
             let s = slot;
             let next = self
@@ -1882,7 +1891,6 @@ impl Node {
             let Some((k, record)) = next else {
                 return Ok(());
             };
-            slot = k;
             let holders = self.placement_on(
                 &record.addr,
                 record.node_aliases(),
@@ -1893,13 +1901,32 @@ impl Node {
             if holders.is_empty() {
                 return Err(not_connected("no reachable holder for handoff"));
             }
+            let mut deleted_meanwhile = false;
             for id in holders {
-                self.0
+                match self
+                    .0
                     .links
                     .get(id)?
                     .copy_record::<()>("handoff", &record)
-                    .await?;
+                    .await
+                {
+                    Ok(()) => {}
+                    // Deleted since the scan, its file with it: the slot is read again, now as a tombstone.
+                    Err(_)
+                        if record.path.as_ref().is_some_and(|p| !p.exists())
+                            && retried != Some(k) =>
+                    {
+                        deleted_meanwhile = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+            if deleted_meanwhile {
+                retried = Some(k);
+                continue;
+            }
+            slot = k;
             tokio::task::yield_now().await;
         }
     }

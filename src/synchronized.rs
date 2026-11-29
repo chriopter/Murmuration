@@ -1108,6 +1108,13 @@ pub(crate) struct Roster {
 }
 impl Roster {
     pub fn register(&mut self, peer: crate::Peer) {
+        // A name taken again keeps its former nodes: rows addressed to the name before stay findable by it.
+        if let Some(&old) = self.aliases.get(&format!("name:{}", peer.name))
+            && old != peer.id
+        {
+            self.aliases
+                .insert(format!("was:{}\0{old}", peer.name), old);
+        }
         self.aliases.insert(format!("name:{}", peer.name), peer.id);
         self.peers.insert(peer.id, peer);
     }
@@ -1160,6 +1167,19 @@ impl Roster {
 
     pub fn resolve(&self, hint: &str) -> Option<u64> {
         self.resolve_id(self.binding_id(hint)?)
+    }
+
+    /// The heirs of the nodes a name was bound to before it was taken again (names only, not ids).
+    pub fn former(&self, hint: &str) -> Vec<u64> {
+        if hint.starts_with('\0') {
+            return Vec::new();
+        }
+        let prefix = format!("was:{hint}\0");
+        self.aliases
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(_, &old)| self.resolve_id(old))
+            .collect()
     }
 
     pub fn valid_invite(&self, key: &[u8], now: u64) -> bool {
