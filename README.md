@@ -35,62 +35,76 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 One file per node; only `[node]` differs between nodes. The full file is [murmuration.example.toml](murmuration.example.toml).
 
-<details>
-<summary>🖥️ <b>Node:</b> name, address, key, data folder</summary>
+- 🖥️ **Node:** `id` unique name, `listen` address of the sync service, `data_dir` one SQLite file per type, `key` created on first start
 
-```toml
-[node]
-id       = "fsn-1"                # this node's name, unique in the mesh
-listen   = "0.0.0.0:7400"         # address of the sync service
-data_dir = "/var/lib/murmuration" # one SQLite file per table type
-key      = "node.key"             # this node's key, created on first start
-```
+  <details>
+  <summary>Example</summary>
 
-</details>
-<details>
-<summary>🗳️ <b>Cluster:</b> who elects the leader, where to start</summary>
+  ```toml
+  [node]
+  id       = "fsn-1"                # this node's name, unique in the mesh
+  listen   = "0.0.0.0:7400"         # address of the sync service
+  data_dir = "/var/lib/murmuration" # one SQLite file per table type
+  key      = "node.key"             # this node's key, created on first start
+  ```
 
-```toml
-[cluster]
-voters = 5                        # nodes that elect the leader, the closest ones
-seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
-```
+  </details>
 
-</details>
-<details>
-<summary>👑 <b>Synchronized table:</b> unique or changed rows</summary>
+- 🗳️ **Cluster:** `voters` how many of the closest nodes elect the leader, `seeds` nodes to contact at start
 
-```toml
-[tables.account]
-type = "synchronized"             # unique rows: through the leader
+  <details>
+  <summary>Example</summary>
 
-[tables.profile]
-type = "synchronized"             # changed rows: through the leader
-```
+  ```toml
+  [cluster]
+  voters = 5                        # nodes that elect the leader, the closest ones
+  seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+  ```
 
-</details>
-<details>
-<summary>🕊️ <b>Roaming table:</b> mailbox nodes by key, parity, or fixed nodes</summary>
+  </details>
 
-```toml
-[tables.message]
-type   = "roaming"                # not synchronized: no leader, never changed
-key    = "recipient"              # column that picks the holders (the mailbox nodes)
-parity = 1                        # extra copies, like RAID: 1 survives one lost node
-# parity  = "all"                 # instead: a copy on every node
-# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
-```
+- 👑 **Synchronized table:** `type = "synchronized"` for unique or changed rows
 
-</details>
-<details>
-<summary>🏠 <b>Local table:</b> the default</summary>
+  <details>
+  <summary>Example</summary>
 
-```toml
-[tables.stat]
-type = "local"                    # stays on this node; default for tables not listed
-```
+  ```toml
+  [tables.account]
+  type = "synchronized"             # unique rows: through the leader
 
-</details>
+  [tables.profile]
+  type = "synchronized"             # changed rows: through the leader
+  ```
+
+  </details>
+
+- 🕊️ **Roaming table:** `key` picks the mailbox nodes, `parity` extra copies (1 survives a lost node, or `"all"`), or `holders` for fixed nodes
+
+  <details>
+  <summary>Example</summary>
+
+  ```toml
+  [tables.message]
+  type   = "roaming"                # not synchronized: no leader, never changed
+  key    = "recipient"              # column that picks the holders (the mailbox nodes)
+  parity = 1                        # extra copies, like RAID: 1 survives one lost node
+  # parity  = "all"                 # instead: a copy on every node
+  # holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
+  ```
+
+  </details>
+
+- 🏠 **Local table:** `type = "local"`, also the default for tables not listed
+
+  <details>
+  <summary>Example</summary>
+
+  ```toml
+  [tables.stat]
+  type = "local"                    # stays on this node; default for tables not listed
+  ```
+
+  </details>
 
 ## Under the hood
 
