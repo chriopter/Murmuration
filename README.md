@@ -51,6 +51,14 @@ parity   = 1</pre></td></tr>
 <tr><td>🔑&nbsp;<b>One-time keys</b></td><td>Live on their owner's hub; <code>DELETE … RETURNING</code> gives each key to exactly one caller.</td><td><pre>[tables.prekey]
 type     = &quot;roaming&quot;
 store_on = &quot;owner_home_node&quot;</pre></td></tr>
+<tr><td>📢&nbsp;<b>Announcements</b></td><td>A copy on every node at once.</td><td><pre>[tables.announcement]
+type   = &quot;roaming&quot;
+parity = &quot;all&quot;</pre></td></tr>
+<tr><td>🗄️&nbsp;<b>Audit log</b></td><td>Kept on two fixed nodes.</td><td><pre>[tables.audit]
+type    = &quot;roaming&quot;
+holders = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></td></tr>
+<tr><td>📊&nbsp;<b>Statistics</b></td><td>Stay on their node; also the default for tables not listed.</td><td><pre>[tables.stat]
+type = &quot;local&quot;</pre></td></tr>
 </table>
 
 ## Configuration
