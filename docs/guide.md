@@ -127,6 +127,8 @@ node.put_stray("message", Row {
 
 **Where a row goes is decided per row.** `preferred_nodes = ["from_node", "to_node"]` names *columns*; each row's own values pick its nodes. The row above lands on `fra-1` and `tok-1`; the next message, from `nyc-1` to `syd-1`, lands there. The app decides, row by row, by what it writes into those columns. Fixed node names (`["fra-1"]`) work too.
 
+If the rule needs more copies than the row names (say `min_nodes = 3` with two preferred nodes, or both columns name the same node), the extra holders come from a hash of the row id: spread evenly over all nodes, like round robin, but without a counter, so every node can work out on its own where any row lives.
+
 Large files are streamed:
 
 ```rust

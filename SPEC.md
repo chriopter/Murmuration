@@ -28,7 +28,7 @@ Murmur only talks to Murmur of the same version, so this page describes behaviou
 3. **Parity after:** the remaining copies are made in the background, in batches, until the parity rule holds:
    - at least `min_nodes` copies, in at least `min_zones` zones,
    - or `share` of all nodes, whichever is larger,
-   - `preferred_nodes` first (node names, or columns that hold node names), the rest picked by a hash of the row id,
+   - `preferred_nodes` first (node names, or columns that hold node names), the rest picked by a hash of the row id: spread evenly over the nodes and the same on every node, so any node can compute a row's holders,
    - no parity block: every node.
 4. **Readable everywhere:** any node can read any row. A read by id asks the hinted or preferred holders first; without a hint it asks at most 8 nodes and otherwise returns an "incomplete" error instead of a wrong "not found".
 5. **Files follow their row:** a row's file is stored, copied and deleted with it, and streamed on read.
