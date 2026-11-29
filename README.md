@@ -8,11 +8,11 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 >
 > - Alice signs up in Europe as `alice`; the leader makes sure no hub hands out that name a second time.
 > - She sends Bob, who lives on the US hub, a photo. Message and photo go straight to the Europe and US hubs; Asia stores nothing.
-> - Two hubs hold them, so losing one loses nothing.
+> - Right after, a second hub gets a copy, so losing one loses nothing.
 > - Bob travels to Tokyo and connects to the Asia hub. It finds the message on the US hub and fetches it.
 
 - 👑 **Synced:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
-- 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few nodes, chosen by a parity rule, and any node finds them
+- 🕊️ **Stray:** records with their own unique id, e.g. a message and its file; written to the nearest node and confirmed at once, readable from every node, copied to more nodes by a parity rule right after
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; files follow their row
 - ➕ **Add a node:** `invite`, then `join` on the new one; the leader signs its key and it catches up on its own
@@ -21,7 +21,7 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 
 ## How it works
 
-<img src="docs/overview.svg" width="900" alt="One node: the application on top of Murmuration with its three table types (synced via the leader, roaming straight to a few nodes, local), the sync service with mutual TLS to the next node, and SQLite">
+<img src="docs/overview-2.svg" width="900" alt="One node: the application on top of Murmuration with its three table types (synced via the leader, stray on the nearest node first, local), the sync service with mutual TLS to the next node, and SQLite">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
@@ -30,7 +30,7 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 - **Node:** one server in the mesh. Every node knows every other node.
 - **Leader:** the one node that orders synced writes. If it stops or is updated, the others elect a new one.
-- **Parity:** the rule for where a roaming row is copied: how many nodes, how many zones, which nodes first.
+- **Parity:** the rule for where a stray row is copied: how many nodes, how many zones, which nodes first.
 - **Zone:** where a node stands, e.g. `eu`; set per node.
 
 </details>
@@ -54,7 +54,7 @@ Config: `murmuration.toml` next to it, or the file in `MURMURATION_CONFIG`.
 <tr><td>👤&nbsp;<b>User creation</b><br>Unique names: written through the leader.</td><td><pre>[tables.account]
 type = &quot;synced&quot;</pre></td></tr>
 <tr><td>✉️&nbsp;<b>Messages</b><br>On the sender's and recipient's nodes first, so each reads it nearby; at least 3 copies in 2 zones, or 30% of nodes; later on all.</td><td><pre>[tables.message]
-type = &quot;roaming&quot;
+type = &quot;stray&quot;
 
 [tables.message.parity]
 min_nodes       = 3
@@ -63,7 +63,7 @@ share           = 0.3
 preferred_nodes = [&quot;from_node&quot;, &quot;to_node&quot;]
 eventually_all  = true</pre></td></tr>
 <tr><td>📎&nbsp;<b>Attachments</b><br>Large files on exactly two storage nodes.</td><td><pre>[tables.attachment]
-type = &quot;roaming&quot;
+type = &quot;stray&quot;
 
 [tables.attachment.parity]
 preferred_nodes = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></td></tr>
@@ -84,8 +84,8 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 |  | `key` | own key, created on first start |
 | `[cluster]` | `voters` | how many of the closest nodes elect the leader |
 |  | `seeds` | nodes to contact at start |
-| `[tables.NAME]` | `type` | `synced`, `roaming` or `local` (default) |
-| `[tables.NAME.parity]`<br>roaming only; without it every node has a copy | `min_nodes` | at least this many nodes have a copy (default: the number of `preferred_nodes`) |
+| `[tables.NAME]` | `type` | `synced`, `stray` or `local` (default) |
+| `[tables.NAME.parity]`<br>stray only; without it every node has a copy | `min_nodes` | at least this many nodes have a copy (default: the number of `preferred_nodes`) |
 |  | `min_zones` | spread over at least this many zones |
 |  | `share` | or this share of all nodes, e.g. `0.3`; the larger count wins |
 |  | `preferred_nodes` | copies go here first: node names (`["fsn-1"]`) or columns holding node names (`["from_node", "to_node"]`); default: the nearest nodes |
@@ -114,6 +114,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
 - **Synced writes:** all pass through one leader, as fast as a single server, not faster.
-- **Roaming rows are never changed:** a row that changes belongs in a synced table.
+- **Stray rows are never changed:** a row that changes belongs in a synced table.
+- **Stray parity follows the write:** if a node dies in the moment before its new rows are copied, those rows are lost. Use synced where that is not acceptable.
 
 </details>
