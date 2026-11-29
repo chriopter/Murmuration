@@ -55,8 +55,8 @@ store_on = &quot;owner_home_node&quot;</pre></td></tr>
 type   = &quot;roaming&quot;
 parity = &quot;all&quot;</pre></td></tr>
 <tr><td>🗄️&nbsp;<b>Audit log</b></td><td>Kept on two fixed nodes.</td><td><pre>[tables.audit]
-type    = &quot;roaming&quot;
-holders = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></td></tr>
+type     = &quot;roaming&quot;
+store_on = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></td></tr>
 <tr><td>📊&nbsp;<b>Statistics</b></td><td>Stay on their node; also the default for tables not listed.</td><td><pre>[tables.stat]
 type = &quot;local&quot;</pre></td></tr>
 </table>
@@ -74,10 +74,9 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 | `[cluster]` | `voters` | how many of the closest nodes elect the leader |
 |  | `seeds` | nodes to contact at start |
 | `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
-| roaming only | `store_on` | column, or list of columns, naming the nodes the row is stored on |
+| roaming only | `store_on` | where the row is stored: node names (`["fsn-1", "hel-1"]`) or columns that hold node names (`["originating_node", "receiver_home_node"]`) |
 |  | `parity` | how many lost nodes a row survives, like RAID: a number (`1`), a share of the mesh (`"30%"`) `{ share = "30%", min = 2 }` or `"all"`; the `store_on` nodes count, spares are added only if they are not enough |
 |  | `spread` | `"all"`: later, in the background, every node |
-|  | `holders` | fixed nodes, instead of store_on and parity |
 
 ## Under the hood
 

@@ -31,8 +31,8 @@ type   = "roaming"
 parity   = "all"                  # a copy on every node at once
 
 [tables.audit]
-type    = "roaming"
-holders = ["fsn-1", "hel-1"]      # fixed nodes instead of store_on and parity
+type     = "roaming"
+store_on = ["fsn-1", "hel-1"]     # fixed nodes, by name
 
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed
