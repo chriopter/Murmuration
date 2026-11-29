@@ -830,6 +830,15 @@ impl Node {
         Ok(())
     }
 
+    /// A copy handed over by a leaving node: a tombstone already here means the row is deleted, nothing to take.
+    async fn handoff_copy(&self, record: Record) -> Result<()> {
+        let live = record.deleted.is_none();
+        match self.first_copy(record).await {
+            Err(e) if live && e.to_string() == "row ID already deleted" => Ok(()),
+            other => other,
+        }
+    }
+
     async fn parity_write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Target) -> Result<T> + Send + 'static,
