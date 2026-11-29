@@ -1,4 +1,11 @@
 syntax = "proto3";
 package murmur;
-service Mesh { rpc Call(Packet) returns (Packet); }
+
+service Mesh {
+  rpc Call(Packet) returns (Packet);
+  rpc Upload(stream Packet) returns (Packet);
+  rpc ReadFile(Packet) returns (stream Packet);
+  rpc Query(Packet) returns (stream Packet);
+}
+
 message Packet { string method = 1; bytes data = 2; }

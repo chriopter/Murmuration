@@ -14,6 +14,8 @@ pub struct Row {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
     pub addr: String,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -25,6 +27,7 @@ pub(crate) struct Record {
 impl Record {
     pub fn tomb((addr, aliases): (String, Vec<String>), id: String) -> Self {
         Self {
+            path: None,
             addr,
             aliases,
             row: Row {
@@ -112,9 +115,14 @@ impl Target {
         row.map(|(slot, addr)| Ok((addr, self.aliases(slot)?)))
             .transpose()
     }
-    pub fn scan(&self, addr: Option<&str>, include_dead: bool, limit: i64) -> Result<Vec<Record>> {
-        let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE (?1 IS NULL OR addr=?1 OR id=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND (?2 OR deleted IS NULL) ORDER BY id LIMIT ?3").map_err(err)?;
-        let mut rows = q.query(params![addr, include_dead, limit]).map_err(err)?;
+    pub fn records(&self) -> Result<Vec<Record>> {
+        let mut q = self
+            .db
+            .prepare_cached(
+                "SELECT slot,id,addr,value,blob,deleted,written FROM records ORDER BY id",
+            )
+            .map_err(err)?;
+        let mut rows = q.query([]).map_err(err)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(err)? {
             out.push(self.record(r)?);
@@ -131,22 +139,33 @@ impl Target {
     }
     fn record(&self, r: &rusqlite::Row<'_>) -> Result<Record> {
         let slot: i64 = r.get(0).map_err(err)?;
-        let blob = if r.get::<_, bool>(4).map_err(err)? {
-            Some(fs::read(self.dir.join(slot.to_string()))?)
-        } else {
-            None
-        };
+        let path = r
+            .get::<_, bool>(4)
+            .map_err(err)?
+            .then(|| self.dir.join(slot.to_string()));
         Ok(Record {
+            path,
             aliases: self.aliases(slot)?,
             addr: r.get(2).map_err(err)?,
             row: Row {
                 id: r.get(1).map_err(err)?,
                 value: r.get(3).map_err(err)?,
-                blob,
+                blob: None,
             },
             written: r.get(6).map_err(err)?,
             deleted: r.get(5).map_err(err)?,
         })
+    }
+    pub fn open_file(&self, id: &str) -> Result<fs::File> {
+        let slot: i64 = self
+            .db
+            .query_row(
+                "SELECT slot FROM records WHERE id=? AND deleted IS NULL AND blob=1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        fs::File::open(self.dir.join(slot.to_string()))
     }
     pub fn pending(&self) -> Result<Vec<Record>> {
         let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM spread JOIN records USING(slot) ORDER BY slot").map_err(err)?;
@@ -164,18 +183,18 @@ impl Target {
     pub fn candidate(&self, addr: &str) -> Result<Option<(i64, String, String)>> {
         self.db.query_row("SELECT written,id,addr FROM records WHERE (addr=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND deleted IS NULL ORDER BY written,id LIMIT 1",[addr],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
     }
-    pub fn delete_returning(&mut self, addr: &str, id: Option<&str>) -> Result<Option<Row>> {
+    pub fn claim(&mut self, addr: &str, id: &str) -> Result<Option<(Row, Option<fs::File>)>> {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        let selected=tx.query_row("SELECT slot,id,value,blob FROM records WHERE addr=?1 AND (?2 IS NULL OR id=?2) AND deleted IS NULL ORDER BY written,id LIMIT 1",params![addr,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
+        let selected=tx.query_row("SELECT slot,id,value,blob FROM records WHERE addr=?1 AND id=?2 AND deleted IS NULL ORDER BY written,id LIMIT 1",params![addr,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
         let Some((slot, id, value, has_blob)) = selected else {
             return Ok(None);
         };
         let path = self.dir.join(slot.to_string());
-        let blob = if has_blob {
-            Some(fs::read(&path)?)
+        let file = if has_blob {
+            Some(fs::File::open(&path)?)
         } else {
             None
         };
@@ -188,9 +207,17 @@ impl Target {
         if has_blob {
             fs::remove_file(path)?;
         }
-        Ok(Some(Row { id, value, blob }))
+        Ok(Some((
+            Row {
+                id,
+                value,
+                blob: None,
+            },
+            file,
+        )))
     }
     pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<()> {
+        let has_blob = r.path.is_some() || r.row.blob.is_some();
         let existing = self.find_addr(&r.row.id)?;
         if existing
             .as_ref()
@@ -227,8 +254,8 @@ impl Target {
                 }
             } else if deleted.is_none()
                 && (value != r.row.value
-                    || blob != r.row.blob.is_some()
-                    || (blob && Some(fs::read(self.dir.join(slot.to_string()))?) != r.row.blob))
+                    || blob != has_blob
+                    || (blob && !same_file(&self.dir.join(slot.to_string()), r)?))
             {
                 return Err(err("immutable row ID conflict"));
             }
@@ -239,7 +266,7 @@ impl Target {
                     r.row.id,
                     r.addr,
                     r.row.value,
-                    r.row.blob.is_some(),
+                    has_blob,
                     r.deleted,
                     r.written
                 ],
@@ -250,11 +277,11 @@ impl Target {
                 tx.execute("INSERT INTO aliases VALUES(?,?)", params![slot, addr])
                     .map_err(err)?;
             }
-            if let Some(bytes) = &r.row.blob {
+            if has_blob {
                 let path = self.dir.join(slot.to_string());
                 let tmp = self.dir.join("incoming");
                 let mut f = fs::File::create(&tmp)?;
-                std::io::Write::write_all(&mut f, bytes)?;
+                std::io::copy(&mut r.reader()?, &mut f)?;
                 f.sync_all()?;
                 fs::rename(tmp, path)?;
                 fs::File::open(&self.dir)?.sync_all()?;
@@ -284,7 +311,7 @@ impl Target {
             .optional()
             .map_err(err)?;
         if let Some(slot) = slot
-            && r.row.blob.is_some()
+            && (r.path.is_some() || r.row.blob.is_some())
         {
             fs::remove_file(self.dir.join(slot.to_string()))?
         }
@@ -298,5 +325,36 @@ impl Target {
             )
             .map_err(err)?;
         Ok(())
+    }
+}
+
+impl Record {
+    fn reader(&self) -> Result<Box<dyn std::io::Read + '_>> {
+        match &self.path {
+            Some(path) => Ok(Box::new(fs::File::open(path)?)),
+            None => Ok(Box::new(self.row.blob.as_deref().unwrap_or_default())),
+        }
+    }
+}
+fn same_file(path: &std::path::Path, r: &Record) -> Result<bool> {
+    use std::io::Read;
+    if r.path.as_deref() == Some(path) {
+        return Ok(true);
+    }
+    let mut left = fs::File::open(path)?;
+    let mut right = r.reader()?;
+    let mut a = [0; 16384];
+    let mut b = [0; 16384];
+    loop {
+        let n = left.read(&mut a)?;
+        if n == 0 {
+            return Ok(right.read(&mut b)? == 0);
+        }
+        match right.read_exact(&mut b[..n]) {
+            Ok(()) if a[..n] == b[..n] => (),
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
     }
 }

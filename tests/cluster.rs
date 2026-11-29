@@ -204,6 +204,7 @@ async fn three_node_storage_and_repair() {
         .unwrap();
     let other = (dead + 1) % 3;
     n[dead].stop().await.unwrap();
+    eventually(|| n[other].live_members().len() == 2).await;
     assert_eq!(n[other].rows(addr).await.unwrap(), expected);
     eventually(|| {
         n.iter()
@@ -682,6 +683,7 @@ async fn stray_write_and_mesh_read_precede_parity() {
     let sql = "SELECT count(*) FROM stray.records";
     assert_eq!(count(&c.nodes[0], sql), 1);
     assert_eq!(count(reader, sql), 0);
+    eventually(|| reader.live_members().len() == 2).await;
     assert_eq!(reader.stray_rows("triplicate", &r.id).await.unwrap(), [r]);
     reader
         .connection()
@@ -741,9 +743,17 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         .await
         .unwrap();
     let insert = "INSERT INTO account(name,value) VALUES(?,?)";
+    let args = |value: &str| {
+        [
+            murmuration::Value::Text("alice".into()),
+            murmuration::Value::Text(value.into()),
+        ]
+    };
+    let one = args("one");
+    let two = args("two");
     let (a, b) = tokio::join!(
-        c.nodes[1].execute_synced(insert, &["alice", "one"]),
-        c.nodes[2].execute_synced(insert, &["alice", "two"])
+        c.nodes[1].execute_synced(insert, &one),
+        c.nodes[2].execute_synced(insert, &two)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(a.err().or(b.err()).unwrap().to_string().contains("UNIQUE"));
@@ -758,7 +768,13 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         .await
         .unwrap();
     c.nodes[2]
-        .execute_synced("UPDATE account SET value=? WHERE name=?", &["new", "alice"])
+        .execute_synced(
+            "UPDATE account SET value=? WHERE name=?",
+            &[
+                murmuration::Value::Text("new".into()),
+                murmuration::Value::Text("alice".into()),
+            ],
+        )
         .await
         .unwrap();
     eventually(|| {
@@ -820,7 +836,7 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         1
     );
     c.nodes[1]
-        .execute_synced("DELETE FROM account WHERE name=?", &["alice"])
+        .execute_synced("DELETE FROM account WHERE name=?", &[murmuration::Value::Text("alice".into())])
         .await
         .unwrap();
     eventually(|| {
@@ -921,5 +937,231 @@ async fn one_row_insert_has_small_raft_entry() {
         [], |r| r.get(0),
     ).unwrap();
     assert!(size < 4096, "one insert occupied {size} bytes");
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_transaction_returns_each_result_and_rolls_back_on_error() {
+    use murmuration::Value::*;
+    let c = Cluster::start(3).await;
+    let n = &c.nodes;
+    n[0].execute_synced("CREATE TABLE item(id INTEGER PRIMARY KEY, amount REAL, label TEXT, payload BLOB, missing TEXT)", &[]).await.unwrap();
+    let args = vec![
+        Integer(1),
+        Real(1.5),
+        Text("one".into()),
+        Blob(vec![0, 255]),
+        Null,
+    ];
+    let insert = "INSERT INTO item SELECT ?,?,?,?,? RETURNING *";
+    let results = n[1]
+        .transaction_synced(vec![
+            (insert.into(), args.clone()),
+            (
+                "UPDATE item SET amount=amount+1 WHERE id=1 RETURNING amount".into(),
+                vec![],
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].changes, 1);
+    assert_eq!(results[0].rows, std::slice::from_ref(&args));
+    assert_eq!(results[1].changes, 1);
+    assert_eq!(results[1].rows, [vec![Real(2.5)]]);
+    assert!(
+        n[2].transaction_synced(vec![
+            ("DELETE FROM item".into(), vec![]),
+            (insert.into(), args.clone()),
+            (insert.into(), args)
+        ])
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        count(
+            &n[0],
+            "SELECT count(*) FROM synchronized.item WHERE amount=2.5"
+        ),
+        1
+    );
+    let guard = "INSERT INTO item(id) SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM item WHERE id=2) RETURNING id";
+    let (a, b) = tokio::join!(
+        n[1].execute_synced(guard, &[]),
+        n[2].execute_synced(guard, &[])
+    );
+    let mut results = [a.unwrap(), b.unwrap()];
+    results.sort_by_key(|r| r.changes);
+    assert_eq!((results[0].changes, results[1].changes), (0, 1));
+    assert!(results[0].rows.is_empty());
+    assert_eq!(results[1].rows, [vec![Integer(2)]]);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stray_sql_merges_pages_and_reports_a_missing_preferred_holder() {
+    let c = Cluster::configured(
+        3,
+        "[tables.inbox]\ntype='stray'\n[tables.inbox.parity]\npreferred_nodes=['to_node']\nmin_nodes=3",
+    )
+    .await;
+    let n = &c.nodes;
+    let routed = Row {
+        id: "immediate".into(),
+        value: r#"{"to_node":"peer-1","rank":-1}"#.into(),
+        blob: None,
+    };
+    n[0].put_stray("inbox", routed.clone()).await.unwrap();
+    assert_eq!(
+        n[2].query_stray(
+            "inbox",
+            "to_node = ? AND id = ?",
+            &[
+                murmuration::Value::Text("peer-1".into()),
+                murmuration::Value::Text("immediate".into())
+            ],
+            "id",
+            1
+        )
+        .await
+        .unwrap(),
+        [routed]
+    );
+    // Seed divergent replicas, including a tombstone whose original JSON is gone.
+    let pad = "x".repeat(2_150_000);
+    for (i, node) in n.iter().enumerate() {
+        for rank in [i, i + 3] {
+            let home = format!("peer-{i}");
+            let value = serde_json::json!({"to_node":home,"rank":rank,"pad":pad}).to_string();
+            node.connection().unwrap().execute(
+                "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,?,0) ON CONFLICT DO NOTHING",
+                rusqlite::params![format!("inbox\0{rank}"),format!("inbox\0{home}"),value],
+            ).unwrap();
+        }
+    }
+    n[0].connection()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'',0,?)",
+            rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2", i64::MAX],
+        )
+        .unwrap();
+    let rows = n[2]
+        .query_stray(
+            "inbox",
+            "to_node IN (?, ?, ?)",
+            &["peer-0", "peer-1", "peer-2"].map(|name| murmuration::Value::Text(name.into())),
+            "rank DESC",
+            4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["4", "3", "2", "1"]
+    );
+    let params = [murmuration::Value::Text("peer-1".into())];
+    let rows = n[2]
+        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "4");
+    assert!(rows[0].blob.is_none());
+    n[1].stop().await.unwrap();
+    eventually(|| n[2].live_members().len() == 2).await;
+    assert!(
+        n[2].query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        n[2].query_stray(
+            "inbox",
+            "to_node IN (?,?)",
+            &[
+                murmuration::Value::Text("peer-0".into()),
+                murmuration::Value::Text("peer-1".into())
+            ],
+            "rank DESC",
+            2
+        )
+        .await
+        .is_err()
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_files_stream_to_reader_and_parity_holder() {
+    use tokio::io::AsyncReadExt;
+    let c = Cluster::configured(
+        3,
+        "[tables.files]\ntype='stray'\n[tables.files.parity]\npreferred_nodes=['peer-0','peer-1']",
+    )
+    .await;
+    let mut buf = vec![0; 256 * 1024];
+    // Exercise both local and forwarded first copies. The producer and both
+    // checks use bounded buffers even for the 100 MiB file.
+    for (mib, writer) in [(20u64, 0), (100, 2)] {
+        let id = format!("{mib}MiB");
+        let size = mib * 1024 * 1024;
+        let row = Row {
+            id: id.clone(),
+            value: "{}".into(),
+            blob: None,
+        };
+
+        let source = futures_util::stream::iter((0..size.div_ceil(65536)).map(|i| {
+            let offset = i * 65536;
+            let bytes: Vec<u8> = (offset..size.min(offset + 65536))
+                .map(|n| (n % 251) as u8)
+                .collect();
+            Ok::<_, std::io::Error>(tonic::codegen::Bytes::from(bytes))
+        }));
+        c.nodes[writer]
+            .put_stray_reader("files", row, tokio_util::io::StreamReader::new(source))
+            .await
+            .unwrap();
+        let mut reader = c.nodes[2].open_stray_file("files", &id).await.unwrap();
+        let qualified = format!("files\0{id}");
+        let slot = || {
+            c.nodes[1]
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT slot FROM stray.records WHERE id=? AND blob=1",
+                    [&qualified],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+        };
+        eventually(|| slot().is_some()).await;
+        let path = c.cfg[1]
+            .node
+            .data_dir
+            .join("blobs")
+            .join(slot().unwrap().to_string());
+        let mut parity = tokio::fs::File::open(path).await.unwrap();
+        let mut copy = vec![0; buf.len()];
+        let mut received = 0;
+        loop {
+            let n = reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            parity.read_exact(&mut copy[..n]).await.unwrap();
+            assert_eq!(&buf[..n], &copy[..n]);
+            assert!(
+                buf[..n]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == ((received + i as u64) % 251) as u8)
+            );
+            received += n as u64;
+        }
+        assert_eq!(received, size);
+        assert_eq!(parity.read(&mut copy).await.unwrap(), 0);
+    }
     c.finish().await;
 }

@@ -332,11 +332,36 @@ impl Node {
         }
         dest
     }
-    pub async fn put_stray(&self, table: &str, mut row: Row) -> Result<()> {
+    pub async fn put_stray(&self, table: &str, row: Row) -> Result<()> {
+        self.put_stray_source(table, row, None).await
+    }
+    pub async fn put_stray_reader(
+        &self,
+        table: &str,
+        row: Row,
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+    ) -> Result<()> {
+        if row.blob.is_some() {
+            return Err(err("two file sources"));
+        }
+        let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir)?;
+        let mut file = tokio::fs::File::from_std(tmp.reopen()?);
+        tokio::io::copy(&mut reader, &mut file).await?;
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        self.put_stray_source(table, row, Some(tmp.path().to_owned()))
+            .await
+    }
+    async fn put_stray_source(
+        &self,
+        table: &str,
+        mut row: Row,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<()> {
         let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
             return Err(err("expected stray table"));
         };
         let mut addresses = Vec::new();
+        let mut query_homes = BTreeSet::new();
         if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
             let peers = store_peers(&self.0.links)?;
             let values = serde_json::from_str::<serde_json::Value>(&row.value).ok();
@@ -357,6 +382,9 @@ impl Node {
                         err(format!("missing string preferred_nodes column {column}"))
                     })?
                 };
+                if !fixed && let Some(peer) = peers.iter().find(|p| p.name == *value) {
+                    query_homes.insert(peer.id);
+                }
                 addresses.push(format!("{table}\0{value}"));
             }
         } else {
@@ -368,26 +396,46 @@ impl Node {
         addresses.dedup();
         row.id = format!("{table}\0{}", row.id);
         let record = Record {
+            path,
             addr,
             aliases: addresses,
             row,
             written: crate::stray::write_time(),
             deleted: None,
         };
-        let mut holders = self.record_holders(&record);
-        if holders.contains(&self.id()) {
-            return self.first_copy(&record);
+        let holders = self.record_holders(&record);
+        query_homes.retain(|id| holders.contains(id));
+        let first = if holders.contains(&self.id()) {
+            self.first_copy(&record)?;
+            self.id()
+        } else {
+            let nearest = {
+                let seen = self.0.seen.lock().unwrap();
+                holders
+                    .iter()
+                    .copied()
+                    .min_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt))
+            }
+            .ok_or_else(|| err("no valid holder"))?;
+            self.0
+                .links
+                .get(nearest)?
+                .copy_record::<()>("first_copy", &record)
+                .await?;
+            nearest
+        };
+        // A routed query can go straight to one of these homes as soon as the
+        // write returns. Other parity copies can follow in the background.
+        for home in query_homes {
+            if home != first {
+                self.0
+                    .links
+                    .get(home)?
+                    .copy_record::<()>("merge", &record)
+                    .await?;
+            }
         }
-        {
-            let seen = self.0.seen.lock().unwrap();
-            holders.sort_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt));
-        }
-        let nearest = holders.first().ok_or_else(|| err("no valid holder"))?;
-        self.0
-            .links
-            .get(*nearest)?
-            .call("first_copy", &record)
-            .await
+        Ok(())
     }
     async fn put_record(&self, record: &Record) -> Result<()> {
         let dest = loop {
@@ -421,7 +469,7 @@ impl Node {
                 self.insert_copy(record)
             } else {
                 match self.0.links.get(id) {
-                    Ok(link) => link.call("insert_copy", record).await,
+                    Ok(link) => link.copy_record("insert_copy", record).await,
                     Err(e) => Err(e),
                 }
             };
@@ -574,7 +622,7 @@ impl Node {
         }
     }
     async fn repair(&self) -> Result<()> {
-        let records = self.0.target.lock().unwrap().scan(None, true, -1)?;
+        let records = self.0.target.lock().unwrap().records()?;
         let mut failure = None;
         for r in records {
             let dest = self.record_holders(&r);
@@ -593,16 +641,12 @@ impl Node {
         self.copy_to(dest, r).await
     }
     async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<()> {
-        for result in join_all(dest.iter().map(|id| async move {
-            if *id == self.id() {
-                self.merge(r)
+        for &id in dest {
+            if id == self.id() {
+                self.merge(r)?;
             } else {
-                self.0.links.get(*id)?.call("merge", r).await
+                self.0.links.get(id)?.copy_record::<()>("merge", r).await?;
             }
-        }))
-        .await
-        {
-            result?
         }
         Ok(())
     }
@@ -650,6 +694,7 @@ impl Node {
     }
     pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
         self.put_record(&Record {
+            path: None,
             addr: addr.into(),
             aliases: Vec::new(),
             row,
@@ -658,68 +703,194 @@ impl Node {
         })
         .await
     }
-    pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
-        let peers = store_peers(&self.0.links)?;
-        let mut preferred = Vec::new();
-        if let Some((table, key)) = addr.split_once('\0')
-            && let crate::Table::Stray { parity: Some(rule) } = self.0.cfg.table(table)
-            && let Some(entries) = &rule.preferred_nodes
-        {
-            // Only a unique-id lookup can finish early. An address or alias can
-            // match additional rows still waiting for parity on another holder.
-            let fixed = entries
-                .iter()
-                .all(|entry| peers.iter().any(|p| &p.name == entry));
-            if fixed && !entries.iter().any(|entry| entry == key) {
-                preferred.extend(
-                    peers
-                        .iter()
-                        .filter(|p| entries.contains(&p.name))
-                        .map(|p| p.id),
-                );
-            } else if entries.as_slice() == ["id"] {
-                preferred.extend(peers.iter().filter(|p| p.name == key).map(|p| p.id));
-            }
-        }
-        let query = |id| async move {
-            self.0
-                .links
-                .get(id)?
-                .call::<_, Vec<(Row, Option<i64>)>>("rows", &addr)
-                .await
+    async fn visit_peer(
+        &self,
+        peer: u64,
+        query: &crate::query::Query,
+        mut visit: impl FnMut(crate::query::Hit) -> Result<()>,
+    ) -> Result<()> {
+        use tokio::io::AsyncBufReadExt;
+        let packet = Packet {
+            method: String::new(),
+            data: serde_json::to_vec(query).map_err(err)?,
         };
-        let mut replies = join_all(preferred.iter().copied().map(query)).await;
-        if replies.is_empty()
-            || !replies
-                .iter()
-                .all(|r| r.as_ref().is_ok_and(|rows| !rows.is_empty()))
-        {
-            replies.extend(
-                join_all(
-                    peers
-                        .iter()
-                        .filter(|p| !preferred.contains(&p.id))
-                        .map(|p| query(p.id)),
-                )
-                .await,
-            );
+        let stream = self
+            .0
+            .links
+            .get(peer)?
+            .client()?
+            .query(packet)
+            .await
+            .map_err(err)?
+            .into_inner();
+        let mut lines = packet_reader(stream).lines();
+        while let Some(line) = lines.next_line().await? {
+            visit(serde_json::from_str(&line).map_err(err)?)?;
         }
-        let mut rows = BTreeMap::new();
-        let mut reachable = false;
-        for reply in replies.into_iter().flatten() {
-            reachable = true;
-            for (row, dead) in reply {
-                let entry = rows.entry(row.id.clone()).or_insert((row, None));
-                entry.1 = entry.1.max(dead);
+        Ok(())
+    }
+    /// Filter id, value and JSON object fields with SQLite expressions. Returned
+    /// rows contain metadata. Open their attachments separately by id.
+    pub async fn query_stray(
+        &self,
+        table: &str,
+        where_sql: &str,
+        params: &[crate::Value],
+        order_by: &str,
+        limit: usize,
+    ) -> Result<Vec<Row>> {
+        use crate::query::Query;
+        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
+            return Err(err("expected stray table"));
+        };
+        let preferred = parity
+            .as_ref()
+            .and_then(|p| p.preferred_nodes.as_deref())
+            .unwrap_or_default();
+        let mut peers =
+            crate::query::pinned(where_sql, params, preferred, &store_peers(&self.0.links)?);
+        // Zone diversity and a smaller copy count can displace a named home.
+        // Include every possible holder when the pinned node alone is insufficient.
+        let may_displace_home = parity.as_ref().is_some_and(|p| {
+            p.min_zones.is_some_and(|z| z.get() > 1)
+                || p.min_nodes.is_some_and(|n| n.get() < preferred.len())
+        });
+        if peers.is_empty() || may_displace_home {
+            peers.extend(self.live());
+            peers.sort_unstable();
+            peers.dedup();
+        }
+        if peers.is_empty() {
+            return Err(err("no live holders"));
+        }
+        let limit = i64::try_from(limit).map_err(err)?;
+        let query = |take| Query::Sql {
+            table: table.to_owned(),
+            predicate: if where_sql.is_empty() { "1" } else { where_sql }.into(),
+            params: params.iter().cloned().map(crate::value::Bound).collect(),
+            order: if order_by.is_empty() { "id" } else { order_by }.into(),
+            take,
+        };
+        let mut take = limit;
+        loop {
+            let mut db = Connection::open_in_memory().map_err(err)?;
+            db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY,value TEXT,blob INTEGER,deleted INTEGER); BEGIN").map_err(err)?;
+            let mut full = false;
+            for &peer in &peers {
+                let mut live = 0;
+                self.visit_peer(peer, &query(take), |hit| {
+                    if hit.deleted.is_none() {
+                        live += 1;
+                    }
+                    crate::query::merge(&mut db, &hit)
+                })
+                .await?;
+                full |= live == take;
             }
+            let mut rows = Vec::new();
+            query(limit).visit(&db, |h| {
+                if h.deleted.is_none() {
+                    rows.push(unqualify_row(h.row())?);
+                }
+                Ok(())
+            })?;
+            if rows.len() as i64 == limit || !full {
+                return Ok(rows);
+            }
+            // A tombstone on another holder displaced a local top-N candidate.
+            take = take.saturating_mul(2);
         }
-        if !reachable {
-            return Err(err("no reachable peer"));
+    }
+    async fn key_hits(
+        &self,
+        query: crate::query::Query,
+    ) -> Result<BTreeMap<String, (crate::query::Hit, u64)>> {
+        use std::collections::btree_map::Entry;
+        let mut hits = BTreeMap::new();
+        let peers = self.live();
+        if peers.is_empty() {
+            return Err(err("no live holders"));
         }
-        Ok(rows
+        for peer in peers {
+            self.visit_peer(peer, &query, |hit| {
+                match hits.entry(hit.id.clone()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((hit, peer));
+                    }
+                    Entry::Occupied(mut slot) => {
+                        if hit.deleted > slot.get().0.deleted {
+                            slot.insert((hit, peer));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(hits)
+    }
+    async fn file_from(
+        &self,
+        peer: u64,
+        id: &str,
+    ) -> Result<impl tokio::io::AsyncBufRead + Unpin + use<>> {
+        let packet = Packet {
+            method: String::new(),
+            data: serde_json::to_vec(id).map_err(err)?,
+        };
+        let response = self
+            .0
+            .links
+            .get(peer)?
+            .client()?
+            .read_file(packet)
+            .await
+            .map_err(err)?;
+        Ok(packet_reader(response.into_inner()))
+    }
+    pub async fn open_stray_file(
+        &self,
+        table: &str,
+        id: &str,
+    ) -> Result<impl tokio::io::AsyncRead + Unpin + use<>> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
+        }
+        let key = format!("{table}\0{id}");
+        let (hit, peer) = self
+            .key_hits(crate::query::Query::Exact(key.clone()))
+            .await?
+            .remove(&key)
+            .ok_or_else(|| err("row not found"))?;
+        if hit.deleted.is_some() || !hit.file {
+            return Err(err("row has no file"));
+        }
+        self.file_from(peer, &key).await
+    }
+    pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
+        use tokio::io::AsyncReadExt;
+        let mut rows = Vec::new();
+        for (h, peer) in self
+            .key_hits(crate::query::Query::Key(addr.into()))
+            .await?
             .into_values()
-            .filter_map(|(r, dead)| dead.is_none().then_some(r))
-            .collect())
+        {
+            if h.deleted.is_some() {
+                continue;
+            }
+            let file = h.file;
+            let mut row = h.row();
+            if file {
+                let mut bytes = Vec::new();
+                self.file_from(peer, &row.id)
+                    .await?
+                    .read_to_end(&mut bytes)
+                    .await?;
+                row.blob = Some(bytes);
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
     async fn copies(&self, id: &str) -> Vec<(u64, (String, Vec<String>))> {
         let peers = self.live();
@@ -783,29 +954,69 @@ impl Node {
         let primary = home
             .filter(|p| copies.iter().any(|(id, _)| id == p))
             .unwrap_or(*first);
-        self.0
+        let packet = Packet {
+            method: "claim".into(),
+            data: serde_json::to_vec(&(primary_addr, id)).map_err(err)?,
+        };
+        let mut stream = self
+            .0
             .links
             .get(primary)?
-            .call("claim", &(primary_addr, id))
+            .client()?
+            .read_file(packet)
             .await
-    }
-    async fn claim(&self, addr: &str, id: &str) -> Result<Option<Row>> {
-        let row = self
-            .0
-            .target
-            .lock()
-            .unwrap()
-            .delete_returning(addr, Some(id))?;
-        if row.is_some() {
-            self.delete(id).await?;
+            .map_err(err)?
+            .into_inner();
+        let header = stream
+            .message()
+            .await
+            .map_err(err)?
+            .ok_or_else(|| err("missing claim result"))?;
+        let claimed: Option<(Row, bool)> = serde_json::from_slice(&header.data).map_err(err)?;
+        let Some((mut row, file)) = claimed else {
+            return Ok(None);
+        };
+        if file {
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut packet_reader(stream), &mut bytes).await?;
+            row.blob = Some(bytes);
         }
-        Ok(row)
+        Ok(Some(row))
     }
     async fn write(&self, cmd: Command) -> Result<bool> {
         Ok(self.0.raft.client_write(cmd).await.map_err(err)?.data)
     }
-    pub async fn execute_synced(&self, sql: &str, params: &[&str]) -> Result<()> {
-        self.submit_sql(sql, params, None).await
+    pub async fn execute_synced(
+        &self,
+        sql: &str,
+        params: &[crate::Value],
+    ) -> Result<crate::WriteResult> {
+        Ok(self
+            .transaction_synced(vec![(sql.to_owned(), params.to_vec())])
+            .await?
+            .remove(0))
+    }
+    /// Commit the entire batch on the leader and return results in input order.
+    pub async fn transaction_synced(
+        &self,
+        statements: Vec<(String, Vec<crate::Value>)>,
+    ) -> Result<Vec<crate::WriteResult>> {
+        let statements = statements
+            .into_iter()
+            .map(|(s, p)| (s, p.into_iter().map(crate::value::Bound).collect()))
+            .collect();
+        Ok(self
+            .submit_sql(statements, None)
+            .await?
+            .into_iter()
+            .map(|(changes, rows)| crate::WriteResult {
+                changes,
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|v| v.0).collect())
+                    .collect(),
+            })
+            .collect())
     }
     /// Attach a file to the single unique key returned by the SQL write.
     /// Read the bytes from <table>_attachments using row_key.
@@ -818,8 +1029,13 @@ impl Node {
         bytes: Vec<u8>,
     ) -> Result<()> {
         self.submit_sql(
-            sql,
-            params,
+            vec![(
+                sql.to_owned(),
+                params
+                    .iter()
+                    .map(|p| crate::value::Bound(crate::Value::Text((*p).into())))
+                    .collect(),
+            )],
             Some(crate::synchronized::Attachment {
                 table: table.into(),
                 key: key.into(),
@@ -827,42 +1043,40 @@ impl Node {
             }),
         )
         .await
+        .map(|_| ())
     }
     async fn submit_sql(
         &self,
-        sql: &str,
-        params: &[&str],
+        statements: crate::value::Statements,
         file: Option<crate::synchronized::Attachment>,
-    ) -> Result<()> {
+    ) -> Result<crate::value::Results> {
         let leader = self
             .leader()
             .ok_or_else(|| err("leader election in progress"))?;
-        let args: Vec<String> = params.iter().map(|s| s.to_string()).collect();
         if leader == self.id() {
-            self.write_sql(sql, &args, file.as_ref()).await
+            self.write_sql(&statements, file.as_ref()).await
         } else {
             self.0
                 .links
                 .get(leader)?
-                .call("write", &(sql, args, file))
+                .call("write", &(statements, file))
                 .await
         }
     }
     async fn write_sql(
         &self,
-        sql: &str,
-        args: &[String],
+        statements: &crate::value::Statements,
         file: Option<&crate::synchronized::Attachment>,
-    ) -> Result<()> {
+    ) -> Result<crate::value::Results> {
         let _guard = self.0.sql_lock.lock().await;
         self.0
             .raft
             .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
             .await
             .map_err(err)?;
-        let cmd = self.0.links.store.prepare(sql, args, file)?;
+        let (cmd, results) = self.0.links.store.prepare(statements, file)?;
         if self.write(cmd).await? {
-            Ok(())
+            Ok(results)
         } else {
             Err(err("synced database changed during write"))
         }
@@ -921,7 +1135,7 @@ impl Node {
             slot = k;
             for id in self.placement_on(&record.addr, &record.aliases, peers.clone()) {
                 if let Ok(link) = self.0.links.get(id) {
-                    let _ = link.call::<_, ()>("first_copy", &record).await;
+                    let _ = link.copy_record::<()>("first_copy", &record).await;
                 }
             }
             tokio::task::yield_now().await;
@@ -979,21 +1193,175 @@ fn attached(dir: &Path) -> Result<Connection> {
     }
     Ok(c)
 }
+fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRead + Unpin {
+    use futures_util::TryStreamExt;
+    tokio_util::io::StreamReader::new(
+        stream
+            .map_ok(|p| tonic::codegen::Bytes::from(p.data))
+            .map_err(err),
+    )
+}
+type PacketStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = std::result::Result<Packet, Status>> + Send>>;
+fn invalid(e: impl std::fmt::Display) -> Status {
+    Status::invalid_argument(e.to_string())
+}
+fn failed(e: impl std::fmt::Display) -> Status {
+    Status::failed_precondition(e.to_string())
+}
+fn peer_key<T>(req: &Request<T>) -> std::result::Result<Vec<u8>, Status> {
+    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+    let certs = req
+        .extensions()
+        .get::<TlsConnectInfo<TcpConnectInfo>>()
+        .and_then(|i| i.peer_certs())
+        .ok_or_else(|| Status::unauthenticated("missing certificate"))?;
+    crate::auth::public(
+        certs
+            .first()
+            .ok_or_else(|| Status::unauthenticated("missing certificate"))?,
+    )
+    .map_err(|e| Status::unauthenticated(e.to_string()))
+}
+impl Node {
+    fn require_member<T>(&self, req: &Request<T>) -> std::result::Result<(), Status> {
+        let key = peer_key(req)?;
+        if !self
+            .0
+            .links
+            .store
+            .roster()
+            .is_ok_and(|r| r.peers.values().any(|p| p.key == key))
+        {
+            return Err(Status::permission_denied("unknown member"));
+        }
+        if *self.0.stop.borrow() {
+            return Err(Status::unavailable("node stopped"));
+        }
+        Ok(())
+    }
+}
 #[tonic::async_trait]
 impl Mesh for Node {
+    async fn upload(
+        &self,
+        req: Request<tonic::Streaming<Packet>>,
+    ) -> std::result::Result<Response<Packet>, Status> {
+        self.require_member(&req)?;
+        let mut stream = req.into_inner();
+        let header = stream
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("missing header"))?;
+        let (mut record, expected): (Record, u64) =
+            serde_json::from_slice(&header.data).map_err(invalid)?;
+        let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir).map_err(failed)?;
+        let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(failed)?);
+        use tokio::io::AsyncWriteExt;
+        let mut received = 0;
+        while let Some(chunk) = stream.message().await? {
+            received += chunk.data.len() as u64;
+            if received > expected {
+                return Err(invalid("file length exceeded"));
+            }
+            out.write_all(&chunk.data).await.map_err(failed)?;
+        }
+        if received != expected {
+            return Err(invalid("incomplete file"));
+        }
+        out.flush().await.map_err(failed)?;
+        record.path = Some(tmp.path().to_owned());
+        let data = match header.method.as_str() {
+            "merge" => serde_json::to_vec(&self.merge(&record).map_err(failed)?),
+            "first_copy" => serde_json::to_vec(&self.first_copy(&record).map_err(failed)?),
+            "insert_copy" => serde_json::to_vec(&self.insert_copy(&record).map_err(failed)?),
+            _ => return Err(invalid("unknown upload")),
+        }
+        .map_err(failed)?;
+        Ok(Response::new(Packet {
+            method: String::new(),
+            data,
+        }))
+    }
+    type QueryStream = PacketStream;
+    async fn query(
+        &self,
+        req: Request<Packet>,
+    ) -> std::result::Result<Response<PacketStream>, Status> {
+        self.require_member(&req)?;
+        let query: crate::query::Query =
+            serde_json::from_slice(&req.get_ref().data).map_err(invalid)?;
+        let path = self.0.cfg.node.data_dir.join("stray.db");
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tokio::task::spawn_blocking(move || {
+            let run = || {
+                let mut db =
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(err)?;
+                let snapshot = db.transaction().map_err(err)?;
+                query.pages(&snapshot, |packet| {
+                    tx.blocking_send(Ok(packet)).map_err(err)
+                })
+            };
+            if let Err(e) = run() {
+                let _ = tx.blocking_send(Err(failed(e)));
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+    type ReadFileStream = PacketStream;
+    async fn read_file(
+        &self,
+        req: Request<Packet>,
+    ) -> std::result::Result<Response<PacketStream>, Status> {
+        self.require_member(&req)?;
+        use futures_util::{StreamExt, stream};
+        let packet = req.into_inner();
+        let mut header = None;
+        let file = if packet.method == "claim" {
+            let (addr, id): (String, String) =
+                serde_json::from_slice(&packet.data).map_err(invalid)?;
+            let claimed = self
+                .0
+                .target
+                .lock()
+                .unwrap()
+                .claim(&addr, &id)
+                .map_err(failed)?;
+            let (row, file) = match claimed {
+                Some((row, file)) => {
+                    self.delete(&id).await.map_err(failed)?;
+                    (Some((row, file.is_some())), file)
+                }
+                None => (None, None),
+            };
+            header = Some(Ok(Packet {
+                method: String::new(),
+                data: serde_json::to_vec(&row).map_err(failed)?,
+            }));
+            file
+        } else {
+            let id: String = serde_json::from_slice(&packet.data).map_err(invalid)?;
+            Some(
+                self.0
+                    .target
+                    .lock()
+                    .unwrap()
+                    .open_file(&id)
+                    .map_err(failed)?,
+            )
+        };
+        let chunks = file.into_iter().map(|file| {
+            crate::mesh::file_chunks(tokio::fs::File::from_std(file)).map(|r| r.map_err(failed))
+        });
+        Ok(Response::new(Box::pin(
+            stream::iter(header).chain(stream::iter(chunks).flatten()),
+        )))
+    }
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
-        use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-        let certs = req
-            .extensions()
-            .get::<TlsConnectInfo<TcpConnectInfo>>()
-            .and_then(|i| i.peer_certs())
-            .ok_or_else(|| Status::unauthenticated("missing certificate"))?;
-        let key = crate::auth::public(
-            certs
-                .first()
-                .ok_or_else(|| Status::unauthenticated("missing certificate"))?,
-        )
-        .map_err(|e| Status::unauthenticated(e.to_string()))?;
+        let key = peer_key(&req)?;
         let p = req.into_inner();
         if p.method == "join" {
             let (peer, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&p.data)
@@ -1128,12 +1496,11 @@ impl Node {
             }
             "invite" => reply!(self.issue_invite().await?),
             "write" => {
-                let (sql, args, file): (
-                    String,
-                    Vec<String>,
+                let (statements, file): (
+                    crate::value::Statements,
                     Option<crate::synchronized::Attachment>,
                 ) = arg!();
-                reply!(self.write_sql(&sql, &args, file.as_ref()).await?)
+                reply!(self.write_sql(&statements, file.as_ref()).await?)
             }
             "first_copy" => reply!(self.first_copy(&arg!())?),
             "insert_copy" => reply!(self.insert_copy(&arg!())?),
@@ -1144,23 +1511,6 @@ impl Node {
             "merge" => {
                 self.merge(&arg!())?;
                 reply!(())
-            }
-            "rows" => {
-                let addr: String = arg!();
-                let rows: Vec<_> = self
-                    .0
-                    .target
-                    .lock()
-                    .unwrap()
-                    .scan(Some(&addr), true, -1)?
-                    .into_iter()
-                    .map(|r| (r.row, r.deleted))
-                    .collect();
-                reply!(rows)
-            }
-            "claim" => {
-                let (addr, id): (String, String) = arg!();
-                reply!(self.claim(&addr, &id).await?)
             }
             "locate" => {
                 let id: String = arg!();

@@ -86,10 +86,9 @@ impl Store {
 
     pub fn prepare(
         &self,
-        sql: &str,
-        args: &[String],
+        statements: &crate::value::Statements,
         file: Option<&Attachment>,
-    ) -> Result<Command> {
+    ) -> Result<(Command, crate::value::Results)> {
         use rusqlite::fallible_iterator::FallibleIterator;
         use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
         let c = self.0.lock().unwrap();
@@ -138,54 +137,80 @@ impl Store {
         .map_err(err)?;
         let result = (|| {
             let mut operations = Vec::new();
-            let mut batch = rusqlite::Batch::new(db, sql);
-            let mut offset = 0;
+            let mut results = Vec::new();
             let mut key = None;
-            loop {
-                ddl.store(false, Relaxed);
-                let Some(mut stmt) = batch.next().map_err(err)? else {
-                    break;
-                };
-                let is_ddl = ddl.load(Relaxed);
-                let session = if is_ddl {
-                    None
-                } else {
-                    Some(Capture::new(db)?)
-                };
-                let end = offset + stmt.parameter_count();
-                let params = args
-                    .get(offset..end)
-                    .ok_or_else(|| err("missing SQL parameters"))?;
-                if is_ddl {
-                    validate_ddl(
-                        db,
-                        &stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?,
-                    )?;
-                }
-                let mut rows = stmt
-                    .query(rusqlite::params_from_iter(params))
-                    .map_err(err)?;
-                while let Some(row) = rows.next().map_err(err)? {
-                    if file.is_some() {
-                        if key.is_some() {
-                            return Err(err("attachment requires one RETURNING key"));
+            let mut capture = None;
+            let flush = |capture: Capture, ops: &mut Vec<Operation>| {
+                internal.store(true, Relaxed);
+                let result = capture.finish(ops);
+                internal.store(false, Relaxed);
+                result
+            };
+            for (sql, args) in statements {
+                let mut returned = Vec::new();
+                let mut changes = 0;
+                let mut batch = rusqlite::Batch::new(db, sql);
+                let mut offset = 0;
+                loop {
+                    ddl.store(false, Relaxed);
+                    let Some(mut stmt) = batch.next().map_err(err)? else {
+                        break;
+                    };
+                    let is_ddl = ddl.load(Relaxed);
+                    if is_ddl {
+                        if let Some(c) = capture.take() {
+                            flush(c, &mut operations)?;
                         }
-                        key = Some(row.get::<_, rusqlite::types::Value>(0).map_err(err)?);
+                    } else if capture.is_none() {
+                        capture = Some(Capture::new(db)?);
                     }
+                    let end = offset + stmt.parameter_count();
+                    let params = args
+                        .get(offset..end)
+                        .ok_or_else(|| err("missing SQL parameters"))?;
+                    if is_ddl {
+                        validate_ddl(
+                            db,
+                            &stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?,
+                        )?;
+                    }
+                    let cols = stmt.column_count();
+                    let write = !is_ddl && !stmt.readonly();
+                    let before = db.total_changes();
+                    let mut rows = stmt
+                        .query(rusqlite::params_from_iter(params.iter().map(|p| &p.0)))
+                        .map_err(err)?;
+                    while let Some(row) = rows.next().map_err(err)? {
+                        returned.push(
+                            (0..cols)
+                                .map(|i| row.get(i).map(crate::value::Bound))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                                .map_err(err)?,
+                        );
+                        if file.is_some() {
+                            if key.is_some() {
+                                return Err(err("attachment requires one RETURNING key"));
+                            }
+                            key = Some(row.get::<_, rusqlite::types::Value>(0).map_err(err)?);
+                        }
+                    }
+                    drop(rows);
+                    if write && db.total_changes() != before {
+                        changes += db.changes();
+                    }
+                    if is_ddl {
+                        let sql = stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?;
+                        operations.push(Operation::Ddl(sql));
+                    }
+                    offset = end;
                 }
-                drop(rows);
-                if let Some(session) = session {
-                    internal.store(true, Relaxed);
-                    session.finish(&mut operations)?;
-                    internal.store(false, Relaxed);
-                } else {
-                    let sql = stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?;
-                    operations.push(Operation::Ddl(sql));
+                if offset != args.len() {
+                    return Err(err("unused SQL parameters"));
                 }
-                offset = end;
+                results.push((changes, returned));
             }
-            if offset != args.len() {
-                return Err(err("unused SQL parameters"));
+            if let Some(c) = capture {
+                flush(c, &mut operations)?;
             }
             if let Some(file) = file {
                 let key = key.ok_or_else(|| err("attachment requires RETURNING key"))?;
@@ -225,7 +250,7 @@ impl Store {
             if deferred != 0 {
                 return Err(err("FOREIGN KEY constraint failed"));
             }
-            Ok(Command::Sql { base, operations })
+            Ok((Command::Sql { base, operations }, results))
         })();
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .map_err(err)?;

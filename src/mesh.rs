@@ -113,11 +113,7 @@ impl Link {
         state.next = None;
         state.delay = Duration::ZERO;
     }
-    pub async fn call<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        m: &str,
-        v: &T,
-    ) -> Result<R> {
+    pub(crate) fn client(&self) -> Result<MeshClient<Channel>> {
         if self
             .1
             .lock()
@@ -127,15 +123,74 @@ impl Link {
         {
             return Err(err("peer leaving"));
         }
+        Ok(MeshClient::new(
+            self.0.clone().ok_or_else(|| err("peer removed"))?,
+        ))
+    }
+    pub async fn copy_record<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        r: &crate::stray::Record,
+    ) -> Result<R> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncRead;
+        let (reader, len): (Box<dyn AsyncRead + Unpin + Send>, u64) = if let Some(path) = &r.path {
+            let f = tokio::fs::File::open(path.clone()).await?;
+            let len = f.metadata().await?.len();
+            (Box::new(f), len)
+        } else if let Some(bytes) = &r.row.blob {
+            (
+                Box::new(std::io::Cursor::new(bytes.clone())),
+                bytes.len() as u64,
+            )
+        } else {
+            return self.call(method, r).await;
+        };
+        let metadata = crate::stray::Record {
+            path: None,
+            addr: r.addr.clone(),
+            aliases: r.aliases.clone(),
+            written: r.written,
+            deleted: r.deleted,
+            row: crate::Row {
+                id: r.row.id.clone(),
+                value: r.row.value.clone(),
+                blob: None,
+            },
+        };
+        let header = Packet {
+            method: method.into(),
+            data: serde_json::to_vec(&(metadata, len)).map_err(err)?,
+        };
+        // A short stream is rejected by the receiver against the header length.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(header).await.map_err(err)?;
+        tokio::spawn(async move {
+            let mut chunks = file_chunks(reader);
+            while let Some(Ok(packet)) = chunks.next().await {
+                if tx.send(packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let reply = self
+            .client()?
+            .upload(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map_err(err)?
+            .into_inner();
+        serde_json::from_slice(&reply.data).map_err(err)
+    }
+    pub async fn call<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<R> {
         let packet = Packet {
             method: m.into(),
             data: serde_json::to_vec(v).map_err(err)?,
         };
-        let reply = MeshClient::new(self.0.clone().ok_or_else(|| err("peer removed"))?)
-            .call(packet)
-            .await
-            .map_err(err)?
-            .into_inner();
+        let reply = self.client()?.call(packet).await.map_err(err)?.into_inner();
         serde_json::from_slice(&reply.data).map_err(err)
     }
     async fn raft<T: Serialize + Sync, R: DeserializeOwned>(
@@ -195,4 +250,16 @@ impl RaftNetworkV2<C> for Link {
         let args = (v, s.meta, s.snapshot);
         tokio::select! {r=self.call("snapshot",&args)=>r.map_err(|e|StreamingError::Unreachable(Unreachable::new(&e))),c=cancel=>Err(StreamingError::Closed(c))}
     }
+}
+
+pub(crate) fn file_chunks(
+    reader: impl tokio::io::AsyncRead,
+) -> impl futures_util::Stream<Item = Result<Packet>> {
+    use futures_util::StreamExt;
+    tokio_util::io::ReaderStream::with_capacity(reader, 256 * 1024).map(|r| {
+        r.map(|bytes| Packet {
+            method: String::new(),
+            data: bytes.to_vec(),
+        })
+    })
 }
