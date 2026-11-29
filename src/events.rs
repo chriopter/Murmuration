@@ -1,0 +1,57 @@
+use crate::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::broadcast;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowEventKind {
+    Inserted,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowEvent {
+    pub table: String,
+    /// Text and integer keys use their string representation. Composite keys
+    /// use a JSON array of typed values in primary-key order.
+    pub id: String,
+    pub kind: RowEventKind,
+    /// The locally committed row for an insertion or synced update. Empty on deletion.
+    pub columns: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Events(Arc<Mutex<HashMap<String, broadcast::Sender<RowEvent>>>>);
+impl Events {
+    pub fn subscribe(&self, table: &str) -> broadcast::Receiver<RowEvent> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(table.to_owned())
+            .or_insert_with(|| broadcast::channel(64).0)
+            .subscribe()
+    }
+    pub fn watched_tables(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.receiver_count() > 0)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+    pub fn listening(&self, table: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(table)
+            .is_some_and(|s| s.receiver_count() > 0)
+    }
+    pub fn send(&self, event: RowEvent) {
+        if let Some(s) = self.0.lock().unwrap().get(&event.table) {
+            let _ = s.send(event);
+        }
+    }
+}

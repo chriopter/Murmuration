@@ -44,7 +44,11 @@ impl std::fmt::Display for Command {
 openraft::declare_raft_types!(pub C: D=Command,R=bool,Node=BasicNode);
 pub type Group = Raft<C, Store>;
 #[derive(Clone)]
-pub struct Store(pub Arc<Mutex<Connection>>, Arc<Mutex<Connection>>);
+pub struct Store(
+    pub Arc<Mutex<Connection>>,
+    Arc<Mutex<Connection>>,
+    crate::events::Events,
+);
 fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(err)
 }
@@ -66,6 +70,13 @@ fn set(c: &Connection, k: &str, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 impl Store {
+    pub fn events(&self) -> &crate::events::Events {
+        &self.2
+    }
+    pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
+        let _app = self.1.lock().unwrap();
+        self.events().subscribe(table)
+    }
     pub fn init(c: Connection, mut app: Connection) -> Result<Self> {
         c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);").map_err(err)?;
@@ -81,7 +92,11 @@ impl Store {
             c.execute("DELETE FROM raft_meta WHERE key='database'", [])
                 .map_err(err)?;
         }
-        Ok(Self(Arc::new(Mutex::new(c)), Arc::new(Mutex::new(app))))
+        Ok(Self(
+            Arc::new(Mutex::new(c)),
+            Arc::new(Mutex::new(app)),
+            Default::default(),
+        ))
     }
 
     pub fn prepare(
@@ -382,7 +397,10 @@ fn memory(bytes: &[u8]) -> Result<Connection> {
 // The image and applied index commit together. Rebuild the local reader copy on restart.
 fn publish(app: &mut Connection, bytes: &[u8]) -> Result<()> {
     let source = memory(bytes)?;
-    rusqlite::backup::Backup::new(&source, app)
+    copy_database(&source, app)
+}
+fn copy_database(source: &Connection, app: &mut Connection) -> Result<()> {
+    rusqlite::backup::Backup::new(source, app)
         .map_err(err)?
         .run_to_completion(128, std::time::Duration::from_millis(1), None)
         .map_err(err)
@@ -399,7 +417,194 @@ fn snapshot_database(app: &Connection) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn apply_sql(app: &mut Connection, index: u64, operations: Vec<Operation>) -> Result<()> {
+fn event_id(keys: Vec<crate::Value>) -> Result<String> {
+    use crate::Value;
+    match keys.as_slice() {
+        [Value::Text(s)] => Ok(s.clone()),
+        [Value::Integer(n)] => Ok(n.to_string()),
+        _ => serde_json::to_string(
+            &keys
+                .into_iter()
+                .map(crate::value::Bound)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(err),
+    }
+}
+
+// A snapshot replaces the entire database. Compare only subscribed tables,
+// and notify after the SQLite backup has committed the replacement.
+fn snapshot_rows(
+    db: &Connection,
+    table: &str,
+) -> Result<std::collections::BTreeMap<String, crate::RowEvent>> {
+    use crate::{RowEvent, RowEventKind, relation::ident};
+    let mut events = std::collections::BTreeMap::new();
+    if !db.table_exists(None, table).map_err(err)? {
+        return Ok(events);
+    }
+    let mut keys: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk")
+        .map_err(err)?
+        .query_map([table], |r| r.get(0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+    if keys.is_empty() {
+        keys.push("rowid".into());
+    }
+    let key_list = keys.iter().map(|s| ident(s)).collect::<Vec<_>>().join(",");
+    let mut stmt = db
+        .prepare(&format!("SELECT {key_list},* FROM {}", ident(table)))
+        .map_err(err)?;
+    let names: Vec<_> = stmt
+        .column_names()
+        .skip(keys.len())
+        .map(str::to_owned)
+        .collect();
+    let mut rows = stmt.query([]).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let id = event_id(
+            (0..keys.len())
+                .map(|i| row.get(i))
+                .collect::<rusqlite::Result<_>>()
+                .map_err(err)?,
+        )?;
+        let columns = names
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Ok((k.clone(), row.get(i + keys.len())?)))
+            .collect::<rusqlite::Result<_>>()
+            .map_err(err)?;
+        events.insert(
+            id.clone(),
+            RowEvent {
+                table: table.into(),
+                id,
+                kind: RowEventKind::Inserted,
+                columns,
+            },
+        );
+    }
+    Ok(events)
+}
+
+type WatchedRows =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::RowEvent>>;
+
+fn watched_rows(db: &Connection, events: &crate::events::Events) -> Result<WatchedRows> {
+    events
+        .watched_tables()
+        .into_iter()
+        .map(|table| Ok((table.clone(), snapshot_rows(db, &table)?)))
+        .collect()
+}
+
+fn diff_rows(before: WatchedRows, after: &Connection) -> Result<Vec<crate::RowEvent>> {
+    let mut pending = Vec::new();
+    for (table, mut previous) in before {
+        for (id, event) in snapshot_rows(after, &table)? {
+            if previous.remove(&id).as_ref() != Some(&event) {
+                pending.push(event);
+            }
+        }
+        for mut removed in previous.into_values() {
+            removed.columns.clear();
+            removed.kind = crate::RowEventKind::Deleted;
+            pending.push(removed);
+        }
+    }
+    Ok(pending)
+}
+
+fn changeset_events(
+    db: &Connection,
+    bytes: &[u8],
+    subscriptions: &crate::events::Events,
+    pending: &mut Vec<crate::RowEvent>,
+) -> Result<()> {
+    use crate::{RowEvent, RowEventKind, Value, relation::ident};
+    use fallible_streaming_iterator::FallibleStreamingIterator;
+    use rusqlite::hooks::Action;
+    let mut input = bytes;
+    let reader: &mut dyn std::io::Read = &mut input;
+    let mut iter = rusqlite::session::ChangesetIter::start_strm(&reader).map_err(err)?;
+    while let Some(change) = iter.next().map_err(err)? {
+        let op = change.op().map_err(err)?;
+        let table = op.table_name();
+        if !subscriptions.listening(table) {
+            continue;
+        }
+        let stmt = db
+            .prepare_cached(&format!("SELECT * FROM {} LIMIT 0", ident(table)))
+            .map_err(err)?;
+        let names: Vec<_> = stmt.column_names().collect();
+        let pk = change.pk().map_err(err)?;
+        // SQLite's session extension prepends rowid for tables with an implicit key.
+        let offset = usize::from(pk.len() == names.len() + 1);
+        let mut keys = Vec::new();
+        let mut where_terms = Vec::new();
+        for (i, &position) in pk.iter().enumerate().filter(|(_, p)| **p != 0) {
+            let value: Value = if op.code() == Action::SQLITE_INSERT {
+                change.new_value(i)
+            } else {
+                change.old_value(i)
+            }
+            .map_err(err)?
+            .try_into()
+            .map_err(err)?;
+            let key = if offset == 1 && i == 0 {
+                "rowid"
+            } else {
+                names[i - offset]
+            };
+            where_terms.push(format!("{} IS ?", ident(key)));
+            keys.push((position, value));
+        }
+        let deleted = op.code() == Action::SQLITE_DELETE;
+        let columns = if deleted {
+            Vec::new()
+        } else {
+            let sql = format!(
+                "SELECT * FROM {} WHERE {}",
+                ident(table),
+                where_terms.join(" AND ")
+            );
+            db.query_row(
+                &sql,
+                rusqlite::params_from_iter(keys.iter().map(|(_, v)| v)),
+                |r| {
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| Ok((n.to_string(), r.get(i)?)))
+                        .collect()
+                },
+            )
+            .map_err(err)?
+        };
+        keys.sort_by_key(|k| k.0);
+        let id = event_id(keys.into_iter().map(|(_, v)| v).collect())?;
+        pending.push(RowEvent {
+            table: table.into(),
+            id,
+            kind: if deleted {
+                RowEventKind::Deleted
+            } else {
+                RowEventKind::Inserted
+            },
+            columns,
+        });
+    }
+    Ok(())
+}
+
+fn apply_sql(
+    app: &mut Connection,
+    index: u64,
+    operations: Vec<Operation>,
+    events: &crate::events::Events,
+) -> Result<()> {
     use rusqlite::config::DbConfig::*;
     use rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT;
     let tx = app.transaction().map_err(err)?;
@@ -414,6 +619,13 @@ fn apply_sql(app: &mut Connection, index: u64, operations: Vec<Operation>) -> Re
     if (u64::from(high as u32) << 32 | u64::from(low as u32)) == index {
         return Ok(());
     }
+    // DDL can create, rename or drop populated tables outside a changeset.
+    let before = if operations.iter().any(|op| matches!(op, Operation::Ddl(_))) {
+        Some(watched_rows(&tx, events)?)
+    } else {
+        None
+    };
+    let mut pending = Vec::new();
     for op in operations {
         match op {
             Operation::Ddl(sql) => tx.execute_batch(&sql).map_err(err)?,
@@ -431,14 +643,24 @@ fn apply_sql(app: &mut Connection, index: u64, operations: Vec<Operation>) -> Re
                 tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
                     .map_err(err)?;
                 result.map_err(err)?;
+                if before.is_none() {
+                    changeset_events(&tx, &bytes, events, &mut pending)?;
+                }
             }
         }
+    }
+    if let Some(before) = before {
+        pending = diff_rows(before, &tx)?;
     }
     tx.pragma_update(None, "application_id", (index >> 32) as i32)
         .map_err(err)?;
     tx.pragma_update(None, "user_version", index as i32)
         .map_err(err)?;
-    tx.commit().map_err(err)
+    tx.commit().map_err(err)?;
+    for event in pending {
+        events.send(event);
+    }
+    Ok(())
 }
 
 impl RaftLogReader<C> for Store {
@@ -602,7 +824,7 @@ impl RaftStateMachine<C> for Store {
                         false
                     } else {
                         let mut app = self.1.lock().unwrap();
-                        apply_sql(&mut app, id.index, operations)?;
+                        apply_sql(&mut app, id.index, operations, &self.2)?;
                         set(&tx, "sql_index", &id.index)?;
                         true
                     }
@@ -686,7 +908,13 @@ impl RaftStateMachine<C> for Store {
         set(&tx, "applied", &m.last_log_id)?;
         set(&tx, "members", &m.last_membership)?;
         tx.commit().map_err(err)?;
-        publish(&mut self.1.lock().unwrap(), &image.database)?;
+        let mut app = self.1.lock().unwrap();
+        let source = memory(&image.database)?;
+        let pending = diff_rows(watched_rows(&app, self.events())?, &source)?;
+        copy_database(&source, &mut app)?;
+        for event in pending {
+            self.events().send(event);
+        }
         c.execute("DELETE FROM raft_meta WHERE key='database'", [])
             .map_err(err)?;
         Ok(())
@@ -736,4 +964,42 @@ impl Store {
         }
         tx.commit().map_err(err)
     }
+}
+
+#[tokio::test]
+async fn snapshot_events_describe_committed_differences() {
+    let mut store = Store::init(
+        Connection::open_in_memory().unwrap(),
+        Connection::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    store
+        .1
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE things(k INTEGER PRIMARY KEY); INSERT INTO things VALUES(1),(2)",
+        )
+        .unwrap();
+    let snapshot = store.build_snapshot().await.unwrap();
+    store
+        .1
+        .lock()
+        .unwrap()
+        .execute_batch("DELETE FROM things WHERE k=1; INSERT INTO things VALUES(3)")
+        .unwrap();
+    let mut rx = store.subscribe("things");
+    store
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    let added = rx.try_recv().unwrap();
+    assert_eq!(added.kind, crate::RowEventKind::Inserted);
+    assert_eq!(added.columns, vec![("k".into(), crate::Value::Integer(1))]);
+    let removed = rx.try_recv().unwrap();
+    assert_eq!(
+        (removed.kind, removed.id.as_str()),
+        (crate::RowEventKind::Deleted, "3")
+    );
+    assert!(rx.try_recv().is_err());
 }

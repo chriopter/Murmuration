@@ -1,6 +1,9 @@
 //! Full-mesh SQLite nodes. See the README for durability and placement semantics.
 mod auth;
 mod config;
+mod events;
+mod relation;
+pub use events::{RowEvent, RowEventKind};
 mod mesh;
 mod node;
 mod query;
@@ -8,7 +11,7 @@ pub mod stray;
 mod synchronized;
 mod value;
 pub use config::{ClusterConfig, Config, NodeConfig, Parity, Peer, Table};
-pub use node::Node;
+pub use node::{Node, StrayQueryResult};
 pub use rusqlite::types::Value;
 pub use stray::Row;
 pub use value::WriteResult;

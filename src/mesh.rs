@@ -190,7 +190,12 @@ impl Link {
             method: m.into(),
             data: serde_json::to_vec(v).map_err(err)?,
         };
-        let reply = self.client()?.call(packet).await.map_err(err)?.into_inner();
+        let mut client = self.client()?;
+        if m == "locate" {
+            // A tombstone carries the original columns for predicate matching.
+            client = client.max_decoding_message_size(u32::MAX as usize);
+        }
+        let reply = client.call(packet).await.map_err(err)?.into_inner();
         serde_json::from_slice(&reply.data).map_err(err)
     }
     async fn raft<T: Serialize + Sync, R: DeserializeOwned>(

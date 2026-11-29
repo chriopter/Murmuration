@@ -10,7 +10,7 @@ use crate::{
     stray::{Record, Row, Target},
     synchronized::{C, Command, Group, Store},
 };
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{BasicNode, raft::StreamAppendResult, storage::Snapshot};
 use rusqlite::Connection;
@@ -27,6 +27,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tonic::{Request, Response, Status};
+#[derive(Debug, PartialEq)]
+pub struct StrayQueryResult {
+    pub rows: Vec<Row>,
+    pub complete: bool,
+}
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
 struct Inner {
@@ -136,7 +141,7 @@ impl Node {
             identity,
             cache: Default::default(),
         };
-        let target = Target::open(dir.clone())?;
+        let target = Target::open(dir.clone(), &cfg.tables, store.events().clone())?;
         attached(dir)?;
         let settings = openraft::Config {
             cluster_name: "murmur".into(),
@@ -225,6 +230,16 @@ impl Node {
         }
         Ok(n)
     }
+    /// Receive committed row arrivals and removals on this node. On
+    /// broadcast::error::RecvError::Lagged, re-query the table to recover missed changes.
+    pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
+        if matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            let _target = self.0.target.lock().unwrap();
+            self.0.links.store.events().subscribe(table)
+        } else {
+            self.0.links.store.subscribe(table)
+        }
+    }
     pub fn id(&self) -> u64 {
         self.0.peer.id
     }
@@ -264,7 +279,7 @@ impl Node {
         let Some((table, value)) = addr.split_once('\0') else {
             return live.into_iter().take(2).collect();
         };
-        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
+        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return live.into_iter().take(2).collect();
         };
         let Some(rule) = parity else { return live };
@@ -314,9 +329,13 @@ impl Node {
                 .find(|p| p.id == id)
                 .map_or("", |p| p.zone.as_str())
         };
-        while !candidates.is_empty() && (dest.len() < required || covered.len() < zones) {
-            let index = if required.saturating_sub(dest.len())
-                <= zones.saturating_sub(covered.len())
+        while !candidates.is_empty()
+            && (dest.len() < required
+                || covered.len() < zones
+                || homes.contains(&Some(candidates[0])))
+        {
+            let index = if !homes.contains(&Some(candidates[0]))
+                && required.saturating_sub(dest.len()) <= zones.saturating_sub(covered.len())
                 && covered.len() < zones
             {
                 candidates
@@ -357,7 +376,7 @@ impl Node {
         mut row: Row,
         path: Option<std::path::PathBuf>,
     ) -> Result<()> {
-        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
+        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return Err(err("expected stray table"));
         };
         let mut addresses = Vec::new();
@@ -652,7 +671,7 @@ impl Node {
     }
     fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
-            Some(crate::Table::Stray { parity }) => {
+            Some(crate::Table::Stray { parity, .. }) => {
                 let peers = store_peers(&self.0.links)?;
                 if let Some(rule) = parity {
                     let zones: BTreeSet<_> = peers
@@ -714,23 +733,38 @@ impl Node {
             method: String::new(),
             data: serde_json::to_vec(query).map_err(err)?,
         };
+        let offline = |e| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
+        let status = |e: Status| match e.code() {
+            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::DeadlineExceeded => {
+                offline(e.to_string())
+            }
+            _ => err(e),
+        };
         let stream = self
             .0
             .links
-            .get(peer)?
-            .client()?
+            .get(peer)
+            .map_err(|e| offline(e.to_string()))?
+            .client()
+            .map_err(|e| offline(e.to_string()))?
             .query(packet)
             .await
-            .map_err(err)?
+            .map_err(status)?
             .into_inner();
-        let mut lines = packet_reader(stream).lines();
+        use futures_util::TryStreamExt;
+        let mut lines = tokio_util::io::StreamReader::new(
+            stream
+                .map_ok(|p| tonic::codegen::Bytes::from(p.data))
+                .map_err(status),
+        )
+        .lines();
         while let Some(line) = lines.next_line().await? {
             visit(serde_json::from_str(&line).map_err(err)?)?;
         }
         Ok(())
     }
-    /// Filter id, value and JSON object fields with SQLite expressions. Returned
-    /// rows contain metadata. Open their attachments separately by id.
+    /// Filter the declared SQL columns on their holders. A missing preferred
+    /// node yields the rows available on live replicas with complete = false.
     pub async fn query_stray(
         &self,
         table: &str,
@@ -738,66 +772,147 @@ impl Node {
         params: &[crate::Value],
         order_by: &str,
         limit: usize,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<StrayQueryResult> {
         use crate::query::Query;
-        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
+        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return Err(err("expected stray table"));
         };
         let preferred = parity
             .as_ref()
             .and_then(|p| p.preferred_nodes.as_deref())
             .unwrap_or_default();
-        let mut peers =
-            crate::query::pinned(where_sql, params, preferred, &store_peers(&self.0.links)?);
-        // Zone diversity and a smaller copy count can displace a named home.
-        // Include every possible holder when the pinned node alone is insufficient.
-        let may_displace_home = parity.as_ref().is_some_and(|p| {
-            p.min_zones.is_some_and(|z| z.get() > 1)
-                || p.min_nodes.is_some_and(|n| n.get() < preferred.len())
-        });
-        if peers.is_empty() || may_displace_home {
-            peers.extend(self.live());
-            peers.sort_unstable();
-            peers.dedup();
-        }
-        if peers.is_empty() {
-            return Err(err("no live holders"));
-        }
+        let roster = store_peers(&self.0.links)?;
+        let pins = crate::query::pinned(where_sql, params, preferred, &roster);
+        let live = self.live();
+        let mut complete = if pins.is_empty() {
+            live.len() == roster.len()
+        } else {
+            pins.iter().all(|p| live.contains(p))
+        };
+        let mut peers = if pins.is_empty() || !complete {
+            live.clone()
+        } else {
+            pins.clone()
+        };
         let limit = i64::try_from(limit).map_err(err)?;
         let query = |take| Query::Sql {
-            table: table.to_owned(),
+            table: table.into(),
             predicate: if where_sql.is_empty() { "1" } else { where_sql }.into(),
             params: params.iter().cloned().map(crate::value::Bound).collect(),
             order: if order_by.is_empty() { "id" } else { order_by }.into(),
             take,
         };
+        if pins.is_empty() && limit > 0 && crate::query::exact_id(where_sql, params) {
+            let row = self.first_row(&query(1)).await?;
+            return Ok(StrayQueryResult {
+                rows: row.into_iter().collect(),
+                complete,
+            });
+        }
+        let mut unavailable = BTreeSet::new();
+        if let [home] = pins.as_slice()
+            && complete
+        {
+            let mut rows = Vec::new();
+            match self
+                .visit_peer(*home, &query(limit), |hit| {
+                    if hit.deleted.is_none() {
+                        rows.push(unqualify_row(hit.row())?);
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                Ok(()) => return Ok(StrayQueryResult { rows, complete }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                    complete = false;
+                    unavailable.insert(*home);
+                    peers = live.iter().copied().filter(|id| id != home).collect();
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let mut take = limit;
         loop {
-            let mut db = Connection::open_in_memory().map_err(err)?;
-            db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY,value TEXT,blob INTEGER,deleted INTEGER); BEGIN").map_err(err)?;
+            let db = Connection::open_in_memory().map_err(err)?;
+            db.execute_batch(
+                "CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER); BEGIN",
+            )
+            .map_err(err)?;
+            let relation = self.0.target.lock().unwrap().query_workspace(&db, table)?;
+            let db = Mutex::new(db);
+            let request = query(take);
+            let fetch = |peer| {
+                let (db, relation, request) = (&db, &relation, &request);
+                async move {
+                    let mut count = 0;
+                    self.visit_peer(peer, request, |hit| {
+                        let db = db.lock().unwrap();
+                        let fresh = db
+                            .execute(
+                                "INSERT OR IGNORE INTO records VALUES(?,?,?)",
+                                rusqlite::params![hit.id, hit.file, hit.deleted],
+                            )
+                            .map_err(err)?
+                            != 0;
+                        let id = hit
+                            .id
+                            .split_once('\0')
+                            .ok_or_else(|| err("invalid qualified id"))?
+                            .1;
+                        if hit.deleted.is_some() {
+                            if !fresh {
+                                relation.remove(&db, id, false)?;
+                            }
+                        } else {
+                            count += 1;
+                            if fresh {
+                                relation.insert(&db, id, &hit.value, false)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    Ok::<_, std::io::Error>(count)
+                }
+            };
             let mut full = false;
-            for &peer in &peers {
-                let mut live = 0;
-                self.visit_peer(peer, &query(take), |hit| {
-                    if hit.deleted.is_none() {
-                        live += 1;
-                    }
-                    crate::query::merge(&mut db, &hit)
-                })
-                .await?;
-                full |= live == take;
+            let mut failed = Vec::new();
+            for (&peer, result) in peers
+                .iter()
+                .zip(join_all(peers.iter().copied().map(fetch)).await)
+            {
+                match result {
+                    Ok(count) => full |= count == take,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => failed.push(peer),
+                    Err(e) => return Err(e),
+                }
             }
+            if !failed.is_empty() {
+                complete = false;
+                unavailable.extend(failed);
+                peers = live
+                    .iter()
+                    .copied()
+                    .filter(|p| !unavailable.contains(p))
+                    .collect();
+                if !peers.is_empty() {
+                    continue;
+                }
+                return Ok(StrayQueryResult {
+                    rows: Vec::new(),
+                    complete,
+                });
+            }
+            let db = db.into_inner().unwrap();
             let mut rows = Vec::new();
             query(limit).visit(&db, |h| {
-                if h.deleted.is_none() {
-                    rows.push(unqualify_row(h.row())?);
-                }
+                rows.push(unqualify_row(h.row())?);
                 Ok(())
             })?;
             if rows.len() as i64 == limit || !full {
-                return Ok(rows);
+                return Ok(StrayQueryResult { rows, complete });
             }
-            // A tombstone on another holder displaced a local top-N candidate.
             take = take.saturating_mul(2);
         }
     }
@@ -857,15 +972,55 @@ impl Node {
             return Err(err("expected stray table"));
         }
         let key = format!("{table}\0{id}");
-        let (hit, peer) = self
-            .key_hits(crate::query::Query::Exact(key.clone()))
-            .await?
-            .remove(&key)
-            .ok_or_else(|| err("row not found"))?;
-        if hit.deleted.is_some() || !hit.file {
-            return Err(err("row has no file"));
+        let mut reads: FuturesUnordered<_> = self
+            .live()
+            .into_iter()
+            .map(|p| self.file_from(p, &key))
+            .collect();
+        while let Some(reply) = reads.next().await {
+            if let Ok(file) = reply {
+                return Ok(file);
+            }
         }
-        self.file_from(peer, &key).await
+        Err(err("file not found on reachable holders"))
+    }
+    /// Look up row metadata by immutable id, returning the first holder's hit.
+    pub async fn get_stray(&self, table: &str, id: &str) -> Result<Option<Row>> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
+        }
+        let query = crate::query::Query::Exact(format!("{table}\0{id}"));
+        self.first_row(&query).await
+    }
+    async fn first_row(&self, query: &crate::query::Query) -> Result<Option<Row>> {
+        let mut reads: FuturesUnordered<_> = self
+            .live()
+            .into_iter()
+            .map(|peer| async move {
+                let mut found = None;
+                self.visit_peer(peer, query, |h| {
+                    found = Some(h);
+                    Ok(())
+                })
+                .await?;
+                Ok::<_, std::io::Error>(found)
+            })
+            .collect();
+        let mut failure = None;
+        while let Some(reply) = reads.next().await {
+            match reply {
+                Ok(Some(hit)) => {
+                    return if hit.deleted.is_none() {
+                        Ok(Some(unqualify_row(hit.row())?))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Err(e) => failure = Some(e),
+                Ok(None) => (),
+            }
+        }
+        failure.map_or(Ok(None), Err)
     }
     pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
         use tokio::io::AsyncReadExt;
@@ -892,13 +1047,13 @@ impl Node {
         }
         Ok(rows)
     }
-    async fn copies(&self, id: &str) -> Vec<(u64, (String, Vec<String>))> {
+    async fn copies(&self, id: &str) -> Vec<(u64, Record)> {
         let peers = self.live();
         let found = join_all(peers.iter().map(|peer| async move {
             self.0
                 .links
                 .get(*peer)?
-                .call::<_, Option<(String, Vec<String>)>>("locate", &id)
+                .call::<_, Option<Record>>("locate", &id)
                 .await
         }))
         .await;
@@ -910,10 +1065,10 @@ impl Node {
     }
     pub async fn delete(&self, id: &str) -> Result<()> {
         let copies = self.copies(id).await;
-        let (_, addr) = copies
+        let (_, tomb) = copies
             .first()
             .ok_or_else(|| err("row ID not found on reachable peers"))?;
-        let tomb = Record::tomb(addr.clone(), id.into());
+        let tomb = tomb.clone();
         let mut dest = self.record_holders(&tomb);
         dest.extend(copies.into_iter().map(|(peer, _)| peer));
         dest.sort_unstable();
@@ -1514,7 +1669,7 @@ impl Node {
             }
             "locate" => {
                 let id: String = arg!();
-                reply!(self.0.target.lock().unwrap().find_addr(&id)?)
+                reply!(self.0.target.lock().unwrap().tombstone(&id)?)
             }
             "candidate" => {
                 let addr: String = arg!();

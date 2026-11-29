@@ -542,7 +542,10 @@ async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
     let r = row(0);
     assert_eq!(n.holders("broadcast\0row-000").len(), 3);
     n.put_stray("broadcast", r.clone()).await.unwrap();
-    assert_eq!(n.stray_rows("broadcast", &r.id).await.unwrap(), std::slice::from_ref(&r));
+    assert_eq!(
+        n.stray_rows("broadcast", &r.id).await.unwrap(),
+        std::slice::from_ref(&r)
+    );
     eventually(|| {
         c.nodes.iter().all(|p| {
             count(
@@ -678,11 +681,18 @@ async fn stray_write_and_mesh_read_precede_parity() {
     c.nodes[2].stop().await.unwrap();
     let reader = &c.nodes[1];
     reader.connection().unwrap().execute_batch("CREATE TRIGGER stray.reject_insert BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'parity blocked'); END").unwrap();
+    let mut first = c.nodes[0].subscribe("triplicate");
+    let mut parity = reader.subscribe("triplicate");
     let r = row(9);
     c.nodes[0].put_stray("triplicate", r.clone()).await.unwrap();
     let sql = "SELECT count(*) FROM stray.records";
     assert_eq!(count(&c.nodes[0], sql), 1);
     assert_eq!(count(reader, sql), 0);
+    assert_eq!(first.try_recv().unwrap().id, r.id);
+    assert!(matches!(
+        parity.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     eventually(|| reader.live_members().len() == 2).await;
     assert_eq!(reader.stray_rows("triplicate", &r.id).await.unwrap(), [r]);
     reader
@@ -692,6 +702,7 @@ async fn stray_write_and_mesh_read_precede_parity() {
         .unwrap();
     c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
     eventually(|| c.nodes.iter().all(|node| count(node, sql) == 1)).await;
+    assert_eq!(parity.try_recv().unwrap().id, "row-009");
     c.finish().await;
 }
 
@@ -713,6 +724,16 @@ async fn stray_read_combines_home_and_other_holders() {
     {
         let db = c.nodes[index].connection().unwrap();
         for (id, deleted) in entries {
+            let target = if deleted.is_some() {
+                "__murm_deleted_inbox"
+            } else {
+                "inbox"
+            };
+            db.execute(
+                &format!("INSERT OR IGNORE INTO stray.{target}(id,value) VALUES(?,'msg')"),
+                [id],
+            )
+            .unwrap();
             db.execute(
                 "INSERT INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'msg',0,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted WHERE excluded.deleted IS NOT NULL",
                 rusqlite::params![format!("inbox\0{id}"), addr, deleted],
@@ -836,7 +857,10 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         1
     );
     c.nodes[1]
-        .execute_synced("DELETE FROM account WHERE name=?", &[murmuration::Value::Text("alice".into())])
+        .execute_synced(
+            "DELETE FROM account WHERE name=?",
+            &[murmuration::Value::Text("alice".into())],
+        )
         .await
         .unwrap();
     eventually(|| {
@@ -1000,95 +1024,145 @@ async fn typed_transaction_returns_each_result_and_rolls_back_on_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stray_sql_merges_pages_and_reports_a_missing_preferred_holder() {
-    let c = Cluster::configured(
-        3,
-        "[tables.inbox]\ntype='stray'\n[tables.inbox.parity]\npreferred_nodes=['to_node']\nmin_nodes=3",
-    )
-    .await;
+    use murmuration::{RowEventKind, Value};
+    let c = Cluster::configured(3, r#"[tables.inbox]
+type='stray'
+schema='CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY,to_node TEXT,rank INTEGER,pad TEXT); CREATE INDEX IF NOT EXISTS inbox_home ON inbox(to_node,rank DESC)'
+[tables.inbox.parity]
+preferred_nodes=['to_node']
+min_nodes=2
+min_zones=2"#).await;
     let n = &c.nodes;
+    let mut arrivals = n[1].subscribe("inbox");
     let routed = Row {
         id: "immediate".into(),
-        value: r#"{"to_node":"peer-1","rank":-1}"#.into(),
+        value: r#"{"to_node":"peer-1","rank":-1,"pad":null}"#.into(),
         blob: None,
     };
-    n[0].put_stray("inbox", routed.clone()).await.unwrap();
-    assert_eq!(
-        n[2].query_stray(
-            "inbox",
-            "to_node = ? AND id = ?",
-            &[
-                murmuration::Value::Text("peer-1".into()),
-                murmuration::Value::Text("immediate".into())
-            ],
-            "id",
+    let (written, ()) = tokio::join!(n[0].put_stray("inbox", routed.clone()), async {
+        let e = timeout(Duration::from_millis(100), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (e.table.as_str(), e.id.as_str(), e.kind),
+            ("inbox", "immediate", RowEventKind::Inserted)
+        );
+        assert!(e.columns.contains(&("rank".into(), Value::Integer(-1))));
+        assert_eq!(
+            count(
+                &n[1],
+                "SELECT count(*) FROM stray.inbox WHERE id='immediate' AND rank=-1"
+            ),
             1
-        )
-        .await
-        .unwrap(),
-        [routed]
+        );
+    });
+    written.unwrap();
+    assert_eq!(
+        n[2].get_stray("inbox", "immediate").await.unwrap(),
+        Some(routed.clone())
     );
-    // Seed divergent replicas, including a tombstone whose original JSON is gone.
+    let params = [Value::Text("peer-1".into())];
+    let db = n[1].connection().unwrap();
+    let plan:String = db.query_row("EXPLAIN QUERY PLAN SELECT id FROM stray.inbox WHERE to_node=? ORDER BY rank DESC LIMIT 1",["peer-1"],|r|r.get(3)).unwrap();
+    assert!(plan.contains("inbox_home"), "{plan}");
+    assert_eq!(
+        count(&n[1], "SELECT count(*) FROM stray.records WHERE value<>''"),
+        0
+    );
     let pad = "x".repeat(2_150_000);
     for (i, node) in n.iter().enumerate() {
+        let mut db = node.connection().unwrap();
+        let tx = db.transaction().unwrap();
         for rank in [i, i + 3] {
             let home = format!("peer-{i}");
-            let value = serde_json::json!({"to_node":home,"rank":rank,"pad":pad}).to_string();
-            node.connection().unwrap().execute(
-                "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,?,0) ON CONFLICT DO NOTHING",
-                rusqlite::params![format!("inbox\0{rank}"),format!("inbox\0{home}"),value],
-            ).unwrap();
+            tx.execute(
+                "INSERT INTO stray.inbox VALUES(?,?,?,?)",
+                rusqlite::params![rank.to_string(), home, rank as i64, pad],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+                rusqlite::params![format!("inbox\0{rank}"), format!("inbox\0{home}")],
+            )
+            .unwrap();
         }
+        tx.commit().unwrap();
     }
-    n[0].connection()
-        .unwrap()
-        .execute(
-            "INSERT OR REPLACE INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'',0,?)",
-            rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2", i64::MAX],
-        )
-        .unwrap();
-    let rows = n[2]
+    let mut db = n[0].connection().unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO stray.__murm_deleted_inbox VALUES('5','peer-2',5,NULL)",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO stray.records(id,addr,value,blob,deleted,materialized) VALUES(?,?,'',0,?,1)",
+        rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2", i64::MAX],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let result = n[2]
         .query_stray(
             "inbox",
             "to_node IN (?, ?, ?)",
-            &["peer-0", "peer-1", "peer-2"].map(|name| murmuration::Value::Text(name.into())),
+            &["peer-0", "peer-1", "peer-2"].map(|s| Value::Text(s.into())),
             "rank DESC",
             4,
         )
         .await
         .unwrap();
+    assert!(result.complete);
     assert_eq!(
-        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        result
+            .rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
         ["4", "3", "2", "1"]
     );
-    let params = [murmuration::Value::Text("peer-1".into())];
-    let rows = n[2]
+    // A high-ranked row on the caller would win if a pinned read fanned out.
+    let mut db = n[2].connection().unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO stray.inbox VALUES('fallback','peer-1',99,NULL)",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+        ["inbox\0fallback", "inbox\0peer-1"],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let result = n[2]
         .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "4");
-    assert!(rows[0].blob.is_none());
+    assert!(result.complete);
+    assert_eq!(result.rows[0].id, "4");
+    n[0].delete_stray("inbox", "immediate").await.unwrap();
+    let e = arrivals.recv().await.unwrap();
+    assert_eq!(
+        (e.id.as_str(), e.kind),
+        ("immediate", RowEventKind::Deleted)
+    );
+    assert!(e.columns.is_empty());
+    assert_eq!(
+        count(
+            &n[1],
+            "SELECT count(*) FROM stray.inbox WHERE id='immediate'"
+        ),
+        0
+    );
     n[1].stop().await.unwrap();
     eventually(|| n[2].live_members().len() == 2).await;
-    assert!(
-        n[2].query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
-            .await
-            .is_err()
-    );
-    assert!(
-        n[2].query_stray(
-            "inbox",
-            "to_node IN (?,?)",
-            &[
-                murmuration::Value::Text("peer-0".into()),
-                murmuration::Value::Text("peer-1".into())
-            ],
-            "rank DESC",
-            2
-        )
+    let result = n[2]
+        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
         .await
-        .is_err()
-    );
+        .unwrap();
+    assert!(!result.complete);
+    assert_eq!(result.rows[0].id, "fallback");
     c.finish().await;
 }
 
@@ -1163,5 +1237,114 @@ async fn large_files_stream_to_reader_and_parity_holder() {
         assert_eq!(received, size);
         assert_eq!(parity.read(&mut copy).await.unwrap(), 0);
     }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_events_follow_local_commit_and_report_lag() {
+    use murmuration::{RowEventKind, Value};
+    let c = Cluster::configured(3, "[tables.notes]\ntype='synced'").await;
+    let mut subscriptions: Vec<_> = c.nodes.iter().map(|n| n.subscribe("notes")).collect();
+    c.nodes[1].execute_synced("CREATE TABLE notes(id TEXT PRIMARY KEY, body BLOB); INSERT INTO notes VALUES('a',x'00ff')",&[]).await.unwrap();
+    for (n, rx) in c.nodes.iter().zip(&mut subscriptions) {
+        let e = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (e.table.as_str(), e.id.as_str(), e.kind),
+            ("notes", "a", RowEventKind::Inserted)
+        );
+        assert_eq!(
+            e.columns,
+            vec![
+                ("id".into(), Value::Text("a".into())),
+                ("body".into(), Value::Blob(vec![0, 255]))
+            ]
+        );
+        assert_eq!(
+            count(
+                n,
+                "SELECT count(*) FROM synchronized.notes WHERE id='a' AND body=x'00ff'"
+            ),
+            1
+        );
+    }
+    c.nodes[1]
+        .execute_synced("UPDATE notes SET body=x'ff' WHERE id='a'", &[])
+        .await
+        .unwrap();
+    for rx in &mut subscriptions {
+        let e = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.id, "a");
+        assert!(e.columns.contains(&("body".into(), Value::Blob(vec![255]))));
+    }
+    c.nodes[2]
+        .execute_synced("DELETE FROM notes WHERE id='a'", &[])
+        .await
+        .unwrap();
+    for rx in &mut subscriptions {
+        let e = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.kind, RowEventKind::Deleted);
+        assert!(e.columns.is_empty());
+    }
+    c.nodes[0].execute_synced("WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<150) INSERT INTO notes SELECT i,NULL FROM nums",&[]).await.unwrap();
+    eventually(|| count(&c.nodes[0], "SELECT count(*) FROM synchronized.notes") == 150).await;
+    assert!(matches!(
+        subscriptions[0].recv().await,
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+    ));
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exact_reads_finish_with_an_unresponsive_peer() {
+    use tokio::io::AsyncReadExt;
+    let c = Cluster::configured(3, "[tables.media]\ntype='stray'").await;
+    let r = row(7);
+    c.nodes[0].put_stray("media", r.clone()).await.unwrap();
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM stray.media") == 1)
+    })
+    .await;
+    let mut ordered: Vec<_> = c.nodes.iter().enumerate().collect();
+    ordered.sort_by_key(|(_, n)| n.id());
+    let (i, slow) = ordered[0];
+    let reader = ordered[2].1;
+    slow.stop().await.unwrap();
+    // Accept TCP connections at the old endpoint without completing TLS.
+    let _stalled = TcpListener::bind(c.cfg[i].node.listen).await.unwrap();
+    assert!(reader.live_members().contains(&slow.id()));
+    timeout(Duration::from_millis(500), async {
+        let (metadata, file) = tokio::join!(
+            reader.get_stray("media", &r.id),
+            reader.open_stray_file("media", &r.id)
+        );
+        let query = reader
+            .query_stray(
+                "media",
+                "id = ?",
+                &[murmuration::Value::Text(r.id.clone())],
+                "id",
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(query.rows[0].id, r.id);
+        assert_eq!(metadata.unwrap().unwrap().value, r.value);
+        let mut bytes = Vec::new();
+        file.unwrap().read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(Some(bytes), r.blob);
+    })
+    .await
+    .unwrap();
     c.finish().await;
 }

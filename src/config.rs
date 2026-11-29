@@ -46,7 +46,12 @@ impl Parity {
 pub enum Table {
     Local {},
     Synced {},
-    Stray { parity: Option<Parity> },
+    Stray {
+        parity: Option<Parity>,
+        /// Idempotent CREATE TABLE / CREATE INDEX statements executed locally at startup.
+        /// Use an id TEXT PRIMARY KEY and scalar application columns.
+        schema: Option<String>,
+    },
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +134,10 @@ impl Config {
             if name.trim().is_empty() {
                 return Err(err("empty table name"));
             }
-            if let Table::Stray { parity: Some(p) } = rule {
+            if let Table::Stray {
+                parity: Some(p), ..
+            } = rule
+            {
                 if p.share.is_some_and(|s| !(s > 0.0 && s <= 1.0)) {
                     return Err(err("share must be greater than zero and at most one"));
                 }
@@ -148,7 +156,10 @@ impl Config {
 fn loads_example() {
     let c = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
     assert_eq!(c.node.zone, "eu");
-    let Table::Stray { parity: Some(p) } = c.table("message") else {
+    let Table::Stray {
+        parity: Some(p), ..
+    } = c.table("message")
+    else {
         panic!()
     };
     assert_eq!(p.required_copies(10, 2), 3);

@@ -1,6 +1,6 @@
-// Stray rows expose their id, raw value, and JSON object fields as SQL columns.
+use crate::relation::{Relation, literal};
 use crate::{Result, Row, Value, err, mesh::wire::Packet, value::Bound};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,13 +41,6 @@ fn hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
     })
 }
 
-fn ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-fn literal(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 impl Query {
     pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Hit) -> Result<()>) -> Result<()> {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
@@ -70,58 +63,50 @@ impl Query {
             };
             let mut stmt = db.prepare(sql).map_err(err)?;
             for r in stmt.query_map([key], hit).map_err(err)? {
-                emit(r.map_err(err)?)?;
+                let mut h = r.map_err(err)?;
+                if let Some((table, id)) = h.id.split_once('\0')
+                    && h.deleted.is_none()
+                {
+                    h.value = Relation::load(db, table)?.value(db, id, false)?;
+                }
+                emit(h)?;
             }
             return Ok(());
         };
-        let name = literal(table);
-        let scope = format!("id >= {name}||char(0) AND id < {name}||char(1)");
-        let mut tombs = db
-            .prepare(&format!(
-                "SELECT id,value,blob,deleted FROM records WHERE {scope} AND deleted IS NOT NULL"
-            ))
-            .map_err(err)?;
-        for r in tombs.query_map([], hit).map_err(err)? {
-            emit(r.map_err(err)?)?;
-        }
-        let prefix_len = table.len() + 2;
-        let mut fields = String::new();
-        // SQLite resolves the expression's column references for us. A field
-        // missing from a particular row evaluates to NULL, even on an empty holder.
-        let mut projected = std::collections::BTreeSet::new();
-        let mut stmt = loop {
-            let sql = format!("SELECT {name}||char(0)||id,value,__file,NULL FROM
-                (SELECT CAST(substr(CAST(id AS BLOB),{prefix_len}) AS TEXT) AS id,value,blob AS __file{fields}
-                 FROM records WHERE {scope} AND deleted IS NULL) AS {}
-                 WHERE ({predicate}) ORDER BY {order}, id LIMIT {take}", ident(table));
-            match db.prepare(&sql) {
-                Ok(stmt) => break stmt,
-                Err(e) => {
-                    let msg = match &e {
-                        rusqlite::Error::SqlInputError { msg, .. } => msg.as_str(),
-                        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.as_str(),
-                        _ => return Err(err(e)),
-                    };
-                    let Some(col) = msg.strip_prefix("no such column: ") else {
-                        return Err(err(e));
-                    };
-                    let col = col.strip_prefix(&format!("{table}.")).unwrap_or(col);
-                    if !projected.insert(col.to_owned()) {
-                        return Err(err(e));
-                    }
-                    fields.push_str(&format!(
-                        ", CASE WHEN json_valid(value) THEN value ->> {} END AS {}",
-                        literal(col),
-                        ident(col)
-                    ));
-                }
+        let relation = Relation::load(db, table)?;
+        let prefix = format!("{}||char(0)||", literal(table));
+        // Keep the application table on the outer side of each metadata lookup,
+        // so SQLite can start at the application's predicate/order index.
+        for deleted in [true, false] {
+            let source = if deleted {
+                &relation.tomb
+            } else {
+                &relation.table
+            };
+            let payload = if deleted {
+                "''".into()
+            } else {
+                relation.payload()
+            };
+            let tail = if deleted {
+                String::new()
+            } else {
+                format!("ORDER BY {order}, id LIMIT {take}")
+            };
+            let sql = format!(
+                "SELECT {prefix}id,{payload},
+                (SELECT blob FROM records WHERE records.id={prefix}{alias}.id),
+                (SELECT deleted FROM records WHERE records.id={prefix}{alias}.id)
+                FROM {source} AS {alias} WHERE ({predicate}) {tail}",
+                alias = relation.table
+            );
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            for r in stmt
+                .query_map(params_from_iter(params.iter().map(|p| &p.0)), hit)
+                .map_err(err)?
+            {
+                emit(r.map_err(err)?)?;
             }
-        };
-        for r in stmt
-            .query_map(params_from_iter(params.iter().map(|p| &p.0)), hit)
-            .map_err(err)?
-        {
-            emit(r.map_err(err)?)?;
         }
         Ok(())
     }
@@ -148,6 +133,16 @@ impl Query {
         }
         Ok(())
     }
+}
+
+// A sole id equality can finish at the first holder with a matching row.
+pub(crate) fn exact_id(predicate: &str, params: &[Value]) -> bool {
+    let Some((left, right)) = predicate.split_once('=') else {
+        return false;
+    };
+    params.len() == 1
+        && left.trim().eq_ignore_ascii_case("id")
+        && matches!(right.trim_start_matches('=').trim(), "?" | "?1")
 }
 
 // Route simple bound comparisons and IN lists. For an OR every alternative
@@ -245,8 +240,36 @@ pub(crate) fn pinned(
     holders.into_iter().collect()
 }
 
-pub(crate) fn merge(db: &mut Connection, hit: &Hit) -> Result<()> {
-    db.execute("INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET deleted=max(coalesce(records.deleted,excluded.deleted),excluded.deleted) WHERE excluded.deleted IS NOT NULL",
-        params![hit.id,hit.value,hit.file,hit.deleted]).map_err(err)?;
-    Ok(())
+#[test]
+fn sends_only_tombstones_matching_the_predicate() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY, blob INTEGER,deleted INTEGER)")
+        .unwrap();
+    Relation::init(
+        &db,
+        "mail",
+        Some("CREATE TABLE mail(id TEXT PRIMARY KEY,recipient TEXT COLLATE NOCASE)"),
+    )
+    .unwrap();
+    for (id, name) in [("a", "Alice"), ("b", "Bob")] {
+        db.execute("INSERT INTO __murm_deleted_mail VALUES(?,?)", [id, name])
+            .unwrap();
+        db.execute("INSERT INTO records VALUES(?,0,1)", [format!("mail\0{id}")])
+            .unwrap();
+    }
+    let query = Query::Sql {
+        table: "mail".into(),
+        predicate: "recipient = ?".into(),
+        params: vec![Bound(Value::Text("alice".into()))],
+        order: "id".into(),
+        take: 1,
+    };
+    let mut ids = Vec::new();
+    query
+        .visit(&db, |hit| {
+            ids.push(hit.id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ids, ["mail\0a"]);
 }

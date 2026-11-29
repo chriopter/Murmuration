@@ -1,6 +1,7 @@
-use crate::{Result, err};
+use crate::{Result, RowEvent, RowEventKind, err, events::Events, relation::Relation};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::{
     fs,
     path::PathBuf,
@@ -55,10 +56,16 @@ fn now() -> i64 {
 pub(crate) struct Target {
     db: Connection,
     dir: PathBuf,
+    tables: BTreeMap<String, Relation>,
+    events: Events,
 }
 impl Target {
-    pub fn open(dir: PathBuf) -> Result<Self> {
-        let db = Connection::open(dir.join("stray.db")).map_err(err)?;
+    pub fn open(
+        dir: PathBuf,
+        config: &BTreeMap<String, crate::Table>,
+        events: Events,
+    ) -> Result<Self> {
+        let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
         db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER);CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
@@ -72,6 +79,67 @@ impl Target {
             )
             .map_err(err)?;
         }
+        let tx = db.transaction().map_err(err)?;
+        if tx
+            .prepare("SELECT materialized FROM records LIMIT 0")
+            .is_err()
+        {
+            tx.execute(
+                "ALTER TABLE records ADD COLUMN materialized INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(err)?;
+        }
+        let mut tables = BTreeMap::new();
+        for (name, rule) in config {
+            let crate::Table::Stray { schema, parity } = rule else {
+                continue;
+            };
+            if ["records", "aliases", "spread"]
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s))
+                || name.to_lowercase().starts_with("__murm_")
+            {
+                return Err(err("reserved stray table name"));
+            }
+            let relation = Relation::init(&tx, name, schema.as_deref())?;
+            for column in parity
+                .as_ref()
+                .and_then(|p| p.preferred_nodes.as_ref())
+                .into_iter()
+                .flatten()
+            {
+                if relation.names.contains(column) {
+                    tx.execute_batch(&format!(
+                        "CREATE INDEX IF NOT EXISTS {} ON {}({})",
+                        crate::relation::ident(&format!(
+                            "__murm_pref_{}_{}_{}",
+                            name.len(),
+                            name,
+                            column
+                        )),
+                        relation.tomb,
+                        crate::relation::ident(column)
+                    ))
+                    .map_err(err)?;
+                }
+            }
+            // Existing databases kept qualified rows in records.value.
+            let mut stmt = tx.prepare("SELECT id,value,deleted IS NOT NULL FROM records WHERE id>=?1||char(0) AND id<?1||char(1) AND materialized=0").map_err(err)?;
+            let mut rows = stmt.query([name]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let key: String = row.get(0).map_err(err)?;
+                relation.insert(
+                    &tx,
+                    &key[name.len() + 1..],
+                    &row.get::<_, String>(1).map_err(err)?,
+                    row.get(2).map_err(err)?,
+                )?;
+            }
+            tx.execute("UPDATE records SET materialized=1,value='' WHERE id>=?1||char(0) AND id<?1||char(1) AND materialized=0",[name]).map_err(err)?;
+            tables.insert(name.clone(), relation);
+        }
+        tx.commit().map_err(err)?;
         let dir = dir.join("blobs");
         fs::create_dir_all(&dir)?;
         // A crash between a SQLite commit and unlink can leave an unreferenced file.
@@ -93,7 +161,25 @@ impl Target {
                 }
             }
         }
-        Ok(Self { db, dir })
+        Ok(Self {
+            db,
+            dir,
+            tables,
+            events,
+        })
+    }
+    pub fn query_workspace(&self, db: &Connection, table: &str) -> Result<Relation> {
+        let columns = Relation::column_definitions(&self.db, table)?;
+        let relation = self
+            .tables
+            .get(table)
+            .ok_or_else(|| err("unknown stray table"))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE {}({columns}); CREATE TABLE {}({columns});",
+            relation.table, relation.tomb
+        ))
+        .map_err(err)?;
+        Relation::load(db, table)
     }
     fn aliases(&self, slot: i64) -> Result<Vec<String>> {
         self.db
@@ -114,6 +200,22 @@ impl Target {
             .map_err(err)?;
         row.map(|(slot, addr)| Ok((addr, self.aliases(slot)?)))
             .transpose()
+    }
+    pub fn tombstone(&self, id: &str) -> Result<Option<Record>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE id=?",
+            )
+            .map_err(err)?;
+        let mut rows = stmt.query([id]).map_err(err)?;
+        let Some(row) = rows.next().map_err(err)? else {
+            return Ok(None);
+        };
+        let mut record = self.record(row)?;
+        record.path = None;
+        record.deleted = Some(now());
+        Ok(Some(record))
     }
     pub fn records(&self) -> Result<Vec<Record>> {
         let mut q = self
@@ -143,17 +245,23 @@ impl Target {
             .get::<_, bool>(4)
             .map_err(err)?
             .then(|| self.dir.join(slot.to_string()));
+        let id: String = r.get(1).map_err(err)?;
+        let deleted: Option<i64> = r.get(5).map_err(err)?;
+        let value = match named(&self.tables, &id) {
+            Some((_, key, table)) => table.value(&self.db, key, deleted.is_some())?,
+            None => r.get(3).map_err(err)?,
+        };
         Ok(Record {
             path,
             aliases: self.aliases(slot)?,
             addr: r.get(2).map_err(err)?,
             row: Row {
-                id: r.get(1).map_err(err)?,
-                value: r.get(3).map_err(err)?,
+                id,
+                value,
                 blob: None,
             },
             written: r.get(6).map_err(err)?,
-            deleted: r.get(5).map_err(err)?,
+            deleted,
         })
     }
     pub fn open_file(&self, id: &str) -> Result<fs::File> {
@@ -192,6 +300,15 @@ impl Target {
         let Some((slot, id, value, has_blob)) = selected else {
             return Ok(None);
         };
+        let mut event = None;
+        let value = if let Some((table, key, relation)) = named(&self.tables, &id) {
+            let payload = relation.value(&tx, key, false)?;
+            relation.move_to_tomb(&tx, key)?;
+            event = Some(deletion(table, key));
+            payload
+        } else {
+            value
+        };
         let path = self.dir.join(slot.to_string());
         let file = if has_blob {
             Some(fs::File::open(&path)?)
@@ -204,6 +321,9 @@ impl Target {
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        if let Some(e) = event {
+            self.events.send(e);
+        }
         if has_blob {
             fs::remove_file(path)?;
         }
@@ -242,19 +362,29 @@ impl Target {
             )
             .optional()
             .map_err(err)?;
+        let named = named(&self.tables, &r.row.id);
+        let mut event = None;
         let mut unlink = None;
         if let Some((slot, addr, value, blob, deleted)) = old {
             if addr != r.addr {
                 return Err(err("row ID belongs to another address"));
             }
             if let Some(at) = r.deleted {
+                if deleted.is_none()
+                    && let Some((table, key, relation)) = named
+                {
+                    relation.move_to_tomb(&tx, key)?;
+                    event = Some(deletion(table, key));
+                }
                 tx.execute("UPDATE records SET value='',blob=0,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
                 if blob {
                     unlink = Some(slot)
                 }
             } else if deleted.is_none()
-                && (value != r.row.value
-                    || blob != has_blob
+                && (!match named {
+                    Some((_, key, t)) => t.matches(&tx, key, &r.row.value)?,
+                    None => value == r.row.value,
+                } || blob != has_blob
                     || (blob && !same_file(&self.dir.join(slot.to_string()), r)?))
             {
                 return Err(err("immutable row ID conflict"));
@@ -265,7 +395,7 @@ impl Target {
                 params![
                     r.row.id,
                     r.addr,
-                    r.row.value,
+                    if named.is_some() { "" } else { &r.row.value },
                     has_blob,
                     r.deleted,
                     r.written
@@ -273,6 +403,19 @@ impl Target {
             )
             .map_err(err)?;
             let slot = tx.last_insert_rowid();
+            if let Some((table, key, relation)) = named {
+                relation.insert(&tx, key, &r.row.value, r.deleted.is_some())?;
+                tx.execute("UPDATE records SET materialized=1 WHERE slot=?", [slot])
+                    .map_err(err)?;
+                if r.deleted.is_none() && self.events.listening(table) {
+                    event = Some(RowEvent {
+                        table: table.into(),
+                        id: key.into(),
+                        kind: RowEventKind::Inserted,
+                        columns: relation.columns(&tx, key)?,
+                    });
+                }
+            }
             for addr in &r.aliases {
                 tx.execute("INSERT INTO aliases VALUES(?,?)", params![slot, addr])
                     .map_err(err)?;
@@ -295,14 +438,17 @@ impl Target {
             .map_err(err)?;
         }
         tx.commit().map_err(err)?;
+        if let Some(e) = event {
+            self.events.send(e);
+        }
         if let Some(slot) = unlink {
             fs::remove_file(self.dir.join(slot.to_string()))?
         }
         Ok(())
     }
     pub fn discard(&mut self, r: &Record) -> Result<()> {
-        let slot: Option<i64> = self
-            .db
+        let tx = self.db.transaction().map_err(err)?;
+        let slot: Option<i64> = tx
             .query_row(
                 "DELETE FROM records WHERE id=? AND deleted IS ? RETURNING slot",
                 params![r.row.id, r.deleted],
@@ -310,6 +456,19 @@ impl Target {
             )
             .optional()
             .map_err(err)?;
+        let mut event = None;
+        if slot.is_some()
+            && let Some((table, key, relation)) = named(&self.tables, &r.row.id)
+        {
+            relation.remove(&tx, key, r.deleted.is_some())?;
+            if r.deleted.is_none() {
+                event = Some(deletion(table, key));
+            }
+        }
+        tx.commit().map_err(err)?;
+        if let Some(e) = event {
+            self.events.send(e);
+        }
         if let Some(slot) = slot
             && (r.path.is_some() || r.row.blob.is_some())
         {
@@ -318,13 +477,25 @@ impl Target {
         Ok(())
     }
     pub fn expire(&mut self) -> Result<()> {
-        self.db
-            .execute(
-                "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)",
-                [now().saturating_sub(24 * 60 * 60)],
-            )
-            .map_err(err)?;
-        Ok(())
+        let tx = self.db.transaction().map_err(err)?;
+        let cutoff = now().saturating_sub(24 * 60 * 60);
+        {
+            let mut stmt = tx.prepare("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)").map_err(err)?;
+            for id in stmt
+                .query_map([cutoff], |r| r.get::<_, String>(0))
+                .map_err(err)?
+            {
+                if let Some((_, key, relation)) = named(&self.tables, &id.map_err(err)?) {
+                    relation.remove(&tx, key, true)?;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)",
+            [cutoff],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
     }
 }
 
@@ -356,5 +527,21 @@ fn same_file(path: &std::path::Path, r: &Record) -> Result<bool> {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(e),
         }
+    }
+}
+
+fn named<'a, 'b>(
+    tables: &'a BTreeMap<String, Relation>,
+    id: &'b str,
+) -> Option<(&'b str, &'b str, &'a Relation)> {
+    let (name, key) = id.split_once('\0')?;
+    Some((name, key, tables.get(name)?))
+}
+fn deletion(table: &str, id: &str) -> RowEvent {
+    RowEvent {
+        table: table.into(),
+        id: id.into(),
+        kind: RowEventKind::Deleted,
+        columns: Vec::new(),
     }
 }
