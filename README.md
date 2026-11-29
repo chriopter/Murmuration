@@ -29,7 +29,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 <img src="docs/node-layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
-Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic) (★ = existing, maintained Rust library).
+Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
 ## Configuration
 
