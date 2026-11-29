@@ -41,7 +41,7 @@ cargo install --git https://github.com/chriopter/Murmuration
 murmuration start           # first node, becomes leader
 murmuration invite          # any node: token for the next one
 murmuration join <token>    # new node joins and catches up
-murmuration leave           # before an update; then start again
+murmuration leave           # before an update: hands over its work, even leadership
 murmuration remove <id>     # retire a node
 ```
 
