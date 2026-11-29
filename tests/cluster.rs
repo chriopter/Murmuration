@@ -331,7 +331,7 @@ async fn secondary_deletes_without_a_raft_majority() {
         blob: None,
     };
     n[0].put_stray("prekey", r.clone()).await.unwrap();
-    let secondary = n[0].placement("prekey\0peer-0", &[])[1];
+    let secondary = n[0].placement_for_row("prekey\0peer-0", &[], &r.id)[1];
     let holder = n.iter().find(|p| p.id() == secondary).unwrap();
     eventually(|| count(holder, "SELECT count(*) FROM stray.records") == 1).await;
     for node in n.iter().filter(|p| p.id() != secondary) {
@@ -1365,7 +1365,7 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
         .put_stray_reader("media", r.clone(), &[0, 0, 255][..])
         .await
         .unwrap();
-    let holders = c.nodes[1].placement("media\0peer-1", &[]);
+    let holders = c.nodes[1].placement_for_row("media\0peer-1", &[], &r.id);
     let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
     let reader = c
         .nodes
@@ -1440,13 +1440,17 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
     c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
     eventually(|| reader.members().iter().all(|p| p.live)).await;
     // A fresh row on the same placement witnesses replication after restart.
-    let mut fresh = row(1);
+    let mut fresh = (1..1000)
+        .map(row)
+        .find(|r| reader.placement_for_row("media\0peer-1", &[], &r.id) == holders)
+        .unwrap();
+    let fresh_id = fresh.id.clone();
     fresh.value = r.value;
     c.nodes[spare].put_stray("media", fresh).await.unwrap();
     eventually(|| {
         count(
             &c.nodes[1],
-            "SELECT count(*) FROM stray.media WHERE id='row-001'",
+            &format!("SELECT count(*) FROM stray.media WHERE id='{fresh_id}'"),
         ) == 1
     })
     .await;
@@ -1457,13 +1461,13 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
+async fn writers_rank_extra_holders_by_row_id_and_member_name() {
     use aws_lc_rs::digest::{SHA256, digest};
     let c = Cluster::configured(4, "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['home']\nmin_nodes=3\nmin_zones=2").await;
     for value in ["peer-0", "peer-1", "missing-home", "another-home"] {
         let mut roster = c.nodes[0].members();
         roster.sort_by_cached_key(|p| {
-            let input = serde_json::to_vec(&([value], &p.name)).unwrap();
+            let input = serde_json::to_vec(&(["row-key"], &p.name)).unwrap();
             (
                 p.name != value,
                 std::cmp::Reverse(digest(&SHA256, &input).as_ref().to_vec()),
@@ -1478,7 +1482,10 @@ async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
         );
         let ids: Vec<_> = expected.iter().map(|p| p.id).collect();
         for writer in &c.nodes {
-            assert_eq!(writer.placement(&format!("mail\0{value}"), &[]), ids);
+            assert_eq!(
+                writer.placement_for_row(&format!("mail\0{value}"), &[], "row-key"),
+                ids
+            );
         }
     }
     c.finish().await;
@@ -1680,7 +1687,7 @@ min_nodes = 2"#,
     let mut r = row(42);
     r.value = r#"{"home":"peer-1"}"#.into();
     c.nodes[1].put_stray("mail", r.clone()).await.unwrap();
-    let holders = c.nodes[1].placement("mail\0peer-1", &[]);
+    let holders = c.nodes[1].placement_for_row("mail\0peer-1", &[], &r.id);
     assert_eq!(holders.len(), 2);
     let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
     eventually(|| {
@@ -1885,4 +1892,71 @@ async fn bench_stray_group_commit() {
     .unwrap();
     assert_eq!(count(&node, "SELECT count(*) FROM message"), 50_000);
     node.stop().await.unwrap();
+}
+
+const TWO_COPY_MAIL: &str = "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['from_node','to_node']\nmin_nodes=2";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "40k rows on four nodes, run in release mode"]
+async fn bench_stray_two_copies() {
+    const ROWS: usize = 40_000;
+    let c = Cluster::configured(4, TWO_COPY_MAIL).await;
+    let start = std::time::Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in 0..128 {
+        let home = worker % 4;
+        let node = c.nodes[home].clone();
+        tasks.spawn(async move {
+            let value = format!(
+                r#"{{"from_node":"peer-{home}","to_node":"peer-{home}","body":"test envelope"}}"#
+            );
+            for i in (worker..ROWS).step_by(128) {
+                node.put_stray(
+                    "mail",
+                    Row {
+                        id: i.to_string(),
+                        value: value.clone(),
+                        blob: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let confirmed = start.elapsed();
+    eventually(|| {
+        c.nodes
+            .iter()
+            .map(|n| count(n, "SELECT count(*) FROM stray.mail"))
+            .sum::<usize>()
+            == ROWS * 2
+    })
+    .await;
+    let elapsed = start.elapsed();
+    eprintln!(
+        "first-copy {:.0} rows/s, second-copy {:.0} rows/s overall, tail {:.3}s",
+        ROWS as f64 / confirmed.as_secs_f64(),
+        ROWS as f64 / elapsed.as_secs_f64(),
+        (elapsed - confirmed).as_secs_f64()
+    );
+    let mut copies = vec![0; ROWS];
+    for node in &c.nodes {
+        let conn = node.connection().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT CAST(id AS INTEGER) FROM stray.mail")
+            .unwrap();
+        for id in stmt.query_map([], |r| r.get::<_, u32>(0)).unwrap() {
+            copies[id.unwrap() as usize] += 1;
+        }
+    }
+    assert!(copies.iter().all(|&n| n == 2));
+    c.finish().await;
+    assert!(
+        elapsed - confirmed <= Duration::from_secs(2),
+        "parity tail exceeded two seconds"
+    );
 }

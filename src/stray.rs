@@ -28,6 +28,14 @@ pub(crate) struct Record {
     pub row: Row,
     pub deleted: Option<i64>,
 }
+impl Record {
+    pub fn id(&self) -> &str {
+        self.row
+            .id
+            .split_once('\0')
+            .map_or(&self.row.id, |(_, id)| id)
+    }
+}
 #[cfg(test)]
 impl Record {
     pub fn tomb((addr, aliases): (String, Vec<String>), id: String) -> Self {
@@ -315,13 +323,14 @@ impl Target {
     }
     fn dependencies(&self, id: &str, peers: &[u64]) -> Result<()> {
         self.db
-            .execute(
+            .prepare_cached(
                 "DELETE FROM __murm_dependencies WHERE slot=(SELECT slot FROM records WHERE id=?)",
-                [id],
             )
+            .map_err(err)?
+            .execute([id])
             .map_err(err)?;
         for peer in peers {
-            self.db.execute("INSERT OR IGNORE INTO __murm_dependencies SELECT ?,slot FROM records WHERE id=?",params![*peer as i64,id]).map_err(err)?;
+            self.db.prepare_cached("INSERT OR IGNORE INTO __murm_dependencies SELECT ?,slot FROM records WHERE id=?").map_err(err)?.execute(params![*peer as i64,id]).map_err(err)?;
         }
         Ok(())
     }
@@ -339,7 +348,7 @@ impl Target {
         tx.commit().map_err(err)
     }
     fn finish_parity(&self, r: &Record) -> Result<()> {
-        self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
+        self.db.prepare_cached("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)").map_err(err)?.execute(params![r.row.id, r.deleted]).map_err(err)?;
         Ok(())
     }
     pub fn released(&self, id: &str) -> Result<bool> {

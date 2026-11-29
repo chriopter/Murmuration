@@ -297,6 +297,7 @@ impl Node {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
             }
+            "merge_batch" => reply!(self.merge_batch(arg!()).await?),
             "merge" => reply!(self.merge(arg!()).await?),
             "stray_address" => {
                 let id: String = arg!();

@@ -38,7 +38,7 @@ mod rpc;
 
 const POINT_PROBES: usize = 8;
 const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
-const REPAIR_BATCH_SIZE: usize = 128;
+const REPAIR_BATCH_SIZE: usize = 256;
 const ELECTION_MIN_MS: u64 = 2000;
 const ELECTION_MAX_MS: u64 = 4000;
 const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
@@ -67,11 +67,16 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
-    writes: tokio::sync::mpsc::Sender<Write>,
+    writes: tokio::sync::mpsc::Sender<Vec<Write>>,
     parity_work: tokio::sync::Notify,
     membership_work: tokio::sync::Notify,
     stop: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn holder_score(id: &str, member: &str) -> Vec<u8> {
+    // Keep the existing wire-independent score for tables addressed by ID.
+    crate::auth::hash(&serde_json::to_vec(&([id], member)).expect("string tuple"))
 }
 
 impl Node {
@@ -215,13 +220,13 @@ impl Node {
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
         let target = Arc::new(Mutex::new(target));
-        let (writes, mut queued) = tokio::sync::mpsc::channel(256);
+        let (writes, mut queued) = tokio::sync::mpsc::channel::<Vec<Write>>(256);
         let writer_target = target.clone();
         let writer = tokio::spawn(async move {
-            loop {
-                let mut batch = Vec::new();
-                if queued.recv_many(&mut batch, 256).await == 0 {
-                    break;
+            while let Some(mut batch) = queued.recv().await {
+                while batch.len() < 256 {
+                    let Ok(next) = queued.try_recv() else { break };
+                    batch.extend(next);
                 }
                 let target = writer_target.clone();
                 tokio::task::spawn_blocking(move || target.lock().unwrap().write_batch(batch))
@@ -364,14 +369,24 @@ impl Node {
     fn note_inbound_peer(&self, id: u64) {
         self.0.links.seen.lock().unwrap().touch(id);
     }
+    /// Rank holders using the primary address value as the row ID. For distinct
+    /// preferred values and row IDs, use [Self::placement_for_row].
     pub fn placement(&self, addr: &str, aliases: &[String]) -> Vec<u64> {
-        self.placement_on(addr, aliases, self.live_members())
+        self.placement_for_row(
+            addr,
+            aliases,
+            addr.split_once('\0').map_or(addr, |(_, id)| id),
+        )
+    }
+    /// Rank holders for an addressed row using its unqualified row ID.
+    pub fn placement_for_row(&self, addr: &str, aliases: &[String], id: &str) -> Vec<u64> {
+        self.placement_on(addr, aliases, id, self.live_members())
     }
     fn ideal_holders(&self, r: &Record) -> Vec<u64> {
         let all: Vec<u64> = self.0.links.store.roster().peers.keys().copied().collect();
-        self.placement_on(&r.addr, &r.aliases, all)
+        self.placement_on(&r.addr, &r.aliases, r.id(), all)
     }
-    fn placement_on(&self, addr: &str, aliases: &[String], live: Vec<u64>) -> Vec<u64> {
+    fn placement_on(&self, addr: &str, aliases: &[String], id: &str, live: Vec<u64>) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
             return Vec::new();
         };
@@ -394,16 +409,15 @@ impl Node {
             .map(|name| peers.values().find(|p| p.name == **name).map(|p| p.id))
             .collect();
         let mut candidates = live;
-        candidates.sort_by_cached_key(|id| {
-            let name = peers.get(id).map_or("", |p| p.name.as_str());
-            let key = serde_json::to_vec(&(&values, name)).expect("string tuple");
+        candidates.sort_by_cached_key(|peer| {
+            let name = peers.get(peer).map_or("", |p| p.name.as_str());
             (
                 homes
                     .iter()
-                    .position(|h| *h == Some(*id))
+                    .position(|h| *h == Some(*peer))
                     .unwrap_or(usize::MAX),
-                std::cmp::Reverse(crate::auth::hash(&key)),
-                *id,
+                std::cmp::Reverse(holder_score(id, name)),
+                *peer,
             )
         });
         let required = rule.required_copies(peers.len(), homes.len());
@@ -707,11 +721,11 @@ impl Node {
         }
     }
     fn record_holders(&self, r: &Record) -> Vec<u64> {
-        self.placement(&r.addr, &r.aliases)
+        self.placement_for_row(&r.addr, &r.aliases, r.id())
     }
-    fn repair_dependencies(&self, r: &Record) -> Vec<u64> {
+    fn holders_and_dependencies(&self, r: &Record) -> (Vec<u64>, Vec<u64>) {
         let live = self.live_members();
-        let holders = self.placement_on(&r.addr, &r.aliases, live.clone());
+        let holders = self.placement_on(&r.addr, &r.aliases, r.id(), live.clone());
         let mut deps = holders.clone();
         for peer in self
             .0
@@ -725,13 +739,13 @@ impl Node {
             let mut returned = live.clone();
             returned.push(*peer);
             if self
-                .placement_on(&r.addr, &r.aliases, returned)
+                .placement_on(&r.addr, &r.aliases, r.id(), returned)
                 .contains(peer)
             {
                 deps.push(*peer);
             }
         }
-        deps
+        (holders, deps)
     }
     async fn first_copy(&self, record: Record) -> Result<()> {
         self.write_copy(record, true, None).await?.require_stored()
@@ -746,12 +760,12 @@ impl Node {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.0
             .writes
-            .send(Write {
+            .send(vec![Write {
                 record,
                 parity,
                 dependencies,
                 reply,
-            })
+            }])
             .await
             .map_err(err)?;
         let ack = rx.await.map_err(err)??;
@@ -762,14 +776,13 @@ impl Node {
     }
     async fn apply_parity(&self) {
         loop {
-            let mut after_slot = 0i64;
+            let read_page =
+                |slot| self.with_target(move |t| t.batch(slot, REPAIR_BATCH_SIZE, true));
+            let mut page = read_page(0).await;
             let mut retry_soon = false;
             let mut waiting_offline = false;
             loop {
-                let batch = match self
-                    .with_target(move |t| t.batch(after_slot, REPAIR_BATCH_SIZE, true))
-                    .await
-                {
+                let batch = match page {
                     Ok(b) => b,
                     Err(e) => {
                         tracing::error!(%e, "parity pending read failed");
@@ -777,16 +790,19 @@ impl Node {
                         break;
                     }
                 };
-                if batch.is_empty() {
+                let Some(&(last_slot, _)) = batch.last() else {
                     break;
-                }
+                };
                 let mut completed = Vec::new();
-                for (slot, r) in batch {
-                    after_slot = slot;
-                    let dest = self.record_holders(&r);
-                    let remote: Vec<u64> =
-                        dest.iter().copied().filter(|&id| id != self.id()).collect();
-                    match self.copy_to(&remote, &r).await {
+                let destinations: Vec<_> =
+                    batch.iter().map(|(_, r)| self.record_holders(r)).collect();
+                let (results, next) = tokio::join!(
+                    self.copy_parity_batch(&batch, &destinations),
+                    read_page(last_slot)
+                );
+                page = next;
+                for (((_, r), dest), result) in batch.into_iter().zip(destinations).zip(results) {
+                    match result {
                         Ok(stored) => {
                             let complete = if r.deleted.is_some() {
                                 self.ideal_holders(&r).iter().all(|h| dest.contains(h))
@@ -823,10 +839,8 @@ impl Node {
                     if let Err(e) = self
                         .with_target(move |t| {
                             t.complete_parity(completed.into_iter().filter_map(|(r, dest)| {
-                                (node.record_holders(&r) == dest).then(|| {
-                                    let peers = node.repair_dependencies(&r);
-                                    (r, peers)
-                                })
+                                let (holders, deps) = node.holders_and_dependencies(&r);
+                                (holders == dest).then_some((r, deps))
                             }))
                         })
                         .await
@@ -856,6 +870,105 @@ impl Node {
                 self.0.parity_work.notified().await;
             }
         }
+    }
+    async fn copy_parity_batch(
+        &self,
+        batch: &[(i64, Record)],
+        destinations: &[Vec<u64>],
+    ) -> Vec<Result<bool>> {
+        let mut peers = BTreeMap::<u64, Vec<usize>>::new();
+        for (index, dest) in destinations.iter().enumerate() {
+            for &peer in dest.iter().filter(|&&id| id != self.id()) {
+                peers.entry(peer).or_default().push(index);
+            }
+        }
+        let mut results: Vec<_> = batch.iter().map(|_| Ok(false)).collect();
+        let calls = peers.into_iter().map(|(peer, indices)| async move {
+            let (rows, files): (Vec<_>, Vec<_>) = indices
+                .into_iter()
+                .partition(|&i| batch[i].1.path.is_none());
+            let mut replies = Vec::with_capacity(rows.len() + files.len());
+            if !rows.is_empty() {
+                let records: Vec<_> = rows.iter().map(|&i| &batch[i].1).collect();
+                let result: Result<Vec<std::result::Result<CopyAck, String>>> = async {
+                    let acks: Vec<_> = self
+                        .0
+                        .links
+                        .get(peer)?
+                        .call("merge_batch", &records)
+                        .await?;
+                    if acks.len() != records.len() {
+                        return Err(err("incomplete batch acknowledgement"));
+                    }
+                    Ok(acks)
+                }
+                .await;
+                match result {
+                    Ok(acks) => replies.extend(
+                        rows.into_iter()
+                            .zip(acks.into_iter().map(|ack| ack.map_err(err))),
+                    ),
+                    Err(e) => replies.extend(rows.into_iter().map(|i| (i, Err(err(&e))))),
+                }
+            }
+            for i in files {
+                let ack = async {
+                    self.0
+                        .links
+                        .get(peer)?
+                        .copy_record("merge", &batch[i].1)
+                        .await
+                }
+                .await;
+                replies.push((i, ack));
+            }
+            replies
+        });
+        for (i, ack) in join_all(calls).await.into_iter().flatten() {
+            match ack {
+                Ok(CopyAck::Stored) => {
+                    if let Ok(stored) = &mut results[i] {
+                        *stored = true;
+                    }
+                }
+                Ok(CopyAck::Released) => (),
+                Err(e) => results[i] = Err(e),
+            }
+        }
+        results
+    }
+    async fn merge_batch(
+        &self,
+        records: Vec<Record>,
+    ) -> Result<Vec<std::result::Result<CopyAck, String>>> {
+        if records.len() > REPAIR_BATCH_SIZE {
+            return Err(err("too many records in merge batch"));
+        }
+        let mut writes = Vec::with_capacity(records.len());
+        let mut replies = Vec::with_capacity(records.len());
+        let mut wake = false;
+        for record in records {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let (holders, dependencies) = self.holders_and_dependencies(&record);
+            let parity = !holders.contains(&self.id());
+            wake |= parity;
+            writes.push(Write {
+                record,
+                parity,
+                dependencies: Some(dependencies),
+                reply,
+            });
+            replies.push(rx);
+        }
+        self.0.writes.send(writes).await.map_err(err)?;
+        let mut acks = Vec::with_capacity(replies.len());
+        for rx in replies {
+            acks.push(rx.await.map_err(err)?.map_err(|e| e.to_string()));
+        }
+        if wake {
+            self.0.parity_work.notify_one();
+        }
+        Ok(acks)
     }
     async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
         let mut stored = false;
@@ -923,8 +1036,8 @@ impl Node {
         // If we are receiving a copy while not currently in our own view of holders
         // (asymmetric failure detection during handoff/repair), queue parity so we
         // either confirm the peer is down or hand it back and discard once converged.
-        let queue_parity = !self.record_holders(&record).contains(&self.id());
-        let dependencies = self.repair_dependencies(&record);
+        let (holders, dependencies) = self.holders_and_dependencies(&record);
+        let queue_parity = !holders.contains(&self.id());
         self.write_copy(record, queue_parity, Some(dependencies))
             .await
     }
@@ -1403,7 +1516,7 @@ impl Node {
     fn deterministic_holders_for_id(&self, id: &str) -> Option<Vec<u64>> {
         let (table, key) = id.split_once('\0')?;
         let (addr, aliases) = self.addresses(table, key, None).ok()??;
-        Some(self.placement(&addr, &aliases))
+        Some(self.placement_for_row(&addr, &aliases, key))
     }
     async fn delete_with_hints(&self, id: &str, hint_nodes: &[u64]) -> Result<()> {
         let mut copies = Vec::new();
@@ -1650,7 +1763,7 @@ impl Node {
                 return Ok(());
             };
             slot = k;
-            for id in self.placement_on(&record.addr, &record.aliases, peers.clone()) {
+            for id in self.placement_on(&record.addr, &record.aliases, record.id(), peers.clone()) {
                 if let Ok(link) = self.0.links.get(id) {
                     link.copy_record::<()>("handoff", &record).await?;
                 }
@@ -2018,4 +2131,21 @@ async fn cancelling_a_queued_write_does_not_submit_it() {
         .unwrap();
     assert_eq!(count, 1);
     node.stop().await.unwrap();
+}
+
+#[test]
+fn extra_holder_distribution() {
+    let candidates = ["peer-1", "peer-2", "peer-3"];
+    let mut counts = [0; 3];
+    for i in 0u32..12_000 {
+        let id = format!("{:x?}", crate::auth::hash(&i.to_le_bytes()));
+        let winner = (0..3)
+            .max_by_key(|&n| holder_score(&id, candidates[n]))
+            .unwrap();
+        counts[winner] += 1;
+    }
+    assert!(
+        counts.iter().all(|&n| (3800..=4200).contains(&n)),
+        "{counts:?}"
+    );
 }
