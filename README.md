@@ -79,7 +79,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 |  | `seeds` | nodes to contact at start |
 | `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
 | roaming only | `store_on` | where the row is stored: node names (`["fsn-1", "hel-1"]`) or columns that hold node names (`["from_node", "to_node"]`) |
-|  | `parity` | how many nodes may fail, like RAID: a number (`1`), a share of the mesh (`"30%"`), `{ share = "30%", min = 2 }` or `"all"` (the default); the `store_on` nodes count, spares are added only if they are not enough |
+|  | `parity` | how many nodes may fail, like RAID: `"all"` (the default), a number (`1`, `2`, `3`) or a share with a floor (`{ share = "30%", min = 2 }`); the `store_on` nodes count, spares are added only if they are not enough |
 |  | `eventually` | `"all"`: later, in the background, every node gets a copy; does not count toward parity |
 
 ## Under the hood
