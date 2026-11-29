@@ -2,7 +2,12 @@
 
 **Distributed SQLite for a small mesh of servers, with its own sync service, files included**
 
-Every server runs a node; the nodes mesh through a built-in sync service and share one database. Think of a messenger with hubs in a few regions: user names are handed out centrally, so each exists only once, while a message goes straight to the hubs where its sender and recipient live and is stored only there. Each table says which of the two it needs. Reads stay local and plain SQL.
+Every server runs a node. The nodes mesh through a built-in sync service and share one database; each table says how its rows spread. Reads stay local and plain SQL.
+
+> **Example: a messenger with hubs in a few regions.**
+> User names are handed out centrally, so each exists only once.
+> A message goes straight to the hubs where its sender and recipient live, and its attachment follows it.
+> No other hub stores them, which saves space, yet each keeps an extra copy, so a lost hub loses nothing.
 
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
 - 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few mailbox nodes or to all, no leader needed, and any node finds them
