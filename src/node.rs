@@ -7,7 +7,7 @@ use crate::{
             mesh_server::{Mesh, MeshServer},
         },
     },
-    stray::{Record, Row, Target},
+    stray::{CopyAck, Record, Row, Target},
     synchronized::{C, Command, Group, Store},
 };
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -32,6 +32,13 @@ pub struct StrayQueryResult {
     pub rows: Vec<Row>,
     pub complete: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Member {
+    pub id: u64,
+    pub name: String,
+    pub zone: String,
+    pub live: bool,
+}
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
 struct Inner {
@@ -45,7 +52,6 @@ struct Inner {
     target: Mutex<Target>,
     parity_work: tokio::sync::Notify,
     seen: Mutex<BTreeMap<u64, (Instant, Duration)>>,
-    distances: Mutex<BTreeMap<u64, BTreeMap<u64, Duration>>>,
     stop: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -178,7 +184,6 @@ impl Node {
             target: Mutex::new(target),
             parity_work: Default::default(),
             seen: Mutex::new(seen),
-            distances: Default::default(),
             stop,
             tasks: Mutex::new(vec![]),
         }));
@@ -253,19 +258,26 @@ impl Node {
         self.live()
     }
     fn live(&self) -> Vec<u64> {
-        let Ok(roster) = self.0.links.store.roster() else {
-            return vec![];
-        };
+        self.members()
+            .into_iter()
+            .filter(|p| p.live)
+            .map(|p| p.id)
+            .collect()
+    }
+    /// Registered members, including those currently unreachable.
+    pub fn members(&self) -> Vec<Member> {
+        let peers = store_peers(&self.0.links).unwrap_or_default();
         let seen = self.0.seen.lock().unwrap();
-        roster
-            .peers
-            .keys()
-            .copied()
-            .filter(|id| {
-                *id == self.id()
+        peers
+            .into_iter()
+            .map(|p| Member {
+                id: p.id,
+                name: p.name,
+                zone: p.zone,
+                live: p.id == self.id()
                     || seen
-                        .get(id)
-                        .is_some_and(|(last, _)| last.elapsed() < Duration::from_secs(3))
+                        .get(&p.id)
+                        .is_some_and(|(last, _)| last.elapsed() < Duration::from_secs(3)),
             })
             .collect()
     }
@@ -284,38 +296,31 @@ impl Node {
         };
         let Some(rule) = parity else { return live };
         let peers = store_peers(&self.0.links).unwrap_or_default();
-        let homes: Vec<_> = std::iter::once(value)
+        let values: Vec<_> = std::iter::once(value)
             .chain(
                 aliases
                     .iter()
                     .filter_map(|a| a.split_once('\0').map(|(_, v)| v)),
             )
-            .filter(|_| rule.preferred_nodes.is_some())
-            .map(|name| peers.iter().find(|p| p.name == name).map(|p| p.id))
             .collect();
-        let distances = self.0.distances.lock().unwrap();
-        let latency = |origin: Option<u64>, id: u64| {
-            let rtt = match origin {
-                Some(home) => distances
-                    .get(&home)
-                    .and_then(|d| d.get(&id))
-                    .or_else(|| distances.get(&id)?.get(&home)),
-                None => distances.values().filter_map(|d| d.get(&id)).min(),
-            };
-            rtt.copied().unwrap_or(Duration::MAX)
-        };
+        let homes: Vec<_> = values
+            .iter()
+            .filter(|_| rule.preferred_nodes.is_some())
+            .map(|name| peers.iter().find(|p| p.name == **name).map(|p| p.id))
+            .collect();
         let mut candidates = live;
-        candidates.sort_by_key(|id| {
+        candidates.sort_by_cached_key(|id| {
+            let name = peers
+                .iter()
+                .find(|p| p.id == *id)
+                .map_or("", |p| p.name.as_str());
+            let key = serde_json::to_vec(&(&values, name)).expect("string tuple");
             (
                 homes
                     .iter()
                     .position(|h| *h == Some(*id))
                     .unwrap_or(usize::MAX),
-                homes
-                    .iter()
-                    .map(|home| latency(*home, *id))
-                    .min()
-                    .unwrap_or_else(|| latency(None, *id)),
+                std::cmp::Reverse(crate::auth::hash(&key)),
                 *id,
             )
         });
@@ -380,7 +385,6 @@ impl Node {
             return Err(err("expected stray table"));
         };
         let mut addresses = Vec::new();
-        let mut query_homes = BTreeSet::new();
         if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
             let peers = store_peers(&self.0.links)?;
             let values = serde_json::from_str::<serde_json::Value>(&row.value).ok();
@@ -401,9 +405,6 @@ impl Node {
                         err(format!("missing string preferred_nodes column {column}"))
                     })?
                 };
-                if !fixed && let Some(peer) = peers.iter().find(|p| p.name == *value) {
-                    query_homes.insert(peer.id);
-                }
                 addresses.push(format!("{table}\0{value}"));
             }
         } else {
@@ -423,10 +424,8 @@ impl Node {
             deleted: None,
         };
         let holders = self.record_holders(&record);
-        query_homes.retain(|id| holders.contains(id));
-        let first = if holders.contains(&self.id()) {
+        if holders.contains(&self.id()) {
             self.first_copy(&record)?;
-            self.id()
         } else {
             let nearest = {
                 let seen = self.0.seen.lock().unwrap();
@@ -441,18 +440,6 @@ impl Node {
                 .get(nearest)?
                 .copy_record::<()>("first_copy", &record)
                 .await?;
-            nearest
-        };
-        // A routed query can go straight to one of these homes as soon as the
-        // write returns. Other parity copies can follow in the background.
-        for home in query_homes {
-            if home != first {
-                self.0
-                    .links
-                    .get(home)?
-                    .copy_record::<()>("merge", &record)
-                    .await?;
-            }
         }
         Ok(())
     }
@@ -532,6 +519,17 @@ impl Node {
         }
         self.delete(&format!("{table}\0{id}")).await
     }
+    /// Release this node's copy of an immutable stray ID, including future repairs.
+    pub fn forget_local(&self, table: &str, id: &str) -> Result<()> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
+        }
+        self.0
+            .target
+            .lock()
+            .unwrap()
+            .discard(&format!("{table}\0{id}"), None, true)
+    }
     async fn heartbeat(&self) {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -543,7 +541,7 @@ impl Node {
                     .filter(|p| p.id != self.id())
                     .map(|p| async move {
                         let start = Instant::now();
-                        if let Ok(Ok(distances)) = timeout(Duration::from_millis(800), async {
+                        if let Ok(Ok(_)) = timeout(Duration::from_millis(800), async {
                             self.0
                                 .links
                                 .get(p.id)?
@@ -552,14 +550,7 @@ impl Node {
                         })
                         .await
                         {
-                            let mut map = self.0.distances.lock().unwrap();
-                            map.insert(p.id, distances);
                             let rtt = start.elapsed();
-                            map.entry(self.id())
-                                .or_default()
-                                .entry(p.id)
-                                .and_modify(|best| *best = (*best).min(rtt))
-                                .or_insert(rtt);
                             self.0
                                 .seen
                                 .lock()
@@ -617,7 +608,12 @@ impl Node {
         self.placement(&r.addr, &r.aliases)
     }
     fn first_copy(&self, record: &Record) -> Result<()> {
-        self.0.target.lock().unwrap().merge(record, true)?;
+        self.0
+            .target
+            .lock()
+            .unwrap()
+            .merge(record, true)?
+            .require_stored()?;
         self.0.parity_work.notify_one();
         Ok(())
     }
@@ -645,29 +641,47 @@ impl Node {
         let mut failure = None;
         for r in records {
             let dest = self.record_holders(&r);
-            if let Err(e) = self.replicate(&dest, &r).await {
-                failure = Some(e);
-                continue;
+            match self.replicate(&dest, &r).await {
+                Ok(true) => (),
+                Ok(false) => continue, // Every destination intentionally released this ID.
+                Err(e) => {
+                    failure = Some(e);
+                    continue;
+                }
             }
             if !dest.contains(&self.id()) && self.record_holders(&r) == dest {
-                self.0.target.lock().unwrap().discard(&r)?;
+                self.0
+                    .target
+                    .lock()
+                    .unwrap()
+                    .discard(&r.row.id, r.deleted, false)?;
             }
         }
         failure.map_or(Ok(()), Err)
     }
-    async fn replicate(&self, dest: &[u64], r: &Record) -> Result<()> {
+    async fn replicate(&self, dest: &[u64], r: &Record) -> Result<bool> {
         self.check_placement(dest, r)?;
         self.copy_to(dest, r).await
     }
-    async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<()> {
+    async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
+        let mut stored = false;
+        let mut failure = None;
         for &id in dest {
-            if id == self.id() {
-                self.merge(r)?;
+            let result = if id == self.id() {
+                self.merge(r)
             } else {
-                self.0.links.get(id)?.copy_record::<()>("merge", r).await?;
+                match self.0.links.get(id) {
+                    Ok(link) => link.copy_record("merge", r).await,
+                    Err(e) => Err(e),
+                }
+            };
+            match result {
+                Ok(CopyAck::Stored) => stored = true,
+                Ok(CopyAck::Released) => (),
+                Err(e) => failure = Some(e),
             }
         }
-        Ok(())
+        failure.map_or(Ok(stored), Err)
     }
     fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
@@ -705,10 +719,10 @@ impl Node {
     fn insert_copy(&self, r: &Record) -> Result<bool> {
         let mut target = self.0.target.lock().unwrap();
         let new = target.find_addr(&r.row.id)?.is_none();
-        target.merge(r, false)?;
+        target.merge(r, false)?.require_stored()?;
         Ok(new)
     }
-    fn merge(&self, r: &Record) -> Result<()> {
+    fn merge(&self, r: &Record) -> Result<CopyAck> {
         self.0.target.lock().unwrap().merge(r, false)
     }
     pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
@@ -823,7 +837,10 @@ impl Node {
                 })
                 .await
             {
-                Ok(()) => return Ok(StrayQueryResult { rows, complete }),
+                Ok(()) if !rows.is_empty() || limit == 0 => {
+                    return Ok(StrayQueryResult { rows, complete });
+                }
+                Ok(()) => peers = live.clone(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
                     complete = false;
                     unavailable.insert(*home);
@@ -968,13 +985,38 @@ impl Node {
         table: &str,
         id: &str,
     ) -> Result<impl tokio::io::AsyncRead + Unpin + use<>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+        self.open_stray_file_from(table, id, None).await
+    }
+    /// Try the named peer ID first, or resolve the table's preferred holders.
+    pub async fn open_stray_file_from(
+        &self,
+        table: &str,
+        id: &str,
+        node: Option<u64>,
+    ) -> Result<impl tokio::io::AsyncRead + Unpin + use<>> {
+        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return Err(err("expected stray table"));
-        }
+        };
         let key = format!("{table}\0{id}");
-        let mut reads: FuturesUnordered<_> = self
-            .live()
+        let live = self.live();
+        let preferred = match (
+            node,
+            parity.as_ref().and_then(|p| p.preferred_nodes.as_deref()),
+        ) {
+            (Some(peer), _) => vec![peer],
+            (None, Some(entries)) => self.preferred_file_peers(entries, id, &key, &live).await?,
+            (None, None) => vec![self.id()],
+        };
+        for &peer in &preferred {
+            if live.contains(&peer)
+                && let Ok(file) = self.file_from(peer, &key).await
+            {
+                return Ok(file);
+            }
+        }
+        let mut reads: FuturesUnordered<_> = live
             .into_iter()
+            .filter(|p| !preferred.contains(p))
             .map(|p| self.file_from(p, &key))
             .collect();
         while let Some(reply) = reads.next().await {
@@ -983,6 +1025,43 @@ impl Node {
             }
         }
         Err(err("file not found on reachable holders"))
+    }
+    async fn preferred_file_peers(
+        &self,
+        entries: &[String],
+        id: &str,
+        key: &str,
+        live: &[u64],
+    ) -> Result<Vec<u64>> {
+        let roster = store_peers(&self.0.links)?;
+        let member = |name: &str| roster.iter().find(|p| p.name == name).map(|p| p.id);
+        if entries.iter().all(|e| e == "id" || member(e).is_some()) {
+            return Ok(entries
+                .iter()
+                .filter_map(|e| member(if e == "id" { id } else { e }))
+                .collect());
+        }
+        // Column-based placement is recorded with the row. Look up just its
+        // routing metadata before opening a file stream on a preferred peer.
+        let mut address = self.0.target.lock().unwrap().find_addr(key)?;
+        for &peer in live {
+            if address.is_some() {
+                break;
+            }
+            if peer != self.id()
+                && let Ok(link) = self.0.links.get(peer)
+                && let Ok(Some(binding)) = link.call("stray_address", &key).await
+            {
+                address = Some(binding);
+            }
+        }
+        let Some((addr, aliases)) = address else {
+            return Ok(vec![self.id()]);
+        };
+        Ok(std::iter::once(addr)
+            .chain(aliases)
+            .filter_map(|a| member(a.split_once('\0')?.1))
+            .collect())
     }
     /// Look up row metadata by immutable id, returning the first holder's hit.
     pub async fn get_stray(&self, table: &str, id: &str) -> Result<Option<Row>> {
@@ -1073,7 +1152,7 @@ impl Node {
         dest.extend(copies.into_iter().map(|(peer, _)| peer));
         dest.sort_unstable();
         dest.dedup();
-        self.replicate(&dest, &tomb).await
+        self.replicate(&dest, &tomb).await.map(|_| ())
     }
     pub async fn delete_returning(&self, addr: &str) -> Result<Option<Row>> {
         let candidates = join_all(self.live().into_iter().map(|peer| async move {
@@ -1410,6 +1489,21 @@ impl Mesh for Node {
             .ok_or_else(|| Status::invalid_argument("missing header"))?;
         let (mut record, expected): (Record, u64) =
             serde_json::from_slice(&header.data).map_err(invalid)?;
+        if header.method == "merge"
+            && record.deleted.is_none()
+            && self
+                .0
+                .target
+                .lock()
+                .unwrap()
+                .released(&record.row.id)
+                .map_err(failed)?
+        {
+            return Ok(Response::new(Packet {
+                method: String::new(),
+                data: serde_json::to_vec(&CopyAck::Released).map_err(failed)?,
+            }));
+        }
         let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir).map_err(failed)?;
         let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(failed)?);
         use tokio::io::AsyncWriteExt;
@@ -1623,12 +1717,12 @@ impl Node {
             }
             "ping" => reply!(
                 self.0
-                    .distances
+                    .seen
                     .lock()
                     .unwrap()
-                    .get(&self.id())
-                    .cloned()
-                    .unwrap_or_default()
+                    .iter()
+                    .map(|(id, (_, rtt))| (*id, *rtt))
+                    .collect::<BTreeMap<_, _>>()
             ),
             "append" => {
                 let r: StreamAppendResult<C> = raft
@@ -1663,9 +1757,10 @@ impl Node {
                 self.remove_member(serde_json::from_slice::<&str>(&p.data).map_err(err)?)
                     .await?
             ),
-            "merge" => {
-                self.merge(&arg!())?;
-                reply!(())
+            "merge" => reply!(self.merge(&arg!())?),
+            "stray_address" => {
+                let id: String = arg!();
+                reply!(self.0.target.lock().unwrap().find_addr(&id)?)
             }
             "locate" => {
                 let id: String = arg!();

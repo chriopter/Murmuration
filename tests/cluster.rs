@@ -162,6 +162,7 @@ min_zones = 3"#,
             2
         );
     }
+    assert!(n.put_stray("notice", row(1)).await.is_err());
     n.put_stray("zoned", row(2)).await.unwrap();
     eventually(|| {
         let zoned_copies: Vec<_> = c
@@ -1346,5 +1347,193 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
     })
     .await
     .unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preferred_copy_failure_does_not_hold_up_either_writer() {
+    use tokio::io::AsyncReadExt;
+    let c = Cluster::configured(3, "[tables.media]\ntype='stray'\nschema='CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,home TEXT)'\n[tables.media.parity]\npreferred_nodes=['home']\nmin_nodes=3").await;
+    c.nodes[1].connection().unwrap().execute_batch("CREATE TRIGGER stray.reject BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'preferred unavailable'); END").unwrap();
+    for i in 0..2 {
+        let mut r = row(i);
+        r.value = r#"{"home":"peer-1"}"#.into();
+        let blob = r.blob.take().unwrap();
+        if i == 0 {
+            c.nodes[0]
+                .put_stray_reader("media", r.clone(), blob.as_slice())
+                .await
+                .unwrap();
+        } else {
+            let mut inline = r.clone();
+            inline.blob = Some(blob.clone());
+            c.nodes[0].put_stray("media", inline).await.unwrap();
+        }
+        assert_eq!(
+            count(&c.nodes[0], "SELECT count(*) FROM stray.media"),
+            i + 1
+        );
+        assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.media"), 0);
+        assert_eq!(
+            c.nodes[1].get_stray("media", &r.id).await.unwrap(),
+            Some(r.clone())
+        );
+        let pinned = c.nodes[1]
+            .query_stray(
+                "media",
+                "home=? AND id=?",
+                &[
+                    murmuration::Value::Text("peer-1".into()),
+                    murmuration::Value::Text(r.id.clone()),
+                ],
+                "id",
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned.rows.as_slice(), std::slice::from_ref(&r));
+        let mut data = Vec::new();
+        c.nodes[1]
+            .open_stray_file("media", &r.id)
+            .await
+            .unwrap()
+            .read_to_end(&mut data)
+            .await
+            .unwrap();
+        assert_eq!(data, blob);
+    }
+    eventually(|| count(&c.nodes[2], "SELECT count(*) FROM stray.media") == 2).await;
+    c.nodes[1]
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER stray.reject")
+        .unwrap();
+    eventually(|| count(&c.nodes[1], "SELECT count(*) FROM stray.media") == 2).await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release() {
+    use tokio::io::AsyncReadExt;
+    let mut c = Cluster::configured(3, "[tables.media]\ntype='stray'\n[tables.media.parity]\npreferred_nodes=['home']\nmin_nodes=2").await;
+    let mut r = row(0);
+    r.value = r#"{"home":"peer-1"}"#.into();
+    c.nodes[1].put_stray("media", r.clone()).await.unwrap();
+    let holders = c.nodes[1].holders("media\0peer-1");
+    let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
+    let reader = c
+        .nodes
+        .iter()
+        .find(|n| !holders.contains(&n.id()))
+        .unwrap()
+        .clone();
+    let sql = "SELECT count(*) FROM stray.records";
+    eventually(|| count(&c.nodes[spare], sql) == 1).await;
+    // Distinguishable fixture bytes reveal which file stream actually answered.
+    std::fs::write(c.cfg[spare].node.data_dir.join("blobs/1"), b"spare").unwrap();
+    let mut bytes = Vec::new();
+    reader
+        .open_stray_file("media", &r.id)
+        .await
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes, r.blob.unwrap());
+    bytes.clear();
+    reader
+        .open_stray_file_from("media", &r.id, Some(holders[1]))
+        .await
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"spare");
+
+    c.nodes[1].forget_local("media", &r.id).unwrap();
+    c.nodes[1].forget_local("media", &r.id).unwrap();
+    assert_eq!(count(&c.nodes[1], sql), 0);
+    assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.media"), 0);
+    assert!(!c.cfg[1].node.data_dir.join("blobs/1").exists());
+    bytes.clear();
+    reader
+        .open_stray_file("media", &r.id)
+        .await
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"spare");
+    c.nodes[1].stop().await.unwrap();
+    eventually(|| {
+        reader
+            .members()
+            .iter()
+            .any(|p| p.name == "peer-1" && !p.live)
+    })
+    .await;
+    let roster = reader.members();
+    assert_eq!(roster.len(), 3);
+    for (i, cfg) in c.cfg.iter().enumerate() {
+        assert!(roster.contains(&murmuration::Member {
+            id: c.nodes[i].id(),
+            name: cfg.node.id.clone(),
+            zone: cfg.node.zone.clone(),
+            live: i != 1
+        }));
+    }
+    bytes.clear();
+    reader
+        .open_stray_file_from("media", &r.id, Some(holders[0]))
+        .await
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"spare");
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    eventually(|| reader.members().iter().all(|p| p.live)).await;
+    // A fresh row on the same placement witnesses replication after restart.
+    let mut fresh = row(1);
+    fresh.value = r.value;
+    c.nodes[spare].put_stray("media", fresh).await.unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM stray.media WHERE id='row-001'",
+        ) == 1
+    })
+    .await;
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(count(&c.nodes[1], sql), 1);
+    assert_eq!(count(&c.nodes[spare], sql), 2);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
+    use aws_lc_rs::digest::{SHA256, digest};
+    let c = Cluster::configured(4, "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['home']\nmin_nodes=3\nmin_zones=2").await;
+    for value in ["peer-0", "peer-1", "missing-home", "another-home"] {
+        let mut roster = c.nodes[0].members();
+        roster.sort_by_cached_key(|p| {
+            let input = serde_json::to_vec(&([value], &p.name)).unwrap();
+            (
+                p.name != value,
+                std::cmp::Reverse(digest(&SHA256, &input).as_ref().to_vec()),
+            )
+        });
+        let mut expected = vec![&roster[0], &roster[1]];
+        expected.push(
+            roster[2..]
+                .iter()
+                .find(|p| expected[0].zone != expected[1].zone || p.zone != expected[0].zone)
+                .unwrap(),
+        );
+        let ids: Vec<_> = expected.iter().map(|p| p.id).collect();
+        for writer in &c.nodes {
+            assert_eq!(writer.holders(&format!("mail\0{value}")), ids);
+        }
+    }
     c.finish().await;
 }

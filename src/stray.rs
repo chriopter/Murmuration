@@ -53,6 +53,21 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
+#[derive(Serialize, Deserialize)]
+pub(crate) enum CopyAck {
+    Released,
+    // Preserve the existing null acknowledgement for a successful merge.
+    #[serde(untagged)]
+    Stored,
+}
+impl CopyAck {
+    pub fn require_stored(self) -> Result<()> {
+        match self {
+            Self::Stored => Ok(()),
+            Self::Released => Err(err("row intentionally released here")),
+        }
+    }
+}
 pub(crate) struct Target {
     db: Connection,
     dir: PathBuf,
@@ -71,6 +86,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY);
             DROP TABLE IF EXISTS delivered;").map_err(err)?;
         if db.prepare("SELECT written FROM records LIMIT 0").is_err() {
             db.execute(
@@ -336,7 +352,19 @@ impl Target {
             file,
         )))
     }
-    pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<()> {
+    pub fn released(&self, id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __murm_released WHERE id=?)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(err)
+    }
+    pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<CopyAck> {
+        if r.deleted.is_none() && self.released(&r.row.id)? {
+            return Ok(CopyAck::Released);
+        }
         let has_blob = r.path.is_some() || r.row.blob.is_some();
         let existing = self.find_addr(&r.row.id)?;
         if existing
@@ -380,6 +408,8 @@ impl Target {
                 if blob {
                     unlink = Some(slot)
                 }
+            } else if queue_parity && deleted.is_some() {
+                return Err(err("row ID already deleted"));
             } else if deleted.is_none()
                 && (!match named {
                     Some((_, key, t)) => t.matches(&tx, key, &r.row.value)?,
@@ -444,24 +474,28 @@ impl Target {
         if let Some(slot) = unlink {
             fs::remove_file(self.dir.join(slot.to_string()))?
         }
-        Ok(())
+        Ok(CopyAck::Stored)
     }
-    pub fn discard(&mut self, r: &Record) -> Result<()> {
+    pub fn discard(&mut self, id: &str, deleted: Option<i64>, release: bool) -> Result<()> {
         let tx = self.db.transaction().map_err(err)?;
-        let slot: Option<i64> = tx
+        if release {
+            tx.execute("INSERT OR IGNORE INTO __murm_released VALUES(?)", [id])
+                .map_err(err)?;
+        }
+        let removed: Option<(i64, bool)> = tx
             .query_row(
-                "DELETE FROM records WHERE id=? AND deleted IS ? RETURNING slot",
-                params![r.row.id, r.deleted],
-                |s| s.get(0),
+                "DELETE FROM records WHERE id=? AND deleted IS ? RETURNING slot,blob",
+                params![id, deleted],
+                |s| Ok((s.get(0)?, s.get(1)?)),
             )
             .optional()
             .map_err(err)?;
         let mut event = None;
-        if slot.is_some()
-            && let Some((table, key, relation)) = named(&self.tables, &r.row.id)
+        if removed.is_some()
+            && let Some((table, key, relation)) = named(&self.tables, id)
         {
-            relation.remove(&tx, key, r.deleted.is_some())?;
-            if r.deleted.is_none() {
+            relation.remove(&tx, key, deleted.is_some())?;
+            if deleted.is_none() {
                 event = Some(deletion(table, key));
             }
         }
@@ -469,9 +503,7 @@ impl Target {
         if let Some(e) = event {
             self.events.send(e);
         }
-        if let Some(slot) = slot
-            && (r.path.is_some() || r.row.blob.is_some())
-        {
+        if let Some((slot, true)) = removed {
             fs::remove_file(self.dir.join(slot.to_string()))?
         }
         Ok(())

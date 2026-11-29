@@ -87,7 +87,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 | `[tables.NAME.parity]`<br>stray only; without it every node has a copy | `min_nodes` | at least this many nodes have a copy (default: the number of `preferred_nodes`) |
 |  | `min_zones` | spread over at least this many zones |
 |  | `share` | or this share of all nodes, e.g. `0.3`, or `1.0` for every node; the larger count wins |
-|  | `preferred_nodes` | copies go here first: node names (`["fsn-1"]`) or columns holding node names (`["from_node", "to_node"]`); default: the nearest nodes |
+|  | `preferred_nodes` | copies go here first: node names (`["fsn-1"]`) or columns holding node names (`["from_node", "to_node"]`); without it, the nodes picked by a hash of the row id |
 
 ## Under the hood
 
