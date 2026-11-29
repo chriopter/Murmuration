@@ -57,7 +57,7 @@ type     = &quot;roaming&quot;
 store_on = [&quot;from_node&quot;, &quot;to_node&quot;]
 parity   = { share = &quot;30%&quot;, min = 2 }
 eventually = &quot;all&quot;</pre></td></tr>
-<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two fixed storage nodes: either one may fail (parity 1), and they are never copied everywhere.</td><td><pre>[tables.attachment]
+<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two storage nodes; one may fail.</td><td><pre>[tables.attachment]
 type     = &quot;roaming&quot;
 store_on = [&quot;fsn-1&quot;, &quot;hel-1&quot;]
 parity   = 1</pre></td></tr>
@@ -79,7 +79,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 |  | `seeds` | nodes to contact at start |
 | `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
 | roaming only | `store_on` | where the row is stored: node names (`["fsn-1", "hel-1"]`) or columns that hold node names (`["from_node", "to_node"]`) |
-|  | `parity` | how many lost nodes a row survives, like RAID: a number (`1`), a share of the mesh (`"30%"`), `{ share = "30%", min = 2 }` or `"all"` (the default); the `store_on` nodes count, spares are added only if they are not enough |
+|  | `parity` | how many nodes may fail, like RAID: a number (`1`), a share of the mesh (`"30%"`), `{ share = "30%", min = 2 }` or `"all"` (the default); the `store_on` nodes count, spares are added only if they are not enough |
 |  | `eventually` | `"all"`: later, in the background, every node gets a copy; does not count toward parity |
 
 ## Under the hood
