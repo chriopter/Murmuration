@@ -30,7 +30,7 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 - **Node:** one server in the mesh. Every node knows every other node.
 - **Leader:** the one node that orders synchronized writes. If it stops or is updated, the others elect a new one.
-- **Home:** the node a roaming row lives on, named in its `home` column; **spares** keep extra copies on other nodes.
+- **Home:** the node a roaming row lives on, named in its `home` column; **spares** are added on other nodes only when the homes alone do not reach the parity.
 
 </details>
 
@@ -39,12 +39,12 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 <table>
 <tr><td>👤&nbsp;<b>User creation</b></td><td>Names must be unique, so the write goes through the leader; it answers at once if a name is taken.</td><td><pre>[tables.account]
 type = &quot;synchronized&quot;</pre></td></tr>
-<tr><td>✉️&nbsp;<b>Message delivery</b></td><td>Goes at once to the hubs of sender and recipient, with spares on 30% of the other hubs; later to all. The recipient reads, confirms, then deletes it.</td><td><pre>[tables.message]
+<tr><td>✉️&nbsp;<b>Message delivery</b></td><td>Goes at once to the nodes of sender and recipient; it survives losing 30% of the nodes, adding spares only if the two homes are not enough; later to all. The recipient reads, confirms, then deletes it.</td><td><pre>[tables.message]
 type   = &quot;roaming&quot;
 home   = [&quot;originating_node&quot;, &quot;receiver_home_node&quot;]
 parity = &quot;30%&quot;
 spread = &quot;all&quot;</pre></td></tr>
-<tr><td>📎&nbsp;<b>Attachments</b></td><td>Follow their row. Large files stay on the recipient's hub and one spare and never spread, to save space.</td><td><pre>[tables.attachment]
+<tr><td>📎&nbsp;<b>Attachments</b></td><td>Follow their row. Large files stay on the recipient's node plus one spare and never spread, to save space.</td><td><pre>[tables.attachment]
 type   = &quot;roaming&quot;
 home   = &quot;receiver_home_node&quot;
 parity = 1</pre></td></tr>
@@ -67,7 +67,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 |  | `seeds` | nodes to contact at start |
 | `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
 | roaming only | `home` | column, or list of columns, holding the hub where the row lives |
-|  | `parity` | spare copies on other hubs: a number (`1`), a share of the mesh (`"30%"`, at least 1) or `"all"` |
+|  | `parity` | how many lost nodes a row survives, like RAID: a number (`1`), a share of the mesh (`"30%"`) or `"all"`; home nodes count, spares are added only if they are not enough |
 |  | `spread` | `"all"`: later, in the background, every node |
 |  | `holders` | fixed nodes, instead of home and parity |
 

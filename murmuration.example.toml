@@ -14,13 +14,13 @@ type = "synchronized"             # unique or changed rows: through the leader
 [tables.message]
 type   = "roaming"                # records with their own id, no leader
 home   = ["originating_node", "receiver_home_node"]  # columns naming the nodes it lives on
-parity = "30%"                    # spares on 30% of the other hubs, at least 1
+parity = "30%"                    # survives losing 30% of the nodes; homes count
 spread = "all"                    # later, in the background, every node
 
 [tables.attachment]
 type   = "roaming"
 home   = "receiver_home_node"
-parity = 1                        # large files: two nodes only, never spread
+parity = 1                        # survives one lost node; large files: two nodes only, never spread
 
 [tables.prekey]
 type = "roaming"
