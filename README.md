@@ -14,7 +14,9 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
 - 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few mailbox nodes or to all, no leader needed, and any node finds them
 - 🏠 **Local:** stays on its node
-- 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`; files follow their row
+- 🔐 **Sync service:** mutual TLS, own key per node, no CA; files follow their row
+- ➕ **Add a node:** `invite` on any node, `join` on the new one; it catches up on its own
+- 🩹 **Self-healing:** if a node fails, its rows are copied to the next holder and a new leader takes over; a returning node catches up; `leave` hands over first, for updates
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## How it works
