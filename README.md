@@ -7,14 +7,14 @@ Each table says how its rows spread: changed through one leader, or written stra
 so storage does not have to grow on every server. Reads stay local and plain SQL.
 
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
-- 🕊️ **Roaming:** not synchronized; rows with their own id, only added and removed, e.g. an incoming message; written straight to its mailbox nodes or to all, found from any
+- 🕊️ **Roaming:** not synchronized; rows with their own id, only added and removed, e.g. an incoming message and its file; written straight to its mailbox nodes or to all, found from any
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## Types
 
-<img src="docs/table-kinds.svg" width="100%" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
+<img src="docs/kinds.svg" width="100%" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
@@ -55,11 +55,10 @@ type = "synchronized"             # changed rows: through the leader
 [tables.message]
 type   = "roaming"                # not synchronized: no leader, never changed
 key    = "recipient"              # column that picks the holders (the mailbox nodes)
-copies = 2                        # holders per row; 2 survives one lost node
-take   = true                     # each row is handed out only once
-files  = true                     # each row carries a file
-# copies  = "all"                 # instead: a copy on every node
-# holders = ["fsn-1", "hel-1"]    # instead of key and copies: fixed nodes
+parity = 1                        # extra copies, like RAID: 1 survives one lost node
+files  = true                     # a file travels with each row
+# parity  = "all"                 # instead: a copy on every node
+# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
 
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed

@@ -17,11 +17,10 @@ type = "synchronized"             # changed rows: through the leader
 [tables.message]
 type   = "roaming"                # not synchronized: no leader, never changed
 key    = "recipient"              # column that picks the holders (the mailbox nodes)
-copies = 2                        # holders per row; 2 survives one lost node
-take   = true                     # each row is handed out only once
-files  = true                     # each row carries a file
-# copies  = "all"                 # instead: a copy on every node
-# holders = ["fsn-1", "hel-1"]    # instead of key and copies: fixed nodes
+parity = 1                        # extra copies, like RAID: 1 survives one lost node
+files  = true                     # a file travels with each row
+# parity  = "all"                 # instead: a copy on every node
+# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
 
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed
