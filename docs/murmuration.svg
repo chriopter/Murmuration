@@ -1,5 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 766 304" width="766" height="304" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1050 566" width="1050" height="566" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="fa"/></marker>
+<marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fd"/></marker></defs>
 <style>
+.app{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .mur{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.syn{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2} .db{fill:#ffffff;stroke:#c9c2d6;stroke-width:2}
+.h{font-size:15px;font-weight:700;fill:#1d1824} .s{font-size:13px;fill:#6a6178} .star{fill:#2d7a4f;font-weight:700}
+.ln{stroke:#6a6178;stroke-width:1.5} .fd{fill:#6a6178} .arr{stroke:#c58a2c;stroke-width:2.5} .fa{fill:#c58a2c}
+.lab{font-size:12.5px;font-weight:700;fill:#c58a2c}
+@media (prefers-color-scheme: dark) {
+.app{fill:#2b2238;stroke:#c79bf0} .mur{fill:#1f2a38;stroke:#6fa8d0} .syn{fill:#3b2e1c;stroke:#e3a84c} .db{fill:#241e2e;stroke:#3d3550}
+.h{fill:#ece6f3} .s{fill:#a89eb8} .star{fill:#6cc28e} .ln{stroke:#a89eb8} .fd{fill:#a89eb8} .arr{stroke:#e3a84c} .fa,.lab{fill:#e3a84c} }
+
+
 .card{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
 .t{font:700 15px ui-monospace,Menlo,Consolas,monospace;fill:#1d1824}
 .w{font-size:13px;fill:#6a6178} .ex{font-size:13px;font-weight:600;fill:#1d1824}
@@ -16,23 +28,25 @@
 .k{font-weight:700;fill:#1d1824}
 @media (prefers-color-scheme: dark){.k{fill:#ece6f3}}
 .doc{fill:#fff;stroke:#c98a2b;stroke-width:1.4;stroke-linejoin:round}
-.sub{opacity:.75}
+.tsub{opacity:.75}
 </style>
+<rect class="app" x="10" y="10" width="790" height="44" rx="10"/><text x="26" y="38" class="h">Application</text><text x="150" y="38" class="s">plain SQL</text><line class="ln" x1="405.0" y1="54" x2="405.0" y2="73" marker-end="url(#d)"/><rect class="mur" x="10" y="76" width="790" height="348" rx="10"/><text x="26" y="104" class="h">Murmuration</text><text x="150" y="104" class="s">three table types; synchronized uses <tspan class="star">★</tspan> openraft</text><g transform="translate(22.0,116)">
 <g transform="translate(10,10)">
 <rect class="card" width="240" height="248" rx="12"/>
-<text x="16" y="30" class="t">synchronized</text><text x="16" y="50" class="w sub">via the leader, to all nodes</text>
+<text x="16" y="30" class="t">synchronized</text><text x="16" y="50" class="w tsub">via the leader, to all nodes</text>
 <g transform="translate(20,58)"><defs><marker id="t4a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><line class="a-li" x1="62.9" y1="131.2" x2="94.1" y2="46.0" marker-end="url(#t4l1)"/><line class="a-am" x1="87.2" y1="39.5" x2="43.6" y2="71.9" marker-end="url(#t4a1)"/><line class="a-am" x1="112.8" y1="39.5" x2="156.4" y2="71.9" marker-end="url(#t4a1)"/><line class="a-am" x1="105.5" y1="45.0" x2="138.1" y2="134.0" marker-end="url(#t4a1)"/><circle class="n-hold" cx="100" cy="30" r="12"/><circle class="n-hold" cx="30" cy="82" r="12"/><circle class="n-hold" cx="170" cy="82" r="12"/><circle class="n-ring" cx="56" cy="150" r="17"/><circle class="n-hold" cx="56" cy="150" r="12"/><circle class="n-hold" cx="144" cy="150" r="12"/><text x="116" y="20" class="am lb">leader</text><text x="70" y="134" class="li lb">1</text><text x="144" y="50" class="am lb">2</text></g>
 </g><g transform="translate(262,10)">
 <rect class="card" width="240" height="248" rx="12"/>
-<text x="16" y="30" class="t">roaming</text><text x="16" y="50" class="w sub">straight to n+1 nodes, or all</text>
+<text x="16" y="30" class="t">roaming</text><text x="16" y="50" class="w tsub">straight to n+1 nodes, or all</text>
 <g transform="translate(20,58)"><defs><marker id="t4a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><line class="a-am" x1="50.0" y1="82.0" x2="153.0" y2="82.0" marker-end="url(#t4a3)"/><line class="a-am" x1="47.2" y1="92.2" x2="129.4" y2="141.3" marker-end="url(#t4a3)"/><circle class="n-none" cx="100" cy="30" r="12"/><circle class="n-ring" cx="30" cy="82" r="17"/><circle class="n-hold" cx="30" cy="82" r="12"/><circle class="n-hold" cx="170" cy="82" r="12"/><circle class="n-none" cx="56" cy="150" r="12"/><circle class="n-hold" cx="144" cy="150" r="12"/><path class="doc" d="M181 86h7l4 4v10h-11z M188 86v4h4"/><path class="doc" d="M155 154h7l4 4v10h-11z M162 154v4h4"/><path class="doc" d="M41 86h7l4 4v10h-11z M48 86v4h4"/></g>
 </g><g transform="translate(514,10)">
 <rect class="card" width="240" height="248" rx="12"/>
-<text x="16" y="30" class="t">local</text><text x="16" y="50" class="w sub">stays on this node</text>
+<text x="16" y="30" class="t">local</text><text x="16" y="50" class="w tsub">stays on this node</text>
 <g transform="translate(20,58)"><defs><marker id="t4a4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker><marker id="t4l4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fl"/></marker></defs><line class="e" x1="100" y1="30" x2="30" y2="82"/><line class="e" x1="100" y1="30" x2="170" y2="82"/><line class="e" x1="30" y1="82" x2="56" y2="150"/><line class="e" x1="170" y1="82" x2="144" y2="150"/><line class="e" x1="56" y1="150" x2="144" y2="150"/><circle class="n-none" cx="100" cy="30" r="12"/><circle class="n-none" cx="30" cy="82" r="12"/><circle class="n-none" cx="170" cy="82" r="12"/><circle class="n-ring" cx="56" cy="150" r="17"/><circle class="n-hold" cx="56" cy="150" r="12"/><circle class="n-none" cx="144" cy="150" r="12"/></g>
 </g>
 <g transform="translate(203.0,290)" class="w">
 <circle class="n-ring" cx="8" cy="-5" r="9"/><circle class="n-hold" cx="8" cy="-5" r="5"/><text x="22" y="0">writes</text>
 <circle class="n-hold" cx="100" cy="-5" r="6"/><text x="112" y="0">has a copy</text>
 <circle class="n-none" cx="220" cy="-5" r="6"/><text x="232" y="0">no copy</text><path class="doc" d="M316 -12h7l4 4v10h-11z M323 -12v4h4"/><text x="334" y="0">file</text></g>
+</g><line class="ln" x1="405.0" y1="424" x2="405.0" y2="443" marker-end="url(#d)"/><rect class="syn" x="10" y="446" width="790" height="44" rx="10"/><text x="26" y="474" class="h">Sync service</text><text x="150" y="474" class="s">files follow their row <tspan class="star">★</tspan> rustls <tspan class="star">★</tspan> tokio <tspan class="star">★</tspan> tonic</text><line class="ln" x1="405.0" y1="490" x2="405.0" y2="509" marker-end="url(#d)"/><rect class="db" x="10" y="512" width="790" height="44" rx="10"/><text x="26" y="540" class="h">SQLite</text><text x="150" y="540" class="s">one file per type <tspan class="star">★</tspan> rusqlite</text><rect class="syn" x="890" y="446" width="150" height="44" rx="10" stroke-dasharray="6 5"/><text x="965" y="474" text-anchor="middle" class="h">next node</text><line class="arr" x1="806" y1="468" x2="884" y2="468" marker-end="url(#a)" marker-start="url(#a)"/><text x="845" y="458" text-anchor="middle" class="lab">mTLS</text>
 </svg>

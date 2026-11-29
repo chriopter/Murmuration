@@ -12,9 +12,11 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`; files follow their row
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
-## Types
+## How it works
 
-<img src="docs/table-types-3.svg" width="820" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
+<img src="docs/murmuration.svg" width="900" alt="One node: the application on top of Murmuration with its three table types (synchronized via the leader, roaming straight to n+1 nodes, local), the sync service with mutual TLS to the next node, and SQLite">
+
+Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
 <details>
 <summary>Terms</summary>
@@ -24,12 +26,6 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 - **Holder:** a node that keeps a copy of a roaming row. Any node can compute the holders from the row's key.
 
 </details>
-
-## Layers
-
-<img src="docs/layers.svg" width="820" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
-
-Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
 ## Examples
 
