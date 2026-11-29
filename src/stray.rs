@@ -71,6 +71,20 @@ impl CopyAck {
         }
     }
 }
+pub(crate) struct Write {
+    pub record: Record,
+    pub parity: bool,
+    pub dependencies: Option<Vec<u64>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<CopyAck>>,
+}
+
+#[derive(Default)]
+struct MergeEffects {
+    event: Option<RowEvent>,
+    inserted_blob: Option<tempfile::TempPath>,
+    unlink: Option<i64>,
+}
+
 pub(crate) struct Target {
     db: Connection,
     dir: PathBuf,
@@ -299,7 +313,7 @@ impl Target {
         }
         tx.commit().map_err(err)
     }
-    pub fn dependencies(&self, id: &str, peers: &[u64]) -> Result<()> {
+    fn dependencies(&self, id: &str, peers: &[u64]) -> Result<()> {
         self.db
             .execute(
                 "DELETE FROM __murm_dependencies WHERE slot=(SELECT slot FROM records WHERE id=?)",
@@ -316,20 +330,69 @@ impl Target {
             .query_row("SELECT EXISTS(SELECT 1 FROM spread)", [], |row| row.get(0))
             .map_err(err)
     }
-    pub fn finish_parity(&self, r: &Record) -> Result<()> {
+    pub fn complete_parity(&self, records: impl Iterator<Item = (Record, Vec<u64>)>) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        for (r, peers) in records {
+            self.dependencies(&r.row.id, &peers)?;
+            self.finish_parity(&r)?;
+        }
+        tx.commit().map_err(err)
+    }
+    fn finish_parity(&self, r: &Record) -> Result<()> {
         self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
         Ok(())
     }
     pub fn released(&self, id: &str) -> Result<bool> {
         self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __murm_released WHERE id=?)",
-                [id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM __murm_released WHERE id=?)")
+            .map_err(err)?
+            .query_row([id], |r| r.get(0))
             .map_err(err)
     }
-    pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<CopyAck> {
+    pub fn write_batch(&self, batch: Vec<Write>) {
+        let _subscriptions = self.events.writing();
+        let mut results = Vec::with_capacity(batch.len());
+        let commit = (|| -> Result<()> {
+            let mut tx = self.db.unchecked_transaction().map_err(err)?;
+            for write in &batch {
+                let mut effects = MergeEffects::default();
+                let result = (|| {
+                    let save = tx.savepoint().map_err(err)?;
+                    let ack = self.merge(&write.record, write.parity, &mut effects)?;
+                    if let Some(peers) = &write.dependencies {
+                        self.dependencies(&write.record.row.id, peers)?;
+                    }
+                    save.commit().map_err(err)?;
+                    Ok((ack, effects))
+                })();
+                if self.db.is_autocommit() {
+                    return Err(err("SQLite rolled back the stray batch"));
+                }
+                results.push(result);
+            }
+            tx.commit().map_err(err)
+        })();
+        let mut results = results.into_iter();
+        for write in batch {
+            let result = match &commit {
+                Err(e) => Err(err(e)),
+                Ok(()) => results.next().unwrap().and_then(|(ack, effects)| {
+                    if let Some(mut path) = effects.inserted_blob {
+                        path.disable_cleanup(true);
+                    }
+                    if let Some(event) = effects.event {
+                        self.events.send(event);
+                    }
+                    if let Some(slot) = effects.unlink {
+                        fs::remove_file(self.dir.join(slot.to_string()))?;
+                    }
+                    Ok(ack)
+                }),
+            };
+            let _ = write.reply.send(result);
+        }
+    }
+    fn merge(&self, r: &Record, queue_parity: bool, effects: &mut MergeEffects) -> Result<CopyAck> {
         if r.row.blob.is_some() {
             return Err(err("inline files are unsupported"));
         }
@@ -337,36 +400,28 @@ impl Target {
             return Ok(CopyAck::Released);
         }
         let has_blob = r.path.is_some();
-        let existing = self.find_addr(&r.row.id)?;
-        if existing
-            .as_ref()
-            .is_some_and(|(_, aliases)| aliases != &r.aliases)
-        {
-            return Err(err("row ID belongs to other keys"));
-        }
-        let tx = self.db.transaction().map_err(err)?;
+        let tx = &self.db;
         let old = tx
-            .query_row(
-                "SELECT slot,addr,value,blob,deleted,digest FROM records WHERE id=?",
-                [&r.row.id],
-                |s| {
-                    Ok((
-                        s.get::<_, i64>(0)?,
-                        s.get::<_, String>(1)?,
-                        s.get::<_, String>(2)?,
-                        s.get::<_, bool>(3)?,
-                        s.get::<_, Option<i64>>(4)?,
-                        s.get::<_, Option<Vec<u8>>>(5)?,
-                    ))
-                },
-            )
+            .prepare_cached("SELECT slot,addr,value,blob,deleted,digest FROM records WHERE id=?")
+            .map_err(err)?
+            .query_row([&r.row.id], |s| {
+                Ok((
+                    s.get::<_, i64>(0)?,
+                    s.get::<_, String>(1)?,
+                    s.get::<_, String>(2)?,
+                    s.get::<_, bool>(3)?,
+                    s.get::<_, Option<i64>>(4)?,
+                    s.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            })
             .optional()
             .map_err(err)?;
         let named = named(&self.tables, &r.row.id);
-        let mut event = None;
-        let mut unlink = None;
         let inserted = old.is_none() && r.deleted.is_none();
         if let Some((slot, addr, value, blob, deleted, digest)) = old {
+            if self.aliases(slot)? != r.aliases {
+                return Err(err("row ID belongs to other keys"));
+            }
             if addr != r.addr {
                 return Err(err("row ID belongs to another address"));
             }
@@ -374,18 +429,18 @@ impl Target {
                 if deleted.is_none()
                     && let Some((table, key, relation)) = named
                 {
-                    relation.move_to_tomb(&tx, key)?;
-                    event = Some(deletion(table, key));
+                    relation.move_to_tomb(tx, key)?;
+                    effects.event = Some(deletion(table, key));
                 }
                 tx.execute("UPDATE records SET value='',blob=0,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
                 if blob {
-                    unlink = Some(slot)
+                    effects.unlink = Some(slot)
                 }
             } else if queue_parity && deleted.is_some() {
                 return Err(err("row ID already deleted"));
             } else if deleted.is_none()
                 && (!match named {
-                    Some((_, key, t)) => t.matches(&tx, key, &r.row.value)?,
+                    Some((_, key, t)) => t.matches(tx, key, &r.row.value)?,
                     None => value == r.row.value,
                 } || blob != has_blob
                     || (blob && digest != r.digest))
@@ -393,8 +448,8 @@ impl Target {
                 return Err(err("immutable row ID conflict"));
             }
         } else {
-            tx.execute(
-                "INSERT INTO records(id,addr,value,blob,deleted,written,digest) VALUES (?,?,?,?,?,?,?)",
+            tx.prepare_cached(
+                "INSERT INTO records(id,addr,value,blob,deleted,written,digest) VALUES (?,?,?,?,?,?,?)").map_err(err)?.execute(
                 params![
                     r.row.id,
                     r.addr,
@@ -407,41 +462,36 @@ impl Target {
             .map_err(err)?;
             let slot = tx.last_insert_rowid();
             if let Some((_, key, relation)) = named {
-                relation.insert(&tx, key, &r.row.value, r.deleted.is_some())?;
+                relation.insert(tx, key, &r.row.value, r.deleted.is_some())?;
             }
             for addr in &r.aliases {
-                tx.execute("INSERT INTO aliases VALUES(?,?)", params![slot, addr])
+                tx.prepare_cached("INSERT INTO aliases VALUES(?,?)")
+                    .map_err(err)?
+                    .execute(params![slot, addr])
                     .map_err(err)?;
             }
             if let Some(source) = &r.path {
                 let path = self.dir.join(slot.to_string());
-                fs::rename(source, path)?;
+                fs::rename(source, &path)?;
+                effects.inserted_blob = Some(tempfile::TempPath::try_from_path(path)?);
             }
         }
         if queue_parity {
-            tx.execute(
-                "INSERT OR IGNORE INTO spread SELECT slot FROM records WHERE id=?",
-                [&r.row.id],
-            )
-            .map_err(err)?;
+            tx.prepare_cached("INSERT OR IGNORE INTO spread SELECT slot FROM records WHERE id=?")
+                .map_err(err)?
+                .execute([&r.row.id])
+                .map_err(err)?;
         }
-        tx.commit().map_err(err)?;
         if inserted
             && let Some((table, key, relation)) = named
             && self.events.listening(table)
         {
-            event = Some(RowEvent {
+            effects.event = Some(RowEvent {
                 table: table.into(),
                 id: key.into(),
                 kind: RowEventKind::Inserted,
                 columns: relation.columns(&self.db, key)?,
             });
-        }
-        if let Some(e) = event {
-            self.events.send(e);
-        }
-        if let Some(slot) = unlink {
-            fs::remove_file(self.dir.join(slot.to_string()))?
         }
         Ok(CopyAck::Stored)
     }
@@ -522,7 +572,14 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     let mut target =
         Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
     let tomb = Record::tomb(("addr".into(), vec![]), "id".into());
-    target.merge(&tomb, true).unwrap();
+    let (reply, mut rx) = tokio::sync::oneshot::channel();
+    target.write_batch(vec![Write {
+        record: tomb.clone(),
+        parity: true,
+        dependencies: None,
+        reply,
+    }]);
+    rx.try_recv().unwrap().unwrap();
     target.queue_repair(true, &[]).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     target.finish_parity(&tomb).unwrap();
@@ -533,4 +590,55 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     target.discard("id", tomb.deleted, false).unwrap();
     assert!(target.lookup("id").unwrap().is_none());
+}
+
+#[cfg(test)]
+fn test_write(id: &str) -> (Write, tokio::sync::oneshot::Receiver<Result<CopyAck>>) {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let record = Record::tomb((id.into(), vec![]), id.into());
+    (
+        Write {
+            record,
+            parity: true,
+            dependencies: None,
+            reply,
+        },
+        rx,
+    )
+}
+
+#[test]
+fn invalid_merge_rolls_back_only_its_own_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let (first, mut a) = test_write("first");
+    let (mut bad, mut b) = test_write("bad");
+    // The second alias fails after INSERT INTO records has succeeded.
+    bad.record.aliases = vec!["dup".into(), "dup".into()];
+    let (last, mut c) = test_write("last");
+    target.write_batch(vec![first, bad, last]);
+    assert!(a.try_recv().unwrap().is_ok());
+    assert!(b.try_recv().unwrap().is_err());
+    assert!(c.try_recv().unwrap().is_ok());
+    assert!(target.lookup("bad").unwrap().is_none());
+    assert_eq!(target.batch(0, 10, true).unwrap().len(), 2);
+}
+
+#[test]
+fn commit_failure_rejects_whole_batch_and_cleans_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    target.db.execute_batch("CREATE TABLE deferred(slot REFERENCES records(slot) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_commit AFTER INSERT ON spread BEGIN INSERT INTO deferred VALUES(-1); END").unwrap();
+    let (mut first, mut a) = test_write("first");
+    let (last, mut b) = test_write("last");
+    let source = dir.path().join("incoming");
+    fs::write(&source, b"blob").unwrap();
+    first.record.deleted = None;
+    first.record.path = Some(source);
+    target.write_batch(vec![first, last]);
+    assert!(a.try_recv().unwrap().is_err());
+    assert!(b.try_recv().unwrap().is_err());
+    assert!(target.batch(0, 10, false).unwrap().is_empty());
+    assert_eq!(fs::read_dir(&target.dir).unwrap().count(), 0);
 }

@@ -1844,3 +1844,45 @@ async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
     std::fs::remove_dir_all(dir).unwrap();
     drop(guard);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "50k writes on real disk"]
+async fn bench_stray_group_commit() {
+    let root = PathBuf::from("/home/christopher/.cache/murm-bench");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
+    cfg.node.data_dir = dir.path().into();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Node::from_listener(cfg, socket).await.unwrap();
+    let start = std::time::Instant::now();
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in 0..64 {
+        let node = node.clone();
+        tasks.spawn(async move {
+            for i in (worker..50_000).step_by(64) {
+                node.put_stray(
+                    "message",
+                    Row {
+                        id: i.to_string(),
+                        value: r#"{"from_node":"a","to_node":"b","body":"test envelope"}"#.into(),
+                        blob: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let rate = 50_000.0 / start.elapsed().as_secs_f64();
+    std::io::Write::write_fmt(
+        &mut std::io::stdout(),
+        format_args!("bench_stray_group_commit {rate:.0} rows/s\n"),
+    )
+    .unwrap();
+    assert_eq!(count(&node, "SELECT count(*) FROM message"), 50_000);
+    node.stop().await.unwrap();
+}

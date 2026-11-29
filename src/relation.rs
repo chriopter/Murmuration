@@ -168,10 +168,12 @@ impl Relation {
             }
         }
         let markers = vec!["?"; names.len()].join(",");
-        db.execute(
-            &format!("INSERT INTO {table}({}) VALUES({markers})", names.join(",")),
-            params_from_iter(values),
-        )
+        db.prepare_cached(&format!(
+            "INSERT INTO {table}({}) VALUES({markers})",
+            names.join(",")
+        ))
+        .map_err(err)?
+        .execute(params_from_iter(values))
         .map_err(err)?;
         Ok(())
     }

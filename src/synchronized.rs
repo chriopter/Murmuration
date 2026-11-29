@@ -98,9 +98,11 @@ impl Store {
         self.events().subscribe(table)
     }
     pub fn init_at(app_path: PathBuf, c: Connection, mut app: Connection) -> Result<Self> {
+        // OpenRaft acknowledges log and vote persistence after the metadata commit.
+        // The application commit must also survive before its applied index advances.
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+             PRAGMA synchronous=FULL;
              PRAGMA wal_autocheckpoint=16384;
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
@@ -109,7 +111,7 @@ impl Store {
         .map_err(err)?;
         app.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+             PRAGMA synchronous=FULL;
              PRAGMA wal_autocheckpoint=16384;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
@@ -635,65 +637,57 @@ fn pin_database(path: &std::path::Path) -> Result<Connection> {
     Ok(db)
 }
 fn apply_sql(
-    app: &mut Connection,
-    path: &std::path::Path,
+    app: &Connection,
     index: u64,
     operations: Vec<Operation>,
     events: &crate::events::Events,
+    pending: &mut Vec<crate::RowEvent>,
 ) -> Result<()> {
     use rusqlite::config::DbConfig::*;
     use rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT;
-    let tx = app.transaction().map_err(err)?;
     // Store the 64-bit index in SQLite's two application-owned header fields.
     // A crash after this commit but before raft_meta commits replays the same entry.
-    if database_index(&tx)? == index {
+    if database_index(app)? >= index {
         return Ok(());
     }
     // DDL can create, rename or drop populated tables outside a changeset.
     let before = operations
         .iter()
         .any(|op| matches!(op, Operation::Ddl(_)))
-        .then(|| pin_database(path))
+        .then(|| watched_rows(app, events))
         .transpose()?;
     for op in &operations {
         match op {
-            Operation::Ddl(sql) => tx.execute_batch(sql).map_err(err)?,
+            Operation::Ddl(sql) => app.execute_batch(sql).map_err(err)?,
             Operation::Changes(bytes) => {
-                tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
+                app.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
                     .map_err(err)?;
-                tx.set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, false)
+                app.set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, false)
                     .map_err(err)?;
                 let result =
-                    tx.apply_strm(&mut bytes.as_slice(), None::<fn(&str) -> bool>, |_, _| {
+                    app.apply_strm(&mut bytes.as_slice(), None::<fn(&str) -> bool>, |_, _| {
                         SQLITE_CHANGESET_ABORT
                     });
-                tx.set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, true)
+                app.set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, true)
                     .map_err(err)?;
-                tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
+                app.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
                     .map_err(err)?;
                 result.map_err(err)?;
             }
         }
     }
-    tx.pragma_update(None, "application_id", (index >> 32) as i32)
+    app.pragma_update(None, "application_id", (index >> 32) as i32)
         .map_err(err)?;
-    tx.pragma_update(None, "user_version", index as i32)
+    app.pragma_update(None, "user_version", index as i32)
         .map_err(err)?;
-    tx.commit().map_err(err)?;
-    // Select listeners after commit. A subscriber can register and read the
-    // old state while this transaction is still applying.
-    let mut pending = Vec::new();
     if let Some(before) = before {
-        pending = diff_rows(watched_rows(&before, events)?, app)?;
+        pending.extend(diff_rows(before, app)?);
     } else if !events.watched_tables().is_empty() {
         for op in operations {
             if let Operation::Changes(bytes) = op {
-                changeset_events(app, &bytes, events, &mut pending)?;
+                changeset_events(app, &bytes, events, pending)?;
             }
         }
-    }
-    for event in pending {
-        events.send(event);
     }
     Ok(())
 }
@@ -900,11 +894,17 @@ impl RaftStateMachine<C> for Store {
             }
             let store = self.clone();
             tokio::task::spawn_blocking(move || {
+                let mut c = store.meta.lock().unwrap();
+                let mut app = store.app.lock().unwrap();
+                let _subscriptions = store.events.writing();
+                let tx = c.transaction().map_err(err)?;
+                let app_tx = app.transaction().map_err(err)?;
+                let mut updated_roster = None;
+                let mut pending = Vec::new();
+                let mut replies = Vec::new();
+                let last = batch.last().unwrap().0.log_id();
                 for (e, reply) in batch {
                     let id = e.log_id();
-                    let mut c = store.meta.lock().unwrap();
-                    let tx = c.transaction().map_err(err)?;
-                    let mut updated_roster: Option<Roster> = None;
                     use openraft::impls::EntryPayload::*;
                     let won = match e.payload {
                         Blank => true,
@@ -916,13 +916,12 @@ impl RaftStateMachine<C> for Store {
                             if base != meta(&tx, "sql_index")?.unwrap_or(0) {
                                 false
                             } else {
-                                let mut app = store.app.lock().unwrap();
                                 apply_sql(
-                                    &mut app,
-                                    &store.app_path,
+                                    &app_tx,
                                     id.index,
                                     operations,
                                     &store.events,
+                                    &mut pending,
                                 )?;
                                 set(&tx, "sql_index", &id.index)?;
                                 true
@@ -989,16 +988,24 @@ impl RaftStateMachine<C> for Store {
                             }
                         }
                     };
-                    set(&tx, "applied", &id)?;
-                    tx.commit().map_err(err)?;
-                    if let Some(r) = updated_roster {
-                        *store.roster.write().unwrap() = Arc::new(r);
+                    if let Some(reply) = reply {
+                        replies.push((reply, won));
                     }
-                    drop(c);
-                    store.applied_watch.send_replace(id.index);
-                    if let Some(r) = reply {
-                        r.send(won)
-                    }
+                }
+                set(&tx, "applied", &last)?;
+                app_tx.commit().map_err(err)?;
+                tx.commit().map_err(err)?;
+                if let Some(r) = updated_roster {
+                    *store.roster.write().unwrap() = Arc::new(r);
+                }
+                drop(app);
+                drop(c);
+                for event in pending {
+                    store.events.send(event);
+                }
+                store.applied_watch.send_replace(last.index);
+                for (reply, won) in replies {
+                    reply.send(won);
                 }
                 Ok::<_, std::io::Error>(())
             })
@@ -1317,4 +1324,34 @@ async fn follower_wait_observes_stop_before_subscribing() {
     .await
     .unwrap();
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn replay_skips_all_sql_in_a_committed_app_batch() {
+    let mut app = Connection::open_in_memory().unwrap();
+    let events = Default::default();
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let tx = app.transaction().unwrap();
+        for (index, sql) in [
+            (4, "CREATE TABLE replay(id PRIMARY KEY)"),
+            (6, "INSERT INTO replay VALUES(1)"),
+        ] {
+            apply_sql(
+                &tx,
+                index,
+                vec![Operation::Ddl(sql.into())],
+                &events,
+                &mut pending,
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(database_index(&app).unwrap(), 6);
+    assert_eq!(
+        app.query_row("SELECT count(*) FROM replay", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }

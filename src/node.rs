@@ -8,7 +8,7 @@ use crate::{
         },
     },
     not_connected, not_found,
-    stray::{CopyAck, Record, Row, Target},
+    stray::{CopyAck, Record, Row, Target, Write},
     synchronized::{C, Command, Group, Store},
     timed_out,
 };
@@ -67,6 +67,7 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
+    writes: tokio::sync::mpsc::Sender<Write>,
     parity_work: tokio::sync::Notify,
     membership_work: tokio::sync::Notify,
     stop: watch::Sender<bool>,
@@ -213,6 +214,21 @@ impl Node {
         .await
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
+        let target = Arc::new(Mutex::new(target));
+        let (writes, mut queued) = tokio::sync::mpsc::channel(256);
+        let writer_target = target.clone();
+        let writer = tokio::spawn(async move {
+            loop {
+                let mut batch = Vec::new();
+                if queued.recv_many(&mut batch, 256).await == 0 {
+                    break;
+                }
+                let target = writer_target.clone();
+                tokio::task::spawn_blocking(move || target.lock().unwrap().write_batch(batch))
+                    .await
+                    .expect("stray writer panicked");
+            }
+        });
         let n = Self(Arc::new(Inner {
             cfg,
             peer,
@@ -221,7 +237,8 @@ impl Node {
             membership_lock: Default::default(),
             links,
             raft,
-            target: Arc::new(Mutex::new(target)),
+            target,
+            writes,
             parity_work: Default::default(),
             membership_work: Default::default(),
             stop,
@@ -256,7 +273,7 @@ impl Node {
         n.0.tasks
             .lock()
             .unwrap()
-            .extend([server, heart, maintenance, parity]);
+            .extend([server, heart, maintenance, parity, writer]);
         if restarting && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
@@ -717,11 +734,31 @@ impl Node {
         deps
     }
     async fn first_copy(&self, record: &Record) -> Result<()> {
-        let rec = record.clone();
-        self.with_target(move |t| t.merge(&rec, true)?.require_stored())
-            .await?;
-        self.0.parity_work.notify_one();
-        Ok(())
+        self.write_copy(record, true, None).await?.require_stored()
+    }
+
+    async fn write_copy(
+        &self,
+        record: &Record,
+        parity: bool,
+        dependencies: Option<Vec<u64>>,
+    ) -> Result<CopyAck> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .writes
+            .send(Write {
+                record: record.clone(),
+                parity,
+                dependencies,
+                reply,
+            })
+            .await
+            .map_err(err)?;
+        let ack = rx.await.map_err(err)??;
+        if parity {
+            self.0.parity_work.notify_one();
+        }
+        Ok(ack)
     }
     async fn apply_parity(&self) {
         loop {
@@ -743,6 +780,7 @@ impl Node {
                 if batch.is_empty() {
                     break;
                 }
+                let mut completed = Vec::new();
                 for (slot, r) in batch {
                     after_slot = slot;
                     let dest = self.record_holders(&r);
@@ -759,29 +797,42 @@ impl Node {
                                 waiting_offline = true;
                                 continue;
                             }
-                            let discard = stored
-                                && !dest.contains(&self.id())
-                                && self.record_holders(&r) == dest;
-                            let node = self.clone();
-                            if let Err(e) = self
-                                .with_target(move |t| {
-                                    if node.record_holders(&r) != dest {
-                                        return Ok(());
-                                    }
-                                    if discard {
-                                        t.discard(&r.row.id, r.deleted, false)
-                                    } else {
-                                        t.dependencies(&r.row.id, &node.repair_dependencies(&r))?;
-                                        t.finish_parity(&r)
-                                    }
-                                })
-                                .await
-                            {
-                                tracing::debug!(%e, "parity completion pending");
-                                retry_soon = true;
+                            if stored && !dest.contains(&self.id()) {
+                                let node = self.clone();
+                                if let Err(e) = self
+                                    .with_target(move |t| {
+                                        if node.record_holders(&r) == dest {
+                                            t.discard(&r.row.id, r.deleted, false)?;
+                                        }
+                                        Ok(())
+                                    })
+                                    .await
+                                {
+                                    tracing::debug!(%e, "parity discard pending");
+                                    retry_soon = true;
+                                }
+                            } else {
+                                completed.push((r, dest));
                             }
                         }
                         Err(_) => retry_soon = true,
+                    }
+                }
+                if !completed.is_empty() {
+                    let node = self.clone();
+                    if let Err(e) = self
+                        .with_target(move |t| {
+                            t.complete_parity(completed.into_iter().filter_map(|(r, dest)| {
+                                (node.record_holders(&r) == dest).then(|| {
+                                    let peers = node.repair_dependencies(&r);
+                                    (r, peers)
+                                })
+                            }))
+                        })
+                        .await
+                    {
+                        tracing::debug!(%e, "parity completion pending");
+                        retry_soon = true;
                     }
                 }
                 tokio::task::yield_now().await;
@@ -871,18 +922,7 @@ impl Node {
         // either confirm the peer is down or hand it back and discard once converged.
         let queue_parity = !self.record_holders(r).contains(&self.id());
         let dependencies = self.repair_dependencies(r);
-        let rec = r.clone();
-        let ack = self
-            .with_target(move |t| {
-                let ack = t.merge(&rec, queue_parity)?;
-                t.dependencies(&rec.row.id, &dependencies)?;
-                Ok(ack)
-            })
-            .await?;
-        if queue_parity {
-            self.0.parity_work.notify_one();
-        }
-        Ok(ack)
+        self.write_copy(r, queue_parity, Some(dependencies)).await
     }
     async fn visit_peer(
         &self,

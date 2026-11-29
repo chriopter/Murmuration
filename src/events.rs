@@ -23,10 +23,18 @@ pub struct RowEvent {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Events(Arc<Mutex<HashMap<String, broadcast::Sender<RowEvent>>>>);
+pub(crate) struct Events {
+    senders: Arc<Mutex<HashMap<String, broadcast::Sender<RowEvent>>>>,
+    registration: Arc<std::sync::RwLock<()>>,
+}
 impl Events {
+    // A subscriber registering during a batch can read its committed state on return.
+    pub fn writing(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.registration.read().unwrap()
+    }
     pub fn subscribe(&self, table: &str) -> broadcast::Receiver<RowEvent> {
-        self.0
+        let _registration = self.registration.write().unwrap();
+        self.senders
             .lock()
             .unwrap()
             .entry(table.to_owned())
@@ -34,7 +42,7 @@ impl Events {
             .subscribe()
     }
     pub fn watched_tables(&self) -> Vec<String> {
-        self.0
+        self.senders
             .lock()
             .unwrap()
             .iter()
@@ -43,14 +51,14 @@ impl Events {
             .collect()
     }
     pub fn listening(&self, table: &str) -> bool {
-        self.0
+        self.senders
             .lock()
             .unwrap()
             .get(table)
             .is_some_and(|s| s.receiver_count() > 0)
     }
     pub fn send(&self, event: RowEvent) {
-        if let Some(s) = self.0.lock().unwrap().get(&event.table) {
+        if let Some(s) = self.senders.lock().unwrap().get(&event.table) {
             let _ = s.send(event);
         }
     }
