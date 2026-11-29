@@ -6,11 +6,11 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 Each table says how its rows spread: changed through one leader, or written straight to a few nodes,
 so storage does not have to grow on every server. Reads stay local and plain SQL.
 
-- 👑 **Coordinated:** anything unique or changed, such as user names and profiles; one leader orders the writes and hands over on failure or update
-- 🧩 **Partitioned:** rows that are only added and removed, such as messages, keys and files; n+1 nodes or all nodes keep a copy, and every node finds it
+- 👑 **Coordinated:** unique or changed rows, e.g. user names; one leader, automatic handover
+- 🧩 **Partitioned:** add-only rows, e.g. messages; kept on n+1 nodes, found from any
 - 🏠 **Local:** stays on its node
-- 🔐 **Sync service:** mutual TLS between nodes with their own keys, no certificate authority; add a node with `invite` → `join`
-- ⚙️ **One config file:** each table and its type in [murmuration.example.toml](murmuration.example.toml)
+- 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`
+- ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## Types
 
