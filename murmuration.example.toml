@@ -12,8 +12,7 @@ seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
 type = "coordinated"
 
 [tables.profile]
-type = "global"
-fast = true                       # confirmed after 2 copies, then sent to all
+type = "coordinated"               # changed rows go through the leader
 
 [tables.message]
 type   = "partitioned"
@@ -21,6 +20,7 @@ key    = "recipient"              # holders = hash(recipient)
 copies = 2                        # n+1: survives 1 lost node (minimum)
 take   = true                     # a row is handed out once
 files  = true                     # a file follows each row
+# copies  = "all"                 # every node keeps a copy, e.g. an announcement
 # holders = ["fsn-1", "hel-1"]    # instead of key and copies: named nodes
 
 [tables.stat]

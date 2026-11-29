@@ -3,12 +3,11 @@
 **Distributed SQLite for a small mesh of servers**
 
 Every server runs a node. The nodes mesh through a built-in sync service and share one database.
-Each table says how its rows spread: unique through one leader, copied to every node, or written
-to only a few nodes, so storage does not have to grow on every server. Reads stay local and plain SQL.
+Each table says how its rows spread: changed through one leader, or written straight to a few nodes,
+so storage does not have to grow on every server. Reads stay local and plain SQL.
 
-- 👑 **Coordinated:** unique data such as user names; one leader orders the writes and hands over on failure or update
-- 🌐 **Global:** copied to every node, the newest write wins
-- 🧩 **Partitioned:** only n+1 nodes keep a row, yet every node finds it; for messages, keys and files
+- 👑 **Coordinated:** anything unique or changed, such as user names and profiles; one leader orders the writes and hands over on failure or update
+- 🧩 **Partitioned:** rows that are only added and removed, such as messages, keys and files; n+1 nodes or all nodes keep a copy, and every node finds it
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS between nodes with their own keys, no certificate authority; add a node with `invite` → `join`
 - ⚙️ **One config file:** each table and its type in [murmuration.example.toml](murmuration.example.toml)
@@ -17,12 +16,11 @@ to only a few nodes, so storage does not have to grow on every server. Reads sta
 
 | Type | Writes | Copies | Example |
 |---|---|---|---|
-| `coordinated` | any node, via the leader | all nodes | user names |
-| `global` | any node, newest wins | all nodes | profiles |
-| `partitioned` | any node | n+1 holders by hash(key) | messages |
+| `coordinated` | any node, via the leader | all nodes | user names, profiles |
+| `partitioned` | any node, straight to the holders | n+1 holders by hash(key), or all | messages |
 | `local` | this node | none | statistics |
 
-<img src="docs/types.svg" width="100%" alt="The four table types: coordinated writes via the leader, replicated global to all nodes, replicated partitioned to 2 holders, local stays on the node">
+<img src="docs/types.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
@@ -37,7 +35,7 @@ to only a few nodes, so storage does not have to grow on every server. Reads sta
 
 <img src="docs/layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
-Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [Corrosion](https://github.com/superfly/corrosion), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic) (★ = existing, maintained Rust library).
+Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic) (★ = existing, maintained Rust library).
 
 ## Configuration
 
@@ -58,8 +56,7 @@ seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
 type = "coordinated"
 
 [tables.profile]
-type = "global"
-fast = true                       # confirmed after 2 copies, then sent to all
+type = "coordinated"               # changed rows go through the leader
 
 [tables.message]
 type   = "partitioned"
@@ -67,6 +64,7 @@ key    = "recipient"              # holders = hash(recipient)
 copies = 2                        # n+1: survives 1 lost node (minimum)
 take   = true                     # a row is handed out once
 files  = true                     # a file follows each row
+# copies  = "all"                 # every node keeps a copy, e.g. an announcement
 # holders = ["fsn-1", "hel-1"]    # instead of key and copies: named nodes
 
 [tables.stat]
@@ -96,6 +94,6 @@ type = "local"                    # also the default for tables not listed
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
 - **Coordinated writes:** all pass through one leader, as fast as a single server, not faster.
-- **Global tables:** Corrosion runs as its own process next to each node.
+- **Partitioned rows are never changed:** a row that changes belongs in a coordinated table.
 
 </details>
