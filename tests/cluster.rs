@@ -1,0 +1,586 @@
+use futures_util::future::join_all;
+use murmuration::{Config, Node, Row};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
+struct Cluster {
+    nodes: Vec<Node>,
+    cfg: Vec<Config>,
+    dir: PathBuf,
+}
+impl Cluster {
+    async fn start(size: usize) -> Self {
+        Self::configured(size, "").await
+    }
+    async fn configured(size: usize, tables: &str) -> Self {
+        let example = include_str!("../murmuration.example.toml");
+        let config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let mut cfg = vec![];
+        let mut nodes: Vec<Node> = vec![];
+        for i in 0..size {
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut c = config.clone();
+            c.node.listen = socket.local_addr().unwrap();
+            c.node.data_dir = dir.join(i.to_string());
+            c.node.id = format!("peer-{i}");
+            c.node.zone = if i == 2 { String::new() } else { "eu".into() };
+            c.cluster.voters = 3;
+            let token = if i == 0 {
+                None
+            } else {
+                Some(nodes[i - 1].invite().await.unwrap())
+            };
+            let node = if let Some(token) = token {
+                drop(socket);
+                Node::join(c.clone(), &token).await.unwrap()
+            } else {
+                Node::from_listener(c.clone(), socket).await.unwrap()
+            };
+            nodes.push(node);
+            cfg.push(c);
+            eventually(|| {
+                nodes
+                    .iter()
+                    .all(|n| n.leader() == Some(nodes[0].id()) && n.live_members().len() == i + 1)
+            })
+            .await;
+        }
+        Self { nodes, cfg, dir }
+    }
+    async fn finish(self) {
+        for n in self.nodes {
+            n.stop().await.unwrap()
+        }
+        std::fs::remove_dir_all(self.dir).unwrap()
+    }
+}
+async fn eventually(mut f: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(15), async {
+        while !f() {
+            sleep(Duration::from_millis(40)).await
+        }
+    })
+    .await
+    .unwrap()
+}
+fn row(i: usize) -> Row {
+    Row {
+        id: format!("row-{i:03}"),
+        value: format!("value {i}"),
+        blob: Some(vec![0, i as u8, 255]),
+    }
+}
+fn count(n: &Node, sql: &str) -> usize {
+    n.connection()
+        .unwrap()
+        .query_row(sql, [], |r| r.get::<_, i64>(0))
+        .unwrap() as usize
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parity_all_stores_immutable_rows_on_every_member() {
+    let c = Cluster::configured(
+        3,
+        r#"[tables.notice]
+type = "roaming"
+[tables.zoned]
+type = "roaming"
+[tables.zoned.parity]
+min_zones = 2
+[tables.two]
+type = "roaming"
+[tables.two.parity]
+min_nodes = 2
+[tables.unplaceable]
+type = "roaming"
+[tables.unplaceable.parity]
+min_zones = 3"#,
+    )
+    .await;
+    let n = &c.nodes[0];
+    let zoned = n.holders("zoned\0id");
+    assert_eq!(zoned.len(), 2);
+    assert!(zoned.contains(&c.nodes[2].id()));
+    assert_eq!(n.holders("two\0id").len(), 2);
+    n.put_roaming("notice", row(0)).await.unwrap();
+    let mut changed = row(0);
+    changed.value.push('!');
+    assert!(n.put_roaming("notice", changed).await.is_err());
+    for node in &c.nodes {
+        assert_eq!(
+            count(
+                node,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL"
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        n.roaming_rows("notice", &row(0).id).await.unwrap(),
+        vec![row(0)]
+    );
+    let id = row(0).id;
+    let (a, b) = tokio::join!(
+        n.delete_roaming_returning("notice", &id),
+        c.nodes[1].delete_roaming_returning("notice", &id)
+    );
+    assert_eq!(
+        [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        vec![row(0)]
+    );
+
+    n.put_roaming("notice", row(1)).await.unwrap();
+    n.delete_roaming("notice", &row(1).id).await.unwrap();
+    for holder in &c.nodes {
+        assert_eq!(
+            count(
+                holder,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL"
+            ),
+            2
+        );
+    }
+    n.put_roaming("zoned", row(2)).await.unwrap();
+    let zoned_copies: Vec<_> = c
+        .nodes
+        .iter()
+        .map(|node| {
+            count(
+                node,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+            )
+        })
+        .collect();
+    assert_eq!(zoned_copies[2], 1);
+    assert_eq!(zoned_copies.iter().sum::<usize>(), 2);
+    assert!(
+        n.put_roaming("unplaceable", row(3))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("zones")
+    );
+    c.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_node_storage_and_repair() {
+    let mut c = Cluster::start(3).await;
+    let addr = "inbox";
+    let n = &c.nodes;
+    for i in 0..12 {
+        n[i % 3].put(addr, row(i)).await.unwrap()
+    }
+    n[1].put(addr, row(3)).await.unwrap();
+    assert_eq!(n[2].rows(addr).await.unwrap().len(), 12);
+    n[2].delete(&row(3).id).await.unwrap();
+    n[0].put(addr, row(3)).await.unwrap();
+    let expected: Vec<_> = (0..12).filter(|i| *i != 3).map(row).collect();
+    assert_eq!(n[1].rows(addr).await.unwrap(), expected);
+    let dead = n
+        .iter()
+        .position(|node| node.id() == n[0].holders(addr)[0])
+        .unwrap();
+    let other = (dead + 1) % 3;
+    n[dead].stop().await.unwrap();
+    assert_eq!(n[other].rows(addr).await.unwrap(), expected);
+    eventually(|| {
+        n.iter()
+            .enumerate()
+            .filter(|(i, _)| *i != dead)
+            .all(|(_, node)| {
+                count(
+                    node,
+                    "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+                ) == 11
+                    && count(
+                        node,
+                        "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL",
+                    ) == 1
+            })
+    })
+    .await;
+    assert_eq!(n[other].rows(addr).await.unwrap(), expected);
+    c.nodes[dead] = Node::start(c.cfg[dead].clone()).await.unwrap();
+    eventually(|| {
+        c.nodes.iter().all(|node| {
+            count(node, "SELECT count(*) FROM roaming.records")
+                == if node.holders(addr).contains(&node.id()) {
+                    12
+                } else {
+                    0
+                }
+        }) && c
+            .nodes
+            .iter()
+            .all(|n| n.holders(addr) == c.nodes[dead].holders(addr))
+    })
+    .await;
+    c.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_node_concurrent_delete_returning() {
+    let c = Cluster::start(5).await;
+    for i in 0..100 {
+        c.nodes[i % 5].put("work", row(i)).await.unwrap();
+    }
+    let batches = join_all(c.nodes.iter().map(|node| async move {
+        let mut ids = vec![];
+        while let Some(r) = node.delete_returning("work").await.unwrap() {
+            ids.push(r.id)
+        }
+        ids
+    }))
+    .await;
+    let all: Vec<_> = batches.into_iter().flatten().collect();
+    assert_eq!(all.len(), 100);
+    assert_eq!(
+        all.into_iter().collect::<BTreeSet<_>>(),
+        (0..100).map(|i| row(i).id).collect()
+    );
+    c.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_node_unique_race_and_transfer() {
+    let c = Cluster::start(5).await;
+    let n = &c.nodes;
+    assert!(n[4].insert_unique_row(row(0)).await.unwrap());
+    let mut updated = row(1);
+    updated.id = row(0).id;
+    assert!(n[4].update_synchronized_row(updated).await.unwrap());
+    eventually(|| n.iter().all(|node| count(node, "SELECT count(*) FROM synchronized.records WHERE key='row-000' AND value='value 1' AND blob=x'0001ff'") == 1)).await;
+    let wins = join_all(n.iter().map(|node| node.insert_unique("name", "alice"))).await;
+    assert_eq!(wins.into_iter().filter(|r| *r.as_ref().unwrap()).count(), 1);
+    assert!(n[4].update_synchronized("name", "bob").await.unwrap());
+    eventually(|| {
+        n.iter().all(|node| {
+            count(
+                node,
+                "SELECT count(*) FROM synchronized.records WHERE key='name' AND value='bob'",
+            ) == 1
+        })
+    })
+    .await;
+    let old = n[0].leader().unwrap();
+    n.iter()
+        .find(|n| n.id() == old)
+        .unwrap()
+        .leave()
+        .await
+        .unwrap();
+    eventually(|| {
+        n.iter()
+            .filter(|p| p.id() != old)
+            .all(|p| p.leader().is_some_and(|l| l != old))
+    })
+    .await;
+    assert!(n[4].insert_unique("next", "bob").await.unwrap());
+    c.finish().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_sql_and_tombstone_expiry() {
+    let c = Cluster::start(3).await;
+    let db = c.nodes[0].connection().unwrap();
+    db.execute_batch(
+        "CREATE TABLE local.private(value TEXT); INSERT INTO local.private VALUES ('mine');",
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM local.sqlite_schema WHERE name='private'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &c.nodes[0],
+            "SELECT count(*) FROM pragma_database_list WHERE name IN ('synchronized','roaming','local')"
+        ),
+        3
+    );
+    c.nodes[0].put("box", row(0)).await.unwrap();
+    c.nodes[0].delete(&row(0).id).await.unwrap();
+    // Age the persisted markers instead of making the suite wait out the grace.
+    for n in &c.nodes {
+        n.connection()
+            .unwrap()
+            .execute(
+                "UPDATE roaming.records SET deleted=1 WHERE deleted IS NOT NULL",
+                [],
+            )
+            .unwrap();
+    }
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM roaming.records") == 0)
+    })
+    .await;
+    drop(db);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_replay_and_revocation() {
+    let c = Cluster::start(3).await;
+    let leader = &c.nodes[0];
+    let token = leader.invite().await.unwrap();
+    let mut cfg = c.cfg[0].clone();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.id = "guest".into();
+    cfg.node.data_dir = c.dir.join("guest");
+    let guest = Node::join(cfg.clone(), &token).await.unwrap();
+    cfg.node.id = "another".into();
+    cfg.node.data_dir = c.dir.join("another");
+    assert!(Node::join(cfg, &token).await.is_err());
+    eventually(|| {
+        guest.leader() == Some(leader.id())
+            && c.nodes
+                .iter()
+                .all(|n| n.live_members().contains(&guest.id()))
+    })
+    .await;
+    assert!(guest.insert_unique("member", "yes").await.unwrap());
+    leader.remove("guest").await.unwrap();
+    let _open_invite = leader.invite().await.unwrap();
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| !n.live_members().contains(&guest.id()))
+    })
+    .await;
+    assert!(guest.insert_unique("removed", "no").await.is_err());
+    guest.stop().await.unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secondary_deletes_returning_without_a_raft_majority() {
+    let c = Cluster::configured(3,"[tables.prekey]\ntype='roaming'\n[tables.prekey.parity]\npreferred_nodes=['owner_node']\nmin_nodes=2").await;
+    let n = &c.nodes;
+    let r = Row {
+        id: "k1".into(),
+        value: r#"{"owner_node":"peer-0"}"#.into(),
+        blob: None,
+    };
+    n[0].put_roaming("prekey", r.clone()).await.unwrap();
+    let secondary = n[0].holders("prekey\0peer-0")[1];
+    let holder = n.iter().find(|p| p.id() == secondary).unwrap();
+    for node in n.iter().filter(|p| p.id() != secondary) {
+        node.stop().await.unwrap();
+    }
+    eventually(|| holder.live_members() == [secondary]).await;
+    assert_eq!(
+        holder
+            .delete_roaming_returning("prekey", "peer-0")
+            .await
+            .unwrap(),
+        Some(r)
+    );
+    assert!(
+        holder
+            .delete_roaming_returning("prekey", "peer-0")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_home_stores_at_both_homes_with_parity() {
+    let c = Cluster::configured(
+        3,
+        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['sender','recipient']",
+    )
+    .await;
+    let n = &c.nodes[0];
+    let recipient = "peer-2";
+    let mut r = row(0);
+    r.value = serde_json::json!({"sender":"peer-1","recipient":recipient}).to_string();
+    n.put_roaming("mail", r.clone()).await.unwrap();
+    for (i, node) in c.nodes.iter().enumerate() {
+        assert_eq!(
+            count(node, "SELECT count(*) FROM roaming.records"),
+            usize::from(i != 0)
+        );
+    }
+    for key in ["peer-1", recipient] {
+        assert_eq!(n.roaming_rows("mail", key).await.unwrap(), [r.clone()]);
+    }
+    let (sender_take, recipient_take) = tokio::join!(
+        n.delete_roaming_returning("mail", "peer-1"),
+        n.delete_roaming_returning("mail", recipient)
+    );
+    let claimed: Vec<_> = [sender_take.unwrap(), recipient_take.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(claimed, [r]);
+    for (i, node) in c.nodes.iter().enumerate() {
+        assert_eq!(
+            count(
+                node,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL"
+            ),
+            usize::from(i != 0)
+        );
+    }
+    let mut same = row(1);
+    same.value = r#"{"sender":"peer-1","recipient":"peer-1"}"#.into();
+    n.put_roaming("mail", same).await.unwrap();
+    let copies: Vec<_> = c
+        .nodes
+        .iter()
+        .map(|node| {
+            count(
+                node,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+            )
+        })
+        .collect();
+    assert_eq!(copies[1], 1);
+    assert_eq!(copies.iter().sum::<usize>(), 1);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preferred_nodes_resolves_mixed_entries_and_rejects_ambiguous_columns() {
+    let c = Cluster::configured(
+        3,
+        "[tables.mixed]\ntype='roaming'\n[tables.mixed.parity]\npreferred_nodes=['peer-1','recipient']",
+    )
+    .await;
+    let mut r = row(0);
+    r.value = r#"{"recipient":"peer-2","peer-1":"peer-0"}"#.into();
+    let error = c.nodes[0]
+        .put_roaming("mixed", r.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ambiguous preferred_nodes entry peer-1")
+    );
+    r.value = r#"{"recipient":"peer-2"}"#.into();
+    c.nodes[0].put_roaming("mixed", r).await.unwrap();
+    for (i, node) in c.nodes.iter().enumerate() {
+        assert_eq!(
+            count(node, "SELECT count(*) FROM roaming.records"),
+            usize::from(i != 0)
+        );
+    }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
+    let c = Cluster::configured(
+        3,
+        "[tables.broadcast]\ntype='roaming'\n[tables.broadcast.parity]\neventually_all=true",
+    )
+    .await;
+    let n = &c.nodes[0];
+    let r = row(0);
+    assert_eq!(n.holders("broadcast\0row-000").len(), 1);
+    n.put_roaming("broadcast", r.clone()).await.unwrap();
+    assert_eq!(
+        n.roaming_rows("broadcast", &r.id).await.unwrap(),
+        [r.clone()]
+    );
+    eventually(|| {
+        c.nodes.iter().all(|p| {
+            count(
+                p,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+            ) == 1
+        })
+    })
+    .await;
+    n.delete_roaming("broadcast", &r.id).await.unwrap();
+    eventually(|| {
+        c.nodes.iter().all(|p| {
+            count(
+                p,
+                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL",
+            ) == 1
+        })
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn percentage_parity_refills_a_lost_spare() {
+    let c = Cluster::configured(
+        5,
+        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['hub']\nshare=0.6",
+    )
+    .await;
+    let mut r = row(0);
+    r.value = r#"{"hub":"peer-1"}"#.into();
+    c.nodes[4].put_roaming("mail", r.clone()).await.unwrap();
+    let copies = || {
+        c.nodes
+            .iter()
+            .map(|node| count(node, "SELECT count(*) FROM roaming.records") == 1)
+            .collect::<Vec<_>>()
+    };
+    let initial = copies();
+    assert!(initial[1]);
+    assert_eq!(initial.iter().filter(|&&present| present).count(), 3);
+    let reader = initial.iter().position(|present| !*present).unwrap();
+    assert_eq!(
+        c.nodes[reader].roaming_rows("mail", &r.id).await.unwrap(),
+        [r.clone()]
+    );
+    let spare = (0..5).find(|&i| i != 1 && initial[i]).unwrap();
+    c.nodes[spare].stop().await.unwrap();
+    eventually(|| {
+        let present = copies();
+        present[1] && (0..5).filter(|&i| i != spare && present[i]).count() == 3
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_returns_a_row_to_its_restarted_home() {
+    let mut c = Cluster::configured(
+        3,
+        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['hub']\nmin_nodes=2",
+    )
+    .await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[..2].iter().all(|n| n.live_members().len() == 2)).await;
+    let mut r = row(0);
+    r.value = r#"{"hub":"peer-2"}"#.into();
+    c.nodes[0].put_roaming("mail", r.clone()).await.unwrap();
+    let sql = "SELECT count(*) FROM roaming.records";
+    assert!(c.nodes[..2].iter().all(|n| count(n, sql) == 1));
+    assert_eq!(
+        c.nodes[1].roaming_rows("mail", "peer-2").await.unwrap(),
+        [r]
+    );
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| {
+        count(&c.nodes[2], sql) == 1
+            && c.nodes[..2].iter().map(|n| count(n, sql)).sum::<usize>() == 1
+    })
+    .await;
+    c.finish().await;
+}

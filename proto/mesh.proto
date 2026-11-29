@@ -1,0 +1,4 @@
+syntax = "proto3";
+package murmur;
+service Mesh { rpc Call(Packet) returns (Packet); }
+message Packet { string method = 1; bytes data = 2; }
