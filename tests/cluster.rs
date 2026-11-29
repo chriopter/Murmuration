@@ -541,7 +541,7 @@ async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
     let r = row(0);
     assert_eq!(n.holders("broadcast\0row-000").len(), 3);
     n.put_stray("broadcast", r.clone()).await.unwrap();
-    assert_eq!(n.stray_rows("broadcast", &r.id).await.unwrap(), [r.clone()]);
+    assert_eq!(n.stray_rows("broadcast", &r.id).await.unwrap(), std::slice::from_ref(&r));
     eventually(|| {
         c.nodes.iter().all(|p| {
             count(
