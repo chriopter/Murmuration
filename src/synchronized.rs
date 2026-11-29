@@ -102,7 +102,7 @@ impl Store {
         // The application commit must also survive before its applied index advances.
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA wal_autocheckpoint=16384;
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
@@ -111,7 +111,7 @@ impl Store {
         .map_err(err)?;
         app.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA wal_autocheckpoint=16384;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
