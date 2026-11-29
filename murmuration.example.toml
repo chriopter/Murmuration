@@ -13,18 +13,18 @@ type = "synchronized"             # unique or changed rows: through the leader
 
 [tables.message]
 type   = "roaming"                # records with their own id, no leader
-home   = ["originating_node", "receiver_home_node"]  # columns naming the nodes it lives on
-parity = "30%"                    # survives losing 30% of the nodes; homes count
+store_on = ["originating_node", "receiver_home_node"]  # columns naming the nodes it is stored on
+parity   = { share = "30%", min = 2 }  # survives losing 30% of the nodes, at least 2
 spread = "all"                    # later, in the background, every node
 
 [tables.attachment]
 type   = "roaming"
-home   = "receiver_home_node"
+store_on = "receiver_home_node"
 parity = 1                        # survives one lost node; large files: two nodes only, never spread
 
 [tables.prekey]
 type = "roaming"
-home = "owner_home_node"          # DELETE ... RETURNING hands a key out once
+store_on = "owner_home_node"      # DELETE ... RETURNING hands a key out once
 
 [tables.announcement]
 type   = "roaming"
@@ -32,7 +32,7 @@ parity = "all"                    # a copy on every node at once
 
 [tables.audit]
 type    = "roaming"
-holders = ["fsn-1", "hel-1"]      # fixed nodes instead of home and parity
+holders = ["fsn-1", "hel-1"]      # fixed nodes instead of store_on and parity
 
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed
