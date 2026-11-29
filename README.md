@@ -103,7 +103,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 
 #### Membership
 
-- **Add:** `murmuration invite` on the leader, then `murmuration join <token>` on the new node. The leader signs the new key into the member list.
+- **Add:** `murmuration invite` on any node, then `murmuration join <token>` on the new node. The leader signs the new key into the member list.
 - **Remove:** `murmuration remove <id>`.
 - **Update:** `murmuration leave` hands over leadership first, so writes continue.
 
