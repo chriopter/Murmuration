@@ -37,32 +37,32 @@ One file per node; only `[node]` differs between nodes. Every option once, in [m
 
 ```toml
 [node]
-id       = "fsn-1"                # unique name of this node
-listen   = "0.0.0.0:7400"         # sync service, mutual TLS
-data_dir = "/var/lib/murmuration" # one SQLite file per type
-key      = "node.key"             # created on first start
+id       = "fsn-1"                # this node's name, unique in the mesh
+listen   = "0.0.0.0:7400"         # address of the sync service
+data_dir = "/var/lib/murmuration" # one SQLite file per table type
+key      = "node.key"             # this node's key, created on first start
 
 [cluster]
-voters = 5                        # coordinated: at most 5 nodes vote, chosen by latency
-seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
+voters = 5                        # nodes that elect the leader, the closest ones
+seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
 
 [tables.account]
-type = "coordinated"
+type = "coordinated"              # unique rows: through the leader
 
 [tables.profile]
-type = "coordinated"               # changed rows go through the leader
+type = "coordinated"              # changed rows: through the leader
 
 [tables.message]
 type   = "partitioned"
-key    = "recipient"              # holders = hash(recipient)
-copies = 2                        # n+1: survives 1 lost node (minimum)
-take   = true                     # a row is handed out once
-files  = true                     # a file follows each row
-# copies  = "all"                 # every node keeps a copy, e.g. an announcement
-# holders = ["fsn-1", "hel-1"]    # instead of key and copies: named nodes
+key    = "recipient"              # column that picks the holders
+copies = 2                        # holders per row; 2 survives one lost node
+take   = true                     # each row is handed out only once
+files  = true                     # each row carries a file
+# copies  = "all"                 # instead: a copy on every node
+# holders = ["fsn-1", "hel-1"]    # instead of key and copies: fixed nodes
 
 [tables.stat]
-type = "local"                    # also the default for tables not listed
+type = "local"                    # stays on this node; default for tables not listed
 ```
 
 ## Under the hood
