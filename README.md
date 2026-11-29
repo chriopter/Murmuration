@@ -7,7 +7,7 @@ Each table says how its rows spread: changed through one leader, or written stra
 so storage does not have to grow on every server. Reads stay local and plain SQL.
 
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
-- 🕊️ **Roaming:** rows that never change, e.g. a message and its file; written without the leader to a few mailbox nodes or to all, found from any
+- 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few mailbox nodes or to all, no leader needed, and any node finds them
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`; files follow their row
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
