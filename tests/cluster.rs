@@ -1,5 +1,5 @@
 use futures_util::future::join_all;
-use murmuration::{Config, Node, Row};
+use murmur::{Config, Node, Row};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -18,7 +18,7 @@ impl Cluster {
     }
     async fn configured(size: usize, tables: &str) -> Self {
         let guard = CLUSTER_TEST.lock().await;
-        let example = include_str!("../murmuration.example.toml");
+        let example = include_str!("../murmur.example.toml");
         let config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -710,8 +710,8 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
     let insert = "INSERT INTO account(name,value) VALUES(?,?)";
     let args = |value: &str| {
         [
-            murmuration::Value::Text("alice".into()),
-            murmuration::Value::Text(value.into()),
+            murmur::Value::Text("alice".into()),
+            murmur::Value::Text(value.into()),
         ]
     };
     let one = args("one");
@@ -730,8 +730,8 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         .execute_synced(
             "UPDATE account SET value=? WHERE name=?",
             &[
-                murmuration::Value::Text("new".into()),
-                murmuration::Value::Text("alice".into()),
+                murmur::Value::Text("new".into()),
+                murmur::Value::Text("alice".into()),
             ],
         )
         .await
@@ -790,7 +790,7 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
     c.nodes[1]
         .execute_synced(
             "DELETE FROM account WHERE name=?",
-            &[murmuration::Value::Text("alice".into())],
+            &[murmur::Value::Text("alice".into())],
         )
         .await
         .unwrap();
@@ -818,9 +818,9 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         c.dir.join("cli").display()
     )).unwrap();
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_murmuration"));
-        cmd.env("MURMURATION_CONFIG", &config)
-            .env("RUST_LOG", "murmuration=info")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_murmur"));
+        cmd.env("MURMUR_CONFIG", &config)
+            .env("RUST_LOG", "murmur=info")
             .env("TOKIO_WORKER_THREADS", "2");
         cmd
     };
@@ -905,7 +905,7 @@ async fn one_row_insert_has_small_raft_entry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_transaction_returns_each_result_and_rolls_back_on_error() {
-    use murmuration::Value::*;
+    use murmur::Value::*;
     let c = Cluster::start(3).await;
     let n = &c.nodes;
     n[0].execute_synced("CREATE TABLE item(id INTEGER PRIMARY KEY, amount REAL, label TEXT, payload BLOB, missing TEXT)", &[]).await.unwrap();
@@ -963,7 +963,7 @@ async fn typed_transaction_returns_each_result_and_rolls_back_on_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stray_sql_merges_pages_and_reports_a_missing_preferred_holder() {
-    use murmuration::{RowEventKind, Value};
+    use murmur::{RowEventKind, Value};
     let c = Cluster::configured(3, r#"[tables.inbox]
 type='stray'
 schema='CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY,to_node TEXT,rank INTEGER,pad TEXT); CREATE INDEX IF NOT EXISTS inbox_home ON inbox(to_node,rank DESC)'
@@ -1186,7 +1186,7 @@ async fn large_files_stream_to_reader_and_parity_holder() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn synced_events_follow_local_commit_and_report_lag() {
-    use murmuration::{RowEventKind, Value};
+    use murmur::{RowEventKind, Value};
     let c = Cluster::configured(3, "[tables.notes]\ntype='synced'").await;
     let mut subscriptions: Vec<_> = c.nodes.iter().map(|n| n.subscribe("notes")).collect();
     c.nodes[1].execute_synced("CREATE TABLE notes(id TEXT PRIMARY KEY, body BLOB); INSERT INTO notes VALUES('a',x'00ff')",&[]).await.unwrap();
@@ -1279,7 +1279,7 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
             .query_stray(
                 "media",
                 "id = ?",
-                &[murmuration::Value::Text(r.id.clone())],
+                &[murmur::Value::Text(r.id.clone())],
                 "id",
                 1,
             )
@@ -1326,8 +1326,8 @@ async fn preferred_copy_failure_does_not_hold_up_either_writer() {
                 "media",
                 "home=? AND id=?",
                 &[
-                    murmuration::Value::Text("peer-1".into()),
-                    murmuration::Value::Text(r.id.clone()),
+                    murmur::Value::Text("peer-1".into()),
+                    murmur::Value::Text(r.id.clone()),
                 ],
                 "id",
                 1,
@@ -1421,7 +1421,7 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
     let roster = reader.members();
     assert_eq!(roster.len(), 3);
     for (i, cfg) in c.cfg.iter().enumerate() {
-        assert!(roster.contains(&murmuration::Member {
+        assert!(roster.contains(&murmur::Member {
             id: c.nodes[i].id(),
             name: cfg.node.id.clone(),
             zone: cfg.node.zone.clone(),
@@ -1486,7 +1486,7 @@ async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follower_read_your_writes_immediately_after_synced_write() {
-    use murmuration::Value;
+    use murmur::Value;
     let c = Cluster::start(3).await;
     let n = &c.nodes;
     // Follower creates table and immediately reads it locally without any wait.
@@ -1573,7 +1573,7 @@ async fn cancelled_synced_write_preserves_concurrent_commits() {
                 follower
                     .execute_synced(
                         "INSERT INTO log_items VALUES(?, 'ok')",
-                        &[murmuration::Value::Integer(id)],
+                        &[murmur::Value::Integer(id)],
                     )
                     .await
             }
@@ -1594,7 +1594,7 @@ async fn cancelled_synced_write_preserves_concurrent_commits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pinned_empty_home_query_sends_zero_remote_rpcs() {
-    use murmuration::Value;
+    use murmur::Value;
     let c = Cluster::configured(
         4,
         r#"[tables.inbox]
@@ -1728,7 +1728,7 @@ min_nodes = 2"#,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
     let guard = CLUSTER_TEST.lock().await;
-    let example = include_str!("../murmuration.example.toml");
+    let example = include_str!("../murmur.example.toml");
     let config = Config::from_toml(&format!(
         "{example}\n[tables.inbox]\ntype='stray'\nschema='CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, to_node TEXT)'\n[tables.inbox.parity]\npreferred_nodes=['to_node']\nmin_nodes=2"
     ))
@@ -1851,7 +1851,7 @@ async fn bench_stray_group_commit() {
     let root = PathBuf::from("/home/christopher/.cache/murm-bench");
     std::fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     cfg.node.data_dir = dir.path().into();
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node = Node::from_listener(cfg, socket).await.unwrap();

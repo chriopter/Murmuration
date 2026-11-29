@@ -547,7 +547,7 @@ impl Node {
         for _ in 0..2 {
             let mut candidates = self.record_holders(&record);
             if candidates.contains(&self.id()) {
-                return self.first_copy(&record).await;
+                return self.first_copy(record).await;
             }
             candidates.retain(|id| !tried.contains(id));
             if candidates.is_empty() {
@@ -733,13 +733,13 @@ impl Node {
         }
         deps
     }
-    async fn first_copy(&self, record: &Record) -> Result<()> {
+    async fn first_copy(&self, record: Record) -> Result<()> {
         self.write_copy(record, true, None).await?.require_stored()
     }
 
     async fn write_copy(
         &self,
-        record: &Record,
+        record: Record,
         parity: bool,
         dependencies: Option<Vec<u64>>,
     ) -> Result<CopyAck> {
@@ -747,7 +747,7 @@ impl Node {
         self.0
             .writes
             .send(Write {
-                record: record.clone(),
+                record,
                 parity,
                 dependencies,
                 reply,
@@ -860,14 +860,17 @@ impl Node {
     async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
         let mut stored = false;
         let mut failure = None;
-        let results = join_all(dest.iter().map(async |&id| {
-            if id == self.id() {
-                self.merge(r).await
-            } else {
-                self.0.links.get(id)?.copy_record("merge", r).await
-            }
-        }))
-        .await;
+        let mut writes = Vec::with_capacity(dest.len());
+        for &id in dest {
+            writes.push(async move {
+                if id == self.id() {
+                    self.merge(r.clone()).await
+                } else {
+                    self.0.links.get(id)?.copy_record("merge", r).await
+                }
+            });
+        }
+        let results = join_all(writes).await;
         for (&id, result) in dest.iter().zip(results) {
             match result {
                 Ok(CopyAck::Stored) => stored = true,
@@ -916,20 +919,24 @@ impl Node {
         }
         Ok(())
     }
-    async fn merge(&self, r: &Record) -> Result<CopyAck> {
+    async fn merge(&self, record: Record) -> Result<CopyAck> {
         // If we are receiving a copy while not currently in our own view of holders
         // (asymmetric failure detection during handoff/repair), queue parity so we
         // either confirm the peer is down or hand it back and discard once converged.
-        let queue_parity = !self.record_holders(r).contains(&self.id());
-        let dependencies = self.repair_dependencies(r);
-        self.write_copy(r, queue_parity, Some(dependencies)).await
+        let queue_parity = !self.record_holders(&record).contains(&self.id());
+        let dependencies = self.repair_dependencies(&record);
+        self.write_copy(record, queue_parity, Some(dependencies))
+            .await
     }
-    async fn visit_peer(
+    async fn visit_peer<F>(
         &self,
         peer: u64,
         query: &crate::query::Query,
-        mut visit: impl AsyncFnMut(Vec<crate::query::Hit>) -> Result<()>,
-    ) -> Result<()> {
+        mut visit: impl FnMut(Vec<crate::query::Hit>) -> F + Send,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<()>> + Send,
+    {
         if peer == self.id() {
             let path = self.0.cfg.node.data_dir.join("stray.db");
             let query = query.clone();
@@ -1032,11 +1039,15 @@ impl Node {
         {
             let mut rows = Vec::new();
             match self
-                .visit_peer(*home, &query(limit), async |hits| {
-                    for hit in hits.into_iter().filter(|h| h.deleted.is_none()) {
-                        rows.push(unqualify_row(hit.row())?);
-                    }
-                    Ok(())
+                .visit_peer(*home, &query(limit), |hits| {
+                    let result = hits
+                        .into_iter()
+                        .filter(|h| h.deleted.is_none())
+                        .try_for_each(|hit| {
+                            rows.push(unqualify_row(hit.row())?);
+                            Ok(())
+                        });
+                    std::future::ready(result)
                 })
                 .await
             {
@@ -1099,24 +1110,28 @@ impl Node {
                 }
                 Ok((db, relation))
             });
-            let request = query(take);
-            let fetch = async |peer| {
-                let mut live_rows = 0;
-                let mut tombs = 0;
-                let result = self
-                    .visit_peer(peer, &request, async |hits| {
-                        let n = hits.iter().filter(|h| h.deleted.is_some()).count();
-                        tombs += n;
-                        live_rows += hits.len() - n;
-                        pages.send(hits).await.map_err(err)
-                    })
-                    .await;
-                (peer, result.map(|_| (live_rows, tombs)))
-            };
+            let request = &query(take);
+            let pages_tx = &pages;
+            let mut fetches = Vec::with_capacity(peers.len());
+            for &peer in &peers {
+                fetches.push(async move {
+                    let mut live_rows = 0;
+                    let mut tombs = 0;
+                    let result = self
+                        .visit_peer(peer, request, |hits| {
+                            let n = hits.iter().filter(|h| h.deleted.is_some()).count();
+                            tombs += n;
+                            live_rows += hits.len() - n;
+                            async move { pages_tx.send(hits).await.map_err(err) }
+                        })
+                        .await;
+                    (peer, result.map(|_| (live_rows, tombs)))
+                });
+            }
             let mut full = false;
             let mut saturated = Vec::new();
             let mut failed = Vec::new();
-            let replies = futures_util::stream::iter(peers.iter().copied().map(fetch))
+            let replies = futures_util::stream::iter(fetches)
                 .buffer_unordered(POINT_PROBES)
                 .collect::<Vec<_>>()
                 .await;
@@ -1337,14 +1352,13 @@ impl Node {
         let (peers, truncated) = self.point_peers(&key, hint_nodes);
         let mut unavailable = None;
         for hinted in [true, false] {
-            let mut reads = futures_util::stream::iter(
-                peers
-                    .iter()
-                    .copied()
-                    .filter(|p| hint_nodes.contains(p) == hinted)
-                    .map(|peer| self.lookup(peer, &key)),
-            )
-            .buffer_unordered(POINT_PROBES);
+            let probes: Vec<_> = peers
+                .iter()
+                .copied()
+                .filter(|p| hint_nodes.contains(p) == hinted)
+                .map(|peer| self.lookup(peer, &key))
+                .collect();
+            let mut reads = futures_util::stream::iter(probes).buffer_unordered(POINT_PROBES);
             while let Some(result) = reads.next().await {
                 match result {
                     Ok(Some(hit)) => return row(hit),
@@ -1399,7 +1413,8 @@ impl Node {
             let (peers, truncated) = self.point_peers(id, hint_nodes);
             let mut unavailable = None;
             for group in peers.chunks(POINT_PROBES) {
-                let replies = join_all(group.iter().map(|&peer| self.lookup(peer, id))).await;
+                let replies =
+                    join_all(group.iter().copied().map(|peer| self.lookup(peer, id))).await;
                 for (&peer, result) in group.iter().zip(replies) {
                     match result {
                         Ok(Some(r)) => copies.push((peer, r)),
@@ -1438,9 +1453,9 @@ impl Node {
                 .iter()
                 .any(|id| !dest.contains(id));
         if needs_parity {
-            self.first_copy(&tomb).await?;
+            self.first_copy(tomb).await?;
         } else if dest.contains(&self.id()) {
-            self.merge(&tomb).await?;
+            self.merge(tomb).await?;
         }
         Ok(())
     }
@@ -1619,9 +1634,10 @@ impl Node {
             .filter(|id| *id != self.id())
             .collect();
         join_all(
-            peers.iter().map(|id| async move {
-                self.0.links.get(*id)?.call::<_, ()>("leaving", &()).await
-            }),
+            peers
+                .iter()
+                .copied()
+                .map(|id| async move { self.0.links.get(id)?.call::<_, ()>("leaving", &()).await }),
         )
         .await;
         let mut slot = 0;
@@ -1738,9 +1754,9 @@ async fn refresh_roster(
             contacts.push(p);
         }
     }
-    let replies = join_all(contacts.iter().map(|p| async {
+    let replies = join_all(contacts.into_iter().map(|p| async move {
         timeout(Duration::from_secs(2), async {
-            Link::new(p, identity)?
+            Link::new(&p, identity)?
                 .call::<_, Option<(crate::synchronized::Roster, u64)>>("membership", &())
                 .await
         })
@@ -1976,7 +1992,7 @@ fn unqualify_row(mut row: Row) -> Result<Row> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_queued_write_does_not_submit_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     cfg.node.data_dir = dir.path().into();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     let node = Node::start(cfg).await.unwrap();

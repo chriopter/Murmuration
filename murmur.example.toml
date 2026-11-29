@@ -4,7 +4,7 @@
 id       = "fsn-1"                 # unique name in the mesh
 zone     = "eu"                    # where it stands
 listen   = "0.0.0.0:7400"          # address of the sync service
-data_dir = "/var/lib/murmuration"  # SQLite files and the Raft log
+data_dir = "/var/lib/murmur"  # SQLite files and the Raft log
 key      = "node.key"              # own key, created on first start
 
 [cluster]

@@ -110,7 +110,7 @@ impl Config {
 }
 #[test]
 fn loads_example() {
-    let c = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
+    let c = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     assert_eq!(c.node.zone, "eu");
     let Table::Stray {
         parity: Some(p), ..
@@ -128,7 +128,7 @@ fn share_alone_rounds_up_on_ten_members() {
 }
 #[test]
 fn rejects_invalid_parity() {
-    let example = include_str!("../murmuration.example.toml");
+    let example = include_str!("../murmur.example.toml");
     for field in [
         "min_nodes=0",
         "min_zones=-1",
@@ -152,7 +152,7 @@ fn rejects_invalid_parity() {
 
 #[test]
 fn rejects_obsolete_table_options() {
-    let example = include_str!("../murmuration.example.toml");
+    let example = include_str!("../murmur.example.toml");
     for rule in [
         "type='roaming'",
         "type='synchronized'",

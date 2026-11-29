@@ -1,4 +1,4 @@
-use murmuration::{Config, Node, Result};
+use murmur::{Config, Node, Result};
 use std::{env, os::unix::fs::PermissionsExt};
 use tokio::{
     fs,
@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let cfg = Config::from_toml(
         &fs::read_to_string(
-            env::var("MURMURATION_CONFIG").unwrap_or_else(|_| "murmuration.toml".into()),
+            env::var("MURMUR_CONFIG").unwrap_or_else(|_| "murmur.toml".into()),
         )
         .await?,
     )?;

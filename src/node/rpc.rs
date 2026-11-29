@@ -111,9 +111,9 @@ impl Mesh for Node {
         record.digest = Some(digest.finish().as_ref().to_vec());
         record.path = Some(tmp.to_path_buf());
         let data = match header.method.as_str() {
-            "merge" => crate::codec::to_vec(&self.merge(&record).await.map_err(io_to_status)?),
+            "merge" => crate::codec::to_vec(&self.merge(record).await.map_err(io_to_status)?),
             "handoff" | "first_copy" => {
-                crate::codec::to_vec(&self.first_copy(&record).await.map_err(io_to_status)?)
+                crate::codec::to_vec(&self.first_copy(record).await.map_err(io_to_status)?)
             }
             _ => return Err(invalid("unknown upload")),
         }
@@ -291,13 +291,13 @@ impl Node {
             "prevote" => reply!(raft.pre_vote(arg!()).await.map_err(err)?),
             "transfer" => reply!(raft.handle_transfer_leader(arg!()).await.map_err(err)?),
             "invite" => reply!(self.issue_invite().await?),
-            "handoff" | "first_copy" => reply!(self.first_copy(&arg!()).await?),
+            "handoff" | "first_copy" => reply!(self.first_copy(arg!()).await?),
             "write" => reply!(self.write_sql(arg!()).await?),
             "remove" => {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
             }
-            "merge" => reply!(self.merge(&arg!()).await?),
+            "merge" => reply!(self.merge(arg!()).await?),
             "stray_address" => {
                 let id: String = arg!();
                 reply!(self.with_target(move |t| t.find_addr(&id)).await?)
