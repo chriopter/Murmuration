@@ -36,25 +36,16 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ## Setup
 
-Every node runs the same `murmuration` binary with its own `murmuration.toml` (or the file in `MURMURATION_CONFIG`).
-
 ```sh
 cargo install --git https://github.com/chriopter/Murmuration
-
-# first node: starts the mesh and becomes the leader
-murmuration start
-
-# on any running node: a one-time token for the next one
-murmuration invite
-
-# on the new node: joins with the token; the leader signs its key, it catches up on its own
-murmuration join <token>
-
-# later restarts
-murmuration start
+murmuration start           # first node, becomes leader
+murmuration invite          # any node: token for the next one
+murmuration join <token>    # new node joins and catches up
+murmuration leave           # before an update; then start again
+murmuration remove <id>     # retire a node
 ```
 
-Update a node: `murmuration leave` hands over its work, then update and `start` again. Retire one for good: `murmuration remove <id>`.
+Config: `murmuration.toml` next to it, or the file in `MURMURATION_CONFIG`.
 
 ## Examples
 
