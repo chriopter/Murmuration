@@ -59,18 +59,18 @@ Update a node: `murmuration leave` hands over its work, then update and `start` 
 ## Examples
 
 <table>
-<tr><td>👤&nbsp;<b>User creation</b></td><td>Unique names: written through the leader.</td><td><pre>[tables.account]
+<tr><td>👤&nbsp;<b>User creation</b><br>Unique names: written through the leader.</td><td><pre>[tables.account]
 type = &quot;synchronized&quot;</pre></td></tr>
-<tr><td>✉️&nbsp;<b>Messages</b></td><td>Stored on the sender's and recipient's nodes; survives losing 30% of nodes, at least 2. Later copied to all.</td><td><pre>[tables.message]
+<tr><td>✉️&nbsp;<b>Messages</b><br>Stored on the sender's and recipient's nodes; survives losing 30% of nodes, at least 2. Later copied to all.</td><td><pre>[tables.message]
 type     = &quot;roaming&quot;
 store_on = [&quot;from_node&quot;, &quot;to_node&quot;]
 parity   = { share = &quot;30%&quot;, min = 2 }
 eventually = &quot;all&quot;</pre></td></tr>
-<tr><td>📎&nbsp;<b>Attachments</b></td><td>Large files on two fixed storage nodes, never everywhere.</td><td><pre>[tables.attachment]
+<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two fixed storage nodes, never everywhere.</td><td><pre>[tables.attachment]
 type     = &quot;roaming&quot;
 store_on = [&quot;fsn-1&quot;, &quot;hel-1&quot;]
 parity   = 1</pre></td></tr>
-<tr><td>📊&nbsp;<b>Statistics</b></td><td>Stay on their node.</td><td><pre>[tables.stat]
+<tr><td>📊&nbsp;<b>Statistics</b><br>Stay on their node.</td><td><pre>[tables.stat]
 type = &quot;local&quot;</pre></td></tr>
 </table>
 
