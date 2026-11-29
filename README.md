@@ -1,84 +1,74 @@
 # Murmuration
 
-One SQLite database, shared by a small group of servers (up to about 100).
-Every table has a type. The type decides who writes a row and which servers keep a copy.
-Reads are always answered from the local copy.
+**Distributed SQLite for a small mesh of servers**
 
-## Terms
+Every server runs a node. The nodes mesh through a built-in sync service and share one database.
+Each table says how its rows spread: unique through one leader, copied to every node, or written
+to only a few nodes, so storage does not have to grow on every server. Reads stay local and plain SQL.
 
-| Term   | Meaning |
-|--------|---------|
-| Node   | One server in the group. Every node knows every other node. |
-| Leader | The one node that orders coordinated writes. If it stops or is updated, the others elect a new one. |
-| Holder | A node that keeps a copy of a partitioned row. Any node can compute the holders from the row's key. |
+- 👑 **Coordinated:** unique data such as user names; one leader orders the writes and hands over on failure or update
+- 🌐 **Global:** copied to every node, the newest write wins
+- 🧩 **Partitioned:** only n+1 nodes keep a row, yet every node finds it; for messages, keys and files
+- 🏠 **Local:** stays on its node
+- 🔐 **Sync service:** mutual TLS between nodes with their own keys, no certificate authority; add a node with `invite` → `join`
+- ⚙️ **One config file:** each table and its type in [murmuration.example.toml](murmuration.example.toml)
 
 ## Types
 
-| Type | Writes | Copies | Example | Built on |
-|------|--------|--------|---------|----------|
-| `coordinated` | any node, forwarded to the leader | all nodes | user names | ★ [openraft](https://github.com/databendlabs/openraft) |
-| `global` (replicated) | any node | all nodes | profiles | ★ [Corrosion](https://github.com/superfly/corrosion) |
-| `partitioned` (replicated) | any node | 2 nodes, a share of nodes, or named nodes | messages | own code |
-| `local` | this node | none | statistics | ★ [rusqlite](https://github.com/rusqlite/rusqlite) |
+<img src="docs/types.svg" width="100%" alt="The four table types: coordinated writes via the leader, replicated global to all nodes, replicated partitioned to 2 holders, local stays on the node">
 
-★ (in the layer diagram `*`) = existing, maintained Rust library.
+- **`coordinated`**
+  - Writes: any node; the sync service forwards the write to the leader
+  - Copies: all nodes
+  - Two writes at once: the first wins, the second is rejected
+  - Example: user names · built on ★ [openraft](https://github.com/databendlabs/openraft)
+- **`global`** (replicated)
+  - Writes: any node
+  - Copies: all nodes
+  - Two writes at once: the newest wins
+  - Fast mode: confirmed as soon as 2 holders have the row, then copied to all in the background
+  - Example: profiles · built on ★ [Corrosion](https://github.com/superfly/corrosion)
+- **`partitioned`** (replicated)
+  - Writes: any node
+  - Copies: n+1 holders (at least 2) chosen by hash(key), or named nodes
+  - Rows are only added or removed, never changed, so there are no conflicts
+  - `take` hands a row out exactly once; `consume` removes it on every holder
+  - If a holder stops, the remaining holder copies its rows to the next one
+  - Example: messages · built on own code
+- **`local`**
+  - Writes: this node · Copies: none
+  - Example: statistics · built on ★ [rusqlite](https://github.com/rusqlite/rusqlite)
 
-![The four table types: coordinated writes via the leader, replicated global to all nodes, replicated partitioned to 2 holders, local stays on the node](docs/types.svg)
+★ = existing, maintained Rust library.
 
-- **coordinated:** two writes at once: the first wins, the second is rejected. Use it for anything that must be unique.
-- **global:** the newest write wins.
-- **partitioned:** rows are only added or removed, never changed, so there are no conflicts.
-  `take` hands a row out exactly once (one-time keys). `consume` removes a row on every holder.
-  If a holder stops, the remaining holder copies its rows to the next one.
-- **Fast mode:** a global write can start as a partitioned one. It is confirmed as soon as 2 holders have it,
-  then copied to all other nodes in the background.
+<details>
+<summary>Terms</summary>
+
+- **Node:** one server in the mesh. Every node knows every other node.
+- **Leader:** the one node that orders coordinated writes. If it stops or is updated, the others elect a new one.
+- **Holder:** a node that keeps a copy of a partitioned row. Any node can compute the holders from the row's key.
+
+</details>
 
 ## Layers
 
-```
-┌────────────────────────────────────────────────┐
-│ Application    reads and writes with SQL       │
-└────────────────────────┬───────────────────────┘
-┌────────────────────────┴───────────────────────┐
-│ Murmuration    sends each write by table type  │
-│                                                │
-│   coordinated  * openraft                      │
-│   global       * Corrosion                     │
-│   partitioned    own code                      │
-│   local        * rusqlite                      │
-└────────────────────────┬───────────────────────┘
-┌────────────────────────┴───────────────────────┐   mutual TLS   ┌──────────────┐
-│ Sync service   * rustls  * tokio  * tonic      │<──────────────>│ Sync service │
-└────────────────────────┬───────────────────────┘                │  next node   │
-┌────────────────────────┴───────────────────────┐                └──────────────┘
-│ SQLite         one file per type  * rusqlite   │
-└────────────────────────────────────────────────┘
-```
+<img src="docs/layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
-## Security
-
-- Every node has its own key pair. There is no certificate authority.
-- Nodes talk only over mutual TLS. A node accepts a connection only from a key in the member list.
-- Adding a node: run `murmuration invite` on the leader, then `murmuration join <token>` on the new node.
-  The leader signs the new node's key into the member list.
-- Removing a node: `murmuration remove <id>`. Updating a node: `murmuration leave`, which hands over
-  leadership first.
+Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [Corrosion](https://github.com/superfly/corrosion), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic).
 
 ## Configuration
 
-One file per node. Only `[node]` differs between nodes. Each table is listed with its type;
-a table that is not listed is local.
-The full example is [murmuration.example.toml](murmuration.example.toml):
+One file per node; only `[node]` differs between nodes. Every option once, in [murmuration.example.toml](murmuration.example.toml):
 
 ```toml
 [node]
-id       = "fsn-1"
-listen   = "0.0.0.0:7400"
-data_dir = "/var/lib/murmuration"
-key      = "node.key"
+id       = "fsn-1"                # unique name of this node
+listen   = "0.0.0.0:7400"         # sync service, mutual TLS
+data_dir = "/var/lib/murmuration" # one SQLite file per type
+key      = "node.key"             # created on first start
 
 [cluster]
-voters = 5
+voters = 5                        # coordinated: at most 5 nodes vote, chosen by latency
 seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
 
 [tables.account]
@@ -86,36 +76,43 @@ type = "coordinated"
 
 [tables.profile]
 type = "global"
-fast = true
+fast = true                       # confirmed after 2 copies, then sent to all
 
 [tables.message]
 type   = "partitioned"
-key    = "recipient"
-copies = 2
-
-[tables.prekey]
-type   = "partitioned"
-key    = "device_id"
-copies = 2
-take   = true
-
-[tables.attachment]
-type   = "partitioned"
-key    = "id"
-copies = "30%"
-files  = true
-
-[tables.audit]
-type    = "partitioned"
-key     = "id"
-holders = ["fsn-1", "hel-1"]
+key    = "recipient"              # holders = hash(recipient)
+copies = 2                        # n+1: survives 1 lost node (minimum)
+take   = true                     # a row is handed out once
+files  = true                     # a file follows each row
+# holders = ["fsn-1", "hel-1"]    # instead of key and copies: named nodes
 
 [tables.stat]
-type = "local"
+type = "local"                    # also the default for tables not listed
 ```
 
-## Limits
+## Under the hood
 
-- Built for up to about 100 nodes; every node keeps a link to every other node.
-- All coordinated writes pass through one leader. That is as fast as a single server, not faster.
-- Global tables use Corrosion, which runs as its own process next to each node.
+<details>
+<summary><b>Security</b></summary>
+
+#### Who may connect
+
+- **Own key per node:** every node creates its key pair on first start. There is no certificate authority.
+- **Mutual TLS only:** a node accepts a connection only from a key in the member list.
+
+#### Membership
+
+- **Add:** `murmuration invite` on the leader, then `murmuration join <token>` on the new node. The leader signs the new key into the member list.
+- **Remove:** `murmuration remove <id>`.
+- **Update:** `murmuration leave` hands over leadership first, so writes continue.
+
+</details>
+
+<details>
+<summary><b>Limits</b></summary>
+
+- **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
+- **Coordinated writes:** all pass through one leader, as fast as a single server, not faster.
+- **Global tables:** Corrosion runs as its own process next to each node.
+
+</details>
