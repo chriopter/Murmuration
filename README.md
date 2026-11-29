@@ -27,95 +27,60 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 ## Layers
 
-<img src="docs/node-layers.svg" width="820" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
+<img src="docs/layers.svg" width="820" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
 ## Configuration
 
-One file per node; only `[node]` differs between nodes. The full file is [murmuration.example.toml](murmuration.example.toml).
+One file per node; only `[node]` differs between nodes.
 
-- 🖥️ **Node:** this server
-  - `id`: unique name in the mesh
-  - `listen`: address of the sync service
-  - `data_dir`: one SQLite file per table type
-  - `key`: own key, created on first start
+| | Option | Meaning |
+|---|---|---|
+| 🖥️ **Node** | `id` | unique name in the mesh |
+|  | `listen` | address of the sync service |
+|  | `data_dir` | one SQLite file per table type |
+|  | `key` | own key, created on first start |
+| 🗳️ **Cluster** | `voters` | how many of the closest nodes elect the leader |
+|  | `seeds` | nodes to contact at start |
+| 👑 **Synchronized** | `type` | unique or changed rows, every write through the leader |
+| 🕊️ **Roaming** | `key` | column that picks the mailbox nodes |
+|  | `parity` | extra copies: 1 survives a lost node, `"all"` = every node |
+|  | `holders` | fixed nodes instead of key and parity |
+| 🏠 **Local** | `type` | stays on this node; the default |
 
-  <details>
-  <summary>Example</summary>
+<details>
+<summary>Full example: <code>murmuration.example.toml</code></summary>
 
-  ```toml
-  [node]
-  id       = "fsn-1"                # this node's name, unique in the mesh
-  listen   = "0.0.0.0:7400"         # address of the sync service
-  data_dir = "/var/lib/murmuration" # one SQLite file per table type
-  key      = "node.key"             # this node's key, created on first start
-  ```
+```toml
+[node]
+id       = "fsn-1"                # this node's name, unique in the mesh
+listen   = "0.0.0.0:7400"         # address of the sync service
+data_dir = "/var/lib/murmuration" # one SQLite file per table type
+key      = "node.key"             # this node's key, created on first start
 
-  </details>
+[cluster]
+voters = 5                        # nodes that elect the leader, the closest ones
+seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
 
-- 🗳️ **Cluster:** the mesh
-  - `voters`: how many of the closest nodes elect the leader
-  - `seeds`: nodes to contact at start
+[tables.account]
+type = "synchronized"             # unique rows: through the leader
 
-  <details>
-  <summary>Example</summary>
+[tables.profile]
+type = "synchronized"             # changed rows: through the leader
 
-  ```toml
-  [cluster]
-  voters = 5                        # nodes that elect the leader, the closest ones
-  seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
-  ```
+[tables.message]
+type   = "roaming"                # not synchronized: no leader, never changed
+key    = "recipient"              # column that picks the holders (the mailbox nodes)
+parity = 1                        # extra copies, like RAID: 1 survives one lost node
+# parity  = "all"                 # instead: a copy on every node
+# holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
 
-  </details>
+[tables.stat]
+type = "local"                    # stays on this node; default for tables not listed
+```
 
-- 👑 **Synchronized table:** unique or changed rows, e.g. accounts and profiles
-  - `type = "synchronized"`: every write goes through the leader
-
-  <details>
-  <summary>Example</summary>
-
-  ```toml
-  [tables.account]
-  type = "synchronized"             # unique rows: through the leader
-
-  [tables.profile]
-  type = "synchronized"             # changed rows: through the leader
-  ```
-
-  </details>
-
-- 🕊️ **Roaming table:** records with their own id, e.g. messages and their files
-  - `key`: column that picks the mailbox nodes
-  - `parity`: extra copies; 1 survives a lost node, `"all"` puts one on every node
-  - `holders`: fixed nodes, instead of key and parity
-
-  <details>
-  <summary>Example</summary>
-
-  ```toml
-  [tables.message]
-  type   = "roaming"                # not synchronized: no leader, never changed
-  key    = "recipient"              # column that picks the holders (the mailbox nodes)
-  parity = 1                        # extra copies, like RAID: 1 survives one lost node
-  # parity  = "all"                 # instead: a copy on every node
-  # holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
-  ```
-
-  </details>
-
-- 🏠 **Local table:** stays on this node
-  - `type = "local"`: also the default for tables not listed
-
-  <details>
-  <summary>Example</summary>
-
-  ```toml
-  [tables.stat]
-  type = "local"                    # stays on this node; default for tables not listed
-  ```
-
-  </details>
+</details>
 
 ## Under the hood
 
