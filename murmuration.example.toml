@@ -1,38 +1,35 @@
 [node]
 id       = "fsn-1"                # unique name in the mesh
+zone     = "eu"                   # where it stands
 listen   = "0.0.0.0:7400"         # address of the sync service
 data_dir = "/var/lib/murmuration" # one SQLite file per table type
 key      = "node.key"             # own key, created on first start
 
 [cluster]
 voters = 5                        # the closest nodes elect the leader
-seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
 
 [tables.account]
-type = "synchronized"             # unique or changed rows: through the leader
+type = "synced"                   # through the leader, on every node
 
 [tables.message]
-type   = "roaming"                # records with their own id, no leader
-store_on = ["from_node", "to_node"]  # columns naming the nodes it is stored on
-parity   = { share = "30%", min = 2 }  # survives losing 30% of the nodes, at least 2
-eventually = "all"                # later, in the background; not counted in parity
+type = "roaming"                  # straight to a few nodes, no leader
+
+[tables.message.parity]
+min_nodes       = 3                          # at least 3 copies
+min_zones       = 2                          # in at least 2 zones
+share           = 0.3                        # or 30% of all nodes, the larger wins
+preferred_nodes = ["from_node", "to_node"]   # columns holding node names
+eventually_all  = true                       # later every node, not counted
 
 [tables.attachment]
-type   = "roaming"
-store_on = "to_node"
-parity   = 1                      # survives one lost node; large files: two nodes only, never spread
-
-[tables.prekey]
 type = "roaming"
-store_on = "owner_node"           # DELETE ... RETURNING hands a key out once
+
+[tables.attachment.parity]
+preferred_nodes = ["fsn-1", "hel-1"]         # exactly these two
 
 [tables.announcement]
-type   = "roaming"
-parity   = "all"                  # a copy on every node at once
-
-[tables.audit]
-type     = "roaming"
-store_on = ["fsn-1", "hel-1"]     # fixed nodes, by name
+type = "roaming"                  # no parity block: every node
 
 [tables.stat]
-type = "local"                    # stays on this node; default for tables not listed
+type = "local"                    # this node only; the default

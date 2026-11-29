@@ -11,17 +11,17 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 > - Two hubs hold them, so losing one loses nothing.
 > - Bob travels to Tokyo and connects to the Asia hub. It finds the message on the US hub and fetches it.
 
-- 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
-- 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few mailbox nodes or to all, no leader needed, and any node finds them
+- 👑 **Synced:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
+- 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few nodes, chosen by a parity rule, and any node finds them
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; files follow their row
 - ➕ **Add a node:** `invite`, then `join` on the new one; the leader signs its key and it catches up on its own
-- 🩹 **Self-healing:** if a node fails, its rows are copied to the next holder and a new leader takes over; a returning node catches up; `leave` hands over first, for updates
+- 🩹 **Self-healing:** if a node fails, its rows are copied to the next node and a new leader takes over; a returning node catches up; `leave` hands over first, for updates
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## How it works
 
-<img src="docs/murmuration.svg" width="900" alt="One node: the application on top of Murmuration with its three table types (synchronized via the leader, roaming straight to n+1 nodes, local), the sync service with mutual TLS to the next node, and SQLite">
+<img src="docs/overview.svg" width="900" alt="One node: the application on top of Murmuration with its three table types (synced via the leader, roaming straight to a few nodes, local), the sync service with mutual TLS to the next node, and SQLite">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ [rusqlite](https://github.com/rusqlite/rusqlite) (storage), ★ [rustls](https://github.com/rustls/rustls) (mutual TLS), ★ [tokio](https://github.com/tokio-rs/tokio) (async runtime) and ★ [tonic](https://github.com/hyperium/tonic) (node messages) (★ = existing, maintained Rust library).
 
@@ -29,8 +29,9 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 <summary>Terms</summary>
 
 - **Node:** one server in the mesh. Every node knows every other node.
-- **Leader:** the one node that orders synchronized writes. If it stops or is updated, the others elect a new one.
-- **Home:** a node named in a roaming row's `store_on` column; **spares** are added on other nodes only when the homes alone do not reach the parity.
+- **Leader:** the one node that orders synced writes. If it stops or is updated, the others elect a new one.
+- **Parity:** the rule for where a roaming row is copied: how many nodes, how many zones, which nodes first.
+- **Zone:** where a node stands, e.g. `eu`; set per node.
 
 </details>
 
@@ -51,16 +52,21 @@ Config: `murmuration.toml` next to it, or the file in `MURMURATION_CONFIG`.
 
 <table>
 <tr><td>👤&nbsp;<b>User creation</b><br>Unique names: written through the leader.</td><td><pre>[tables.account]
-type = &quot;synchronized&quot;</pre></td></tr>
-<tr><td>✉️&nbsp;<b>Messages</b><br>Stored on the sender's and recipient's nodes, so each reads it nearby. 30% of nodes may fail, at least 2. Later copied to all.</td><td><pre>[tables.message]
-type     = &quot;roaming&quot;
-store_on = [&quot;from_node&quot;, &quot;to_node&quot;]
-parity   = { share = &quot;30%&quot;, min = 2 }
-eventually = &quot;all&quot;</pre></td></tr>
-<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two storage nodes; one may fail.</td><td><pre>[tables.attachment]
-type     = &quot;roaming&quot;
-store_on = [&quot;fsn-1&quot;, &quot;hel-1&quot;]
-parity   = 1</pre></td></tr>
+type = &quot;synced&quot;</pre></td></tr>
+<tr><td>✉️&nbsp;<b>Messages</b><br>On the sender's and recipient's nodes first, so each reads it nearby; at least 3 copies in 2 zones, or 30% of nodes; later on all.</td><td><pre>[tables.message]
+type = &quot;roaming&quot;
+
+[tables.message.parity]
+min_nodes       = 3
+min_zones       = 2
+share           = 0.3
+preferred_nodes = [&quot;from_node&quot;, &quot;to_node&quot;]
+eventually_all  = true</pre></td></tr>
+<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on exactly two storage nodes.</td><td><pre>[tables.attachment]
+type = &quot;roaming&quot;
+
+[tables.attachment.parity]
+preferred_nodes = [&quot;fsn-1&quot;, &quot;hel-1&quot;]</pre></td></tr>
 <tr><td>📊&nbsp;<b>Statistics</b><br>Stay on their node.</td><td><pre>[tables.stat]
 type = &quot;local&quot;</pre></td></tr>
 </table>
@@ -72,15 +78,18 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 | Section | Option | Meaning |
 |---|---|---|
 | `[node]` | `id` | unique name in the mesh |
+|  | `zone` | where the node stands, e.g. `eu` |
 |  | `listen` | address of the sync service |
 |  | `data_dir` | one SQLite file per table type |
 |  | `key` | own key, created on first start |
 | `[cluster]` | `voters` | how many of the closest nodes elect the leader |
 |  | `seeds` | nodes to contact at start |
-| `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
-| roaming only | `store_on` | where the row is stored: node names (`["fsn-1", "hel-1"]`) or columns that hold node names (`["from_node", "to_node"]`) |
-|  | `parity` | how many nodes may fail, like RAID: `"all"` (the default), a number (`1`, `2`, `3`) or a share with a floor (`{ share = "30%", min = 2 }`); the `store_on` nodes count, spares are added only if they are not enough |
-|  | `eventually` | `"all"`: later, in the background, every node gets a copy; does not count toward parity |
+| `[tables.NAME]` | `type` | `synced`, `roaming` or `local` (default) |
+| `[tables.NAME.parity]`<br>roaming only; without it every node has a copy | `min_nodes` | at least this many nodes have a copy (default: the number of `preferred_nodes`) |
+|  | `min_zones` | spread over at least this many zones |
+|  | `share` | or this share of all nodes, e.g. `0.3`; the larger count wins |
+|  | `preferred_nodes` | copies go here first: node names (`["fsn-1"]`) or columns holding node names (`["from_node", "to_node"]`); default: the nearest nodes |
+|  | `eventually_all` | `true`: later, in the background, every node gets a copy; not counted in the parity |
 
 ## Under the hood
 
@@ -104,7 +113,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 <summary><b>Limits</b></summary>
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
-- **Synchronized writes:** all pass through one leader, as fast as a single server, not faster.
-- **Roaming rows are never changed:** a row that changes belongs in a synchronized table.
+- **Synced writes:** all pass through one leader, as fast as a single server, not faster.
+- **Roaming rows are never changed:** a row that changes belongs in a synced table.
 
 </details>
