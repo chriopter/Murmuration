@@ -34,6 +34,28 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 </details>
 
+## Setup
+
+Every node runs the same `murmuration` binary with its own `murmuration.toml` (or the file in `MURMURATION_CONFIG`).
+
+```sh
+cargo install --git https://github.com/chriopter/Murmuration
+
+# first node: starts the mesh and becomes the leader
+murmuration start
+
+# on any running node: a one-time token for the next one
+murmuration invite
+
+# on the new node: joins with the token; the leader signs its key, it catches up on its own
+murmuration join <token>
+
+# later restarts
+murmuration start
+```
+
+Update a node: `murmuration leave` hands over its work, then update and `start` again. Retire one for good: `murmuration remove <id>`.
+
 ## Examples
 
 <table>
@@ -75,7 +97,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 |  | `seeds` | nodes to contact at start |
 | `[tables.NAME]` | `type` | `synchronized`, `roaming` or `local` (default) |
 | roaming only | `store_on` | where the row is stored: node names (`["fsn-1", "hel-1"]`) or columns that hold node names (`["originating_node", "receiver_home_node"]`) |
-|  | `parity` | how many lost nodes a row survives, like RAID: a number (`1`), a share of the mesh (`"30%"`) `{ share = "30%", min = 2 }` or `"all"`; the `store_on` nodes count, spares are added only if they are not enough |
+|  | `parity` | how many lost nodes a row survives, like RAID: a number (`1`), a share of the mesh (`"30%"`) `{ share = "30%", min = 2 }` or `"all"` (the default); the `store_on` nodes count, spares are added only if they are not enough |
 |  | `spread` | `"all"`: later, in the background, every node |
 
 ## Under the hood
