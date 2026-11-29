@@ -112,7 +112,7 @@ def main():
     start, end = "<!-- loc -->", "<!-- /loc -->"
     if start not in text or end not in text:
         raise SystemExit("README.md has no <!-- loc --> … <!-- /loc --> block")
-    block = f"{start}\n![Lines of code: per day, by part and by app](dev/loc-chart.png)\n{end}"
+    block = f"{start}\n![Lines of code: per commit and by part](dev/loc-chart.png)\n{end}"
     before, rest = text.split(start, 1)
     after = rest.split(end, 1)[1]
     readme.write_text(before + block + after)

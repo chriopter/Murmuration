@@ -167,7 +167,7 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 <summary><b>Lines of code</b></summary>
 
 <!-- loc -->
-![Lines of code: per day, by part and by app](dev/loc-chart.png)
+![Lines of code: per commit and by part](dev/loc-chart.png)
 <!-- /loc -->
 
 Redraw: `python3 -I dev/loc-chart.py`
