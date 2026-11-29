@@ -66,7 +66,7 @@ type     = &quot;roaming&quot;
 store_on = [&quot;from_node&quot;, &quot;to_node&quot;]
 parity   = { share = &quot;30%&quot;, min = 2 }
 eventually = &quot;all&quot;</pre></td></tr>
-<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two fixed storage nodes, never everywhere.</td><td><pre>[tables.attachment]
+<tr><td>📎&nbsp;<b>Attachments</b><br>Large files on two fixed storage nodes: either one may fail (parity 1), and they are never copied everywhere.</td><td><pre>[tables.attachment]
 type     = &quot;roaming&quot;
 store_on = [&quot;fsn-1&quot;, &quot;hel-1&quot;]
 parity   = 1</pre></td></tr>
