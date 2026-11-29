@@ -1,6 +1,6 @@
 # Murmuration
 
-**Distributed SQLite for a small mesh of servers**
+**Distributed SQLite for a small mesh of servers, with its own sync service, files included**
 
 Every server runs a node. The nodes mesh through a built-in sync service and share one database.
 Each table says how its rows spread: changed through one leader, or written straight to a few nodes,
