@@ -52,7 +52,7 @@ Config: `murmuration.toml` next to it, or the file in `MURMURATION_CONFIG`.
 <table>
 <tr><td>👤&nbsp;<b>User creation</b><br>Unique names: written through the leader.</td><td><pre>[tables.account]
 type = &quot;synchronized&quot;</pre></td></tr>
-<tr><td>✉️&nbsp;<b>Messages</b><br>Stored on the sender's and recipient's nodes; survives losing 30% of nodes, at least 2. Later copied to all.</td><td><pre>[tables.message]
+<tr><td>✉️&nbsp;<b>Messages</b><br>Stored on the sender's and recipient's nodes, so each reads it nearby. 30% of nodes may fail, at least 2. Later copied to all.</td><td><pre>[tables.message]
 type     = &quot;roaming&quot;
 store_on = [&quot;from_node&quot;, &quot;to_node&quot;]
 parity   = { share = &quot;30%&quot;, min = 2 }
