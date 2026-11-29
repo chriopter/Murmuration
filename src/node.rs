@@ -418,7 +418,7 @@ impl Node {
     pub fn placement_for_row(&self, addr: &str, aliases: &[String], id: &str) -> Vec<u64> {
         self.placement_on(
             addr,
-            aliases,
+            Some(aliases),
             id,
             self.live_members(),
             &self.0.links.store.roster(),
@@ -427,12 +427,12 @@ impl Node {
     fn ideal_holders(&self, r: &Record) -> Vec<u64> {
         let roster = self.0.links.store.roster();
         let all = roster.peers.keys().copied().collect();
-        self.placement_on(&r.addr, &r.aliases, r.id(), all, &roster)
+        self.placement_on(&r.addr, r.node_aliases(), r.id(), all, &roster)
     }
     fn placement_on(
         &self,
         addr: &str,
-        aliases: &[String],
+        aliases: Option<&[String]>,
         id: &str,
         live: Vec<u64>,
         roster: &Roster,
@@ -445,23 +445,24 @@ impl Node {
         };
         let Some(rule) = parity else { return live };
         let peers = &roster.peers;
-        let homes: Vec<_> = std::iter::once(value)
-            .chain(
-                aliases
-                    .iter()
-                    .filter_map(|a| a.split_once('\0').map(|(_, v)| v)),
-            )
-            .filter(|_| rule.preferred_nodes.is_some())
-            .map(|name| peers.values().find(|p| p.name == name).map(|p| p.id))
-            .collect();
-        let required = rule.required_copies(peers.len(), homes.len());
-        let zones = rule.min_zones.map_or(1, |n| n.get());
+        let homes = aliases
+            .into_iter()
+            .flat_map(|aliases| {
+                std::iter::once(value).chain(
+                    aliases
+                        .iter()
+                        .filter_map(|a| a.split_once('\0').map(|(_, v)| v)),
+                )
+            })
+            .filter_map(|name| peers.values().find(|p| p.name == name).map(|p| p.id));
+        let required = rule.required_copies(peers.len(), aliases.map_or(0, |a| a.len() + 1));
+        let zones = rule.zones.map_or(1, |n| n.get());
         let zone = |id| peers.get(&id).map_or("", |p| p.zone.as_str());
         let mut covered = BTreeSet::new();
         let mut dest = Vec::new();
         let mut candidates = live;
         // Preferred homes have a fixed order. Hash only when a spare is needed.
-        for home in homes.into_iter().flatten() {
+        for home in homes {
             if let Some(i) = candidates.iter().position(|&p| p == home) {
                 candidates.swap_remove(i);
                 dest.push(home);
@@ -493,8 +494,10 @@ impl Node {
         }
         dest
     }
-    pub async fn put_stray(&self, table: &str, row: Row) -> Result<()> {
-        self.put_stray_source(table, row, None).await
+    /// Store an immutable row. With parity configured, prefer the named nodes
+    /// before filling the remaining copies by row ID. Pass an empty slice for hash placement.
+    pub async fn put_stray(&self, table: &str, row: Row, nodes: &[&str]) -> Result<()> {
+        self.put_stray_source(table, row, nodes, None).await
     }
     async fn incoming_file(&self) -> Result<(tempfile::TempPath, tokio::fs::File)> {
         let dir = self.0.cfg.node.data_dir.join("blobs");
@@ -508,11 +511,13 @@ impl Node {
         .await
         .map_err(err)?
     }
+    /// Store a streamed file with the same placement rules as [Self::put_stray].
     pub async fn put_stray_reader(
         &self,
         table: &str,
         row: Row,
         mut reader: impl tokio::io::AsyncRead + Unpin,
+        nodes: &[&str],
     ) -> Result<()> {
         let (tmp, mut file) = self.incoming_file().await?;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -530,65 +535,35 @@ impl Node {
         self.put_stray_source(
             table,
             row,
+            nodes,
             Some((tmp.to_path_buf(), digest.finish().as_ref().to_vec())),
         )
         .await
-    }
-    fn addresses(
-        &self,
-        table: &str,
-        id: &str,
-        values: Option<&serde_json::Value>,
-    ) -> Result<Option<(String, Vec<String>)>> {
-        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
-            return Err(err("expected stray table"));
-        };
-        let mut addresses = Vec::new();
-        if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
-            let roster = self.0.links.store.roster();
-
-            for column in entries {
-                let field = values.and_then(|v| v.get(column));
-                let fixed = roster.peers.values().any(|p| p.name == *column);
-                let value = if fixed {
-                    if column == "id" || field.is_some() {
-                        return Err(err(format!(
-                            "ambiguous preferred_nodes entry {column}: both member and column"
-                        )));
-                    }
-                    column
-                } else if column == "id" {
-                    id
-                } else {
-                    if values.is_none() {
-                        return Ok(None);
-                    }
-                    field.and_then(|v| v.as_str()).ok_or_else(|| {
-                        err(format!("missing string preferred_nodes column {column}"))
-                    })?
-                };
-                addresses.push(format!("{table}\0{value}"));
-            }
-        } else {
-            addresses.push(format!("{table}\0{}", id));
-        }
-        let addr = addresses.remove(0);
-        addresses.retain(|a| a != &addr);
-        addresses.sort();
-        addresses.dedup();
-        Ok(Some((addr, addresses)))
     }
     async fn put_stray_source(
         &self,
         table: &str,
         mut row: Row,
+        nodes: &[&str],
         file: Option<(std::path::PathBuf, Vec<u8>)>,
     ) -> Result<()> {
-        let values = serde_json::from_str(&row.value).unwrap_or(serde_json::Value::Null);
-        let (addr, addresses) = self
-            .addresses(table, &row.id, Some(&values))?
-            .ok_or_else(|| err("missing row address"))?;
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
+        }
         row.id = format!("{table}\0{}", row.id);
+        let (addr, aliases) = match nodes.split_first() {
+            Some((first, rest)) => {
+                let mut aliases: Vec<_> = rest
+                    .iter()
+                    .filter(|n| *n != first)
+                    .map(|name| format!("{table}\0{name}"))
+                    .collect();
+                aliases.sort_unstable();
+                aliases.dedup();
+                (format!("{table}\0{first}"), aliases)
+            }
+            None => (row.id.clone(), Vec::new()),
+        };
         if row.blob.is_some() {
             return Err(err("use put_stray_reader for files"));
         }
@@ -597,7 +572,8 @@ impl Node {
             path,
             digest,
             addr,
-            aliases: addresses,
+            has_nodes: !nodes.is_empty(),
+            aliases,
             row,
             written: crate::stray::write_time(),
             deleted: None,
@@ -784,7 +760,13 @@ impl Node {
         Ok(())
     }
     fn record_holders(&self, r: &Record) -> Vec<u64> {
-        self.placement_for_row(&r.addr, &r.aliases, r.id())
+        self.placement_on(
+            &r.addr,
+            r.node_aliases(),
+            r.id(),
+            self.live_members(),
+            &self.0.links.store.roster(),
+        )
     }
     fn holders_and_dependencies(
         &self,
@@ -792,7 +774,7 @@ impl Node {
         live: &[u64],
         roster: &Roster,
     ) -> (Vec<u64>, Vec<u64>) {
-        let holders = self.placement_on(&r.addr, &r.aliases, r.id(), live.to_vec(), roster);
+        let holders = self.placement_on(&r.addr, r.node_aliases(), r.id(), live.to_vec(), roster);
         // Only remote liveness changes trigger a dependency repair.
         let mut deps: Vec<_> = holders
             .iter()
@@ -803,7 +785,7 @@ impl Node {
             let mut returned = live.to_vec();
             returned.push(*peer);
             if self
-                .placement_on(&r.addr, &r.aliases, r.id(), returned, roster)
+                .placement_on(&r.addr, r.node_aliases(), r.id(), returned, roster)
                 .contains(peer)
             {
                 deps.push(*peer);
@@ -1111,18 +1093,10 @@ impl Node {
                         .filter(|p| dest.contains(&p.id))
                         .map(|p| &p.zone)
                         .collect();
-                    if r.deleted.is_none() && rule.min_zones.is_some_and(|n| zones.len() < n.get())
-                    {
+                    if r.deleted.is_none() && rule.zones.is_some_and(|n| zones.len() < n.get()) {
                         return Err(err("not enough distinct zones for configured replication"));
                     }
-                    rule.required_copies(
-                        peers.len(),
-                        if rule.preferred_nodes.is_some() {
-                            1 + r.aliases.len()
-                        } else {
-                            0
-                        },
-                    )
+                    rule.required_copies(peers.len(), r.node_aliases().map_or(0, |a| a.len() + 1))
                 } else {
                     peers.len()
                 }
@@ -1187,8 +1161,7 @@ impl Node {
         link.note_success();
         Ok(())
     }
-    /// Filter the declared SQL columns on their holders. A missing preferred
-    /// node yields the rows available on live replicas with complete = false.
+    /// Filter the declared SQL columns on all reachable members.
     pub async fn query_stray(
         &self,
         table: &str,
@@ -1198,34 +1171,12 @@ impl Node {
         limit: usize,
     ) -> Result<StrayQueryResult> {
         use crate::query::Query;
-        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
-        };
-        let preferred = parity
-            .as_ref()
-            .and_then(|p| p.preferred_nodes.as_deref())
-            .unwrap_or_default();
-        let roster: Vec<crate::Peer> = self
-            .0
-            .links
-            .store
-            .roster()
-            .peers
-            .values()
-            .cloned()
-            .collect();
-        let pins = crate::query::pinned(where_sql, params, preferred, &roster);
+        }
         let live = self.live_members();
-        let mut complete = if pins.is_empty() {
-            live.len() == roster.len()
-        } else {
-            pins.iter().all(|p| live.contains(p))
-        };
-        let mut peers = if pins.is_empty() || !complete {
-            live.clone()
-        } else {
-            pins.clone()
-        };
+        let mut complete = live.len() == self.0.links.store.roster().peers.len();
+        let mut peers = live.clone();
         let limit = i64::try_from(limit).map_err(err)?;
         let scan_limit = limit.max(crate::query::PAGE_LIMIT);
         let query = |take| Query {
@@ -1239,48 +1190,13 @@ impl Node {
             && let [crate::Value::Text(id)] = params
             && crate::query::exact_id(where_sql)
         {
-            let row = self.get_stray_from(table, id, &pins).await?;
+            let row = self.get_stray_from(table, id, &[]).await?;
             return Ok(StrayQueryResult {
                 rows: row.into_iter().collect(),
                 complete,
             });
         }
         let mut unavailable = BTreeSet::new();
-        if let [home] = pins.as_slice()
-            && complete
-        {
-            let mut rows = Vec::new();
-            match self
-                .visit_peer(*home, &query(limit), |hits| {
-                    let result = hits
-                        .into_iter()
-                        .filter(|h| h.deleted.is_none())
-                        .try_for_each(|hit| {
-                            rows.push(unqualify_row(hit.row())?);
-                            Ok(())
-                        });
-                    std::future::ready(result)
-                })
-                .await
-            {
-                // Trust a complete pinned home answer even when 0 rows match (no fan-out).
-                // Only fall back when an exact `id = ?` point lookup misses while parity
-                // may still be in flight from another writer.
-                Ok(())
-                    if !rows.is_empty() || limit == 0 || !crate::query::has_exact_id(where_sql) =>
-                {
-                    return Ok(StrayQueryResult { rows, complete });
-                }
-                Ok(()) => peers = live.clone(),
-                Err(e) if is_transport_error(&e) => {
-                    self.0.links.evict(*home);
-                    complete = false;
-                    unavailable.insert(*home);
-                    peers = live.iter().copied().filter(|id| id != home).collect();
-                }
-                Err(e) => return Err(e),
-            }
-        }
         let mut take = limit;
         loop {
             let tbl = table.to_owned();
@@ -1476,13 +1392,10 @@ impl Node {
         };
         let key = format!("{table}\0{id}");
         let live = self.live_members();
-        let preferred = match (
-            node,
-            parity.as_ref().and_then(|p| p.preferred_nodes.as_deref()),
-        ) {
-            (Some(peer), _) => vec![peer],
-            (None, Some(_)) => self.preferred_file_peers(table, id, &key, &live).await?,
-            (None, None) => vec![self.id()],
+        let preferred = match node {
+            Some(peer) => vec![peer],
+            None if parity.is_some() => self.preferred_file_peers(&key).await?,
+            None => vec![self.id()],
         };
         for &peer in &preferred {
             if live.contains(&peer)
@@ -1508,38 +1421,34 @@ impl Node {
         }
         Err(not_found("file not found on reachable holders"))
     }
-    async fn preferred_file_peers(
-        &self,
-        table: &str,
-        id: &str,
-        key: &str,
-        live: &[u64],
-    ) -> Result<Vec<u64>> {
+    async fn preferred_file_peers(&self, key: &str) -> Result<Vec<u64>> {
+        let k = key.to_owned();
+        let mut addresses = self.with_target(move |t| t.node_addresses(&k)).await?;
+        let mut holder = self.id();
+        if addresses.is_none() {
+            for peer in self.point_peers(key, &[]).0 {
+                if let Ok(link) = self.0.links.get(peer)
+                    && let Ok(Some(binding)) = link.call("stray_node_addresses", &key).await
+                {
+                    addresses = Some(binding);
+                    holder = peer;
+                    break;
+                }
+            }
+        }
         let roster = self.0.links.store.roster();
-        let member = |name: &str| roster.peers.values().find(|p| p.name == name).map(|p| p.id);
-        let mut address = self.addresses(table, id, None)?;
-        if address.is_none() {
-            let k = key.to_owned();
-            address = self.with_target(move |t| t.find_addr(&k)).await?;
+        let mut preferred: Vec<_> = addresses
+            .into_iter()
+            .flatten()
+            .filter_map(|addr| {
+                let (_, name) = addr.split_once('\0')?;
+                roster.peers.values().find(|p| p.name == name).map(|p| p.id)
+            })
+            .collect();
+        if !preferred.contains(&holder) {
+            preferred.push(holder);
         }
-        for &peer in live.iter().take(POINT_PROBES) {
-            if address.is_some() {
-                break;
-            }
-            if peer != self.id()
-                && let Ok(link) = self.0.links.get(peer)
-                && let Ok(Some(binding)) = link.call("stray_address", &key).await
-            {
-                address = Some(binding);
-            }
-        }
-        let Some((addr, aliases)) = address else {
-            return Ok(vec![self.id()]);
-        };
-        Ok(std::iter::once(addr)
-            .chain(aliases)
-            .filter_map(|a| member(a.split_once('\0')?.1))
-            .collect())
+        Ok(preferred)
     }
     pub async fn get_stray_from(
         &self,
@@ -1591,10 +1500,17 @@ impl Node {
     fn point_peers(&self, key: &str, hints: &[u64]) -> (Vec<u64>, bool) {
         let live = self.live_members();
         let mut peers = Vec::new();
-        let holders = self
-            .deterministic_holders_for_id(key)
-            .unwrap_or_else(|| live.clone());
-        for id in hints.iter().chain(&holders) {
+        // Without a stored record its preferences are unknown. Try the hash
+        // holders first, then other live members within the point-read budget.
+        let row_id = key.split_once('\0').map_or(key, |(_, id)| id);
+        let holders = self.placement_on(
+            key,
+            None,
+            row_id,
+            live.clone(),
+            &self.0.links.store.roster(),
+        );
+        for id in hints.iter().chain(&holders).chain(&live) {
             if *id != self.id() && live.contains(id) && !peers.contains(id) {
                 peers.push(*id);
             }
@@ -1611,11 +1527,6 @@ impl Node {
         } else {
             self.0.links.get(peer)?.call("lookup", &id).await
         }
-    }
-    fn deterministic_holders_for_id(&self, id: &str) -> Option<Vec<u64>> {
-        let (table, key) = id.split_once('\0')?;
-        let (addr, aliases) = self.addresses(table, key, None).ok()??;
-        Some(self.placement_for_row(&addr, &aliases, key))
     }
     async fn delete_with_hints(&self, id: &str, hint_nodes: &[u64]) -> Result<()> {
         let mut copies = Vec::new();
@@ -1864,7 +1775,7 @@ impl Node {
             slot = k;
             for id in self.placement_on(
                 &record.addr,
-                &record.aliases,
+                record.node_aliases(),
                 record.id(),
                 peers.clone(),
                 &self.0.links.store.roster(),

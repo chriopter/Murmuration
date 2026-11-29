@@ -20,8 +20,8 @@ fn node_api_futures_are_send() {
             Node::start(cfg.clone()).await?;
             Node::from_listener(cfg.clone(), socket).await?;
             Node::join(cfg, &id).await?;
-            node.put_stray(&table, row.clone()).await?;
-            node.put_stray_reader(&table, row, &mut reader).await?;
+            node.put_stray(&table, row.clone(), &[]).await?;
+            node.put_stray_reader(&table, row, &mut reader, &[]).await?;
             node.delete_stray(&table, &id).await?;
             node.delete_stray_on(&table, &id, &hints).await?;
             node.get_stray_from(&table, &id, &hints).await?;

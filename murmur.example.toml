@@ -17,9 +17,9 @@ type = "synced"
 [tables.message]                    # stray: instant local write, copies follow
 type   = "stray"
 schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"
-parity.min_nodes = 3                # at least 3 copies (becomes parity.nodes)
+parity.nodes = 3                    # at least 3 copies
 parity.share = 0.3                  # or 30 % of all nodes; the higher wins
-parity.min_zones = 2                # in at least 2 zones (becomes parity.zones)
+parity.zones = 2                    # in at least 2 zones
 
 [tables.news]                       # stray without parity: every node holds every record
 type = "stray"

@@ -307,9 +307,9 @@ impl Node {
                 reply!(replies)
             }
             "merge" => reply!(self.merge(arg!()).await?),
-            "stray_address" => {
+            "stray_node_addresses" => {
                 let id: String = arg!();
-                reply!(self.with_target(move |t| t.find_addr(&id)).await?)
+                reply!(self.with_target(move |t| t.node_addresses(&id)).await?)
             }
             "deleted_ids" => {
                 let ids: Vec<String> = arg!();

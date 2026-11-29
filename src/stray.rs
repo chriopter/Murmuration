@@ -20,6 +20,9 @@ pub(crate) struct Record {
     pub path: Option<PathBuf>,
     #[serde(skip)]
     pub digest: Option<Vec<u8>>,
+    // With explicit nodes, addr is the first qualified name and aliases are the rest.
+    // Otherwise addr is the qualified row ID.
+    pub has_nodes: bool,
     pub addr: String,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -29,6 +32,9 @@ pub(crate) struct Record {
     pub deleted: Option<i64>,
 }
 impl Record {
+    pub fn node_aliases(&self) -> Option<&[String]> {
+        self.has_nodes.then_some(self.aliases.as_slice())
+    }
     pub fn id(&self) -> &str {
         self.row
             .id
@@ -42,6 +48,7 @@ impl Record {
         Self {
             path: None,
             digest: None,
+            has_nodes: false,
             addr,
             aliases,
             row: Row {
@@ -110,7 +117,7 @@ impl Target {
             PRAGMA synchronous=NORMAL;
             PRAGMA wal_autocheckpoint=16384;
             PRAGMA busy_timeout=5000;
-            CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB);
+            CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB,has_nodes INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);
             CREATE INDEX IF NOT EXISTS by_deleted ON records(deleted) WHERE deleted IS NOT NULL;").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
@@ -122,9 +129,23 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY);
             ").map_err(err)?;
         let tx = db.transaction().map_err(err)?;
+        let has_nodes: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='has_nodes')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if !has_nodes {
+            // Old writes without preferences used the qualified ID as their sole address.
+            // A preferred name identical to that ID is indistinguishable in the old format.
+            tx.execute_batch("ALTER TABLE records ADD COLUMN has_nodes INTEGER NOT NULL DEFAULT 0;
+                UPDATE records SET has_nodes=1 WHERE addr<>id OR slot IN (SELECT slot FROM aliases)")
+                .map_err(err)?;
+        }
         let mut tables = BTreeMap::new();
         for (name, rule) in config {
-            let crate::Table::Stray { schema, parity } = rule else {
+            let crate::Table::Stray { schema, .. } = rule else {
                 continue;
             };
             if ["records", "aliases", "spread"]
@@ -135,27 +156,6 @@ impl Target {
                 return Err(err("reserved stray table name"));
             }
             let relation = Relation::init(&tx, name, schema.as_deref())?;
-            for column in parity
-                .as_ref()
-                .and_then(|p| p.preferred_nodes.as_ref())
-                .into_iter()
-                .flatten()
-            {
-                if relation.names.contains(column) {
-                    tx.execute_batch(&format!(
-                        "CREATE INDEX IF NOT EXISTS {} ON {}({})",
-                        crate::relation::ident(&format!(
-                            "__murm_pref_{}_{}_{}",
-                            name.len(),
-                            name,
-                            column
-                        )),
-                        relation.tomb,
-                        crate::relation::ident(column)
-                    ))
-                    .map_err(err)?;
-                }
-            }
             tables.insert(name.clone(), relation);
         }
         tx.commit().map_err(err)?;
@@ -235,22 +235,37 @@ impl Target {
         }
         Ok(deleted)
     }
-    pub fn find_addr(&self, id: &str) -> Result<Option<(String, Vec<String>)>> {
-        let row: Option<(i64, String)> = self
+    pub fn node_addresses(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let binding = self
             .db
-            .query_row("SELECT slot,addr FROM records WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT slot,addr,has_nodes FROM records WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
             .optional()
             .map_err(err)?;
-        row.map(|(slot, addr)| Ok((addr, self.aliases(slot)?)))
-            .transpose()
+        let Some((slot, addr, has_nodes)) = binding else {
+            return Ok(None);
+        };
+        let mut addresses = Vec::new();
+        if has_nodes {
+            addresses.push(addr);
+            addresses.extend(self.aliases(slot)?);
+        }
+        Ok(Some(addresses))
     }
     pub fn lookup(&self, id: &str) -> Result<Option<Record>> {
         let mut stmt = self
             .db
             .prepare_cached(
-                "SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE id=?",
+                "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM records WHERE id=?",
             )
             .map_err(err)?;
         let mut rows = stmt.query([id]).map_err(err)?;
@@ -266,9 +281,9 @@ impl Target {
         pending: bool,
     ) -> Result<Vec<(i64, Record)>> {
         let sql = if pending {
-            "SELECT slot,id,addr,value,blob,deleted,written FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
         } else {
-            "SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE slot>? ORDER BY slot LIMIT ?"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM records WHERE slot>? ORDER BY slot LIMIT ?"
         };
         let mut q = self.db.prepare_cached(sql).map_err(err)?;
         let mut rows = q.query(params![after_slot, limit as i64]).map_err(err)?;
@@ -293,6 +308,7 @@ impl Target {
         Ok(Record {
             path,
             digest: None,
+            has_nodes: r.get(7).map_err(err)?,
             aliases: self.aliases(slot)?,
             addr: r.get(2).map_err(err)?,
             row: Row {
@@ -474,7 +490,9 @@ impl Target {
         let has_blob = r.path.is_some();
         let tx = &self.db;
         let old = tx
-            .prepare_cached("SELECT slot,addr,value,blob,deleted,digest FROM records WHERE id=?")
+            .prepare_cached(
+                "SELECT slot,addr,value,blob,deleted,digest,has_nodes FROM records WHERE id=?",
+            )
             .map_err(err)?
             .query_row([&r.row.id], |s| {
                 Ok((
@@ -484,17 +502,18 @@ impl Target {
                     s.get::<_, bool>(3)?,
                     s.get::<_, Option<i64>>(4)?,
                     s.get::<_, Option<Vec<u8>>>(5)?,
+                    s.get::<_, bool>(6)?,
                 ))
             })
             .optional()
             .map_err(err)?;
         let named = named(&self.tables, &r.row.id);
         let inserted = old.is_none() && r.deleted.is_none();
-        let slot = if let Some((slot, addr, value, blob, deleted, digest)) = old {
+        let slot = if let Some((slot, addr, value, blob, deleted, digest, has_nodes)) = old {
             if self.aliases(slot)? != r.aliases {
                 return Err(err("row ID belongs to other keys"));
             }
-            if addr != r.addr {
+            if addr != r.addr || has_nodes != r.has_nodes {
                 return Err(err("row ID belongs to another address"));
             }
             if let Some(at) = r.deleted {
@@ -522,14 +541,14 @@ impl Target {
             slot
         } else {
             tx.prepare_cached(
-                "INSERT INTO records(id,addr,value,blob,deleted,written,digest) VALUES (?,?,?,?,?,?,?)").map_err(err)?.execute(
+                "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES (?,?,?,?,?,?,?,?)").map_err(err)?.execute(
                 params![
                     r.row.id,
                     r.addr,
                     if named.is_some() { "" } else { &r.row.value },
                     has_blob,
                     r.deleted,
-                    r.written, r.digest
+                    r.written, r.digest, r.has_nodes
                 ],
             )
             .map_err(err)?;
@@ -641,6 +660,65 @@ fn deletion(table: &str, id: &str) -> RowEvent {
         kind: RowEventKind::Deleted,
         columns: Vec::new(),
     }
+}
+
+#[test]
+fn legacy_placement_survives_migration_and_a_repair_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("stray.db")).unwrap();
+    db.execute_batch("CREATE TABLE records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB);
+        CREATE TABLE aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));").unwrap();
+    let plain = "mail\0peer-0";
+    let routed = "mail\0message";
+    let first = "mail\0peer-2";
+    let alias = "mail\0peer-1";
+    for (id, addr) in [(plain, plain), (routed, first)] {
+        db.execute(
+            "INSERT INTO records(id,addr,value,blob) VALUES(?,?,'payload',0)",
+            [id, addr],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO aliases VALUES(?,?)",
+        params![db.last_insert_rowid(), alias],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut source =
+        Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    source.queue_repair(None, 0, i64::MAX, 2).unwrap();
+    let records: Vec<_> = source
+        .batch(0, 2, true)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    let packet = crate::codec::to_vec(&records).unwrap();
+    let copies: Vec<Record> = crate::codec::from_slice(&packet).unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let target = Target::open(dest.path().into(), &Default::default(), Default::default()).unwrap();
+    for record in copies {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        target.write_batch(vec![Write {
+            record,
+            parity: false,
+            dependencies: None,
+            reply,
+        }]);
+        rx.try_recv().unwrap().unwrap().require_stored().unwrap();
+    }
+    assert_eq!(target.lookup(plain).unwrap().unwrap().node_aliases(), None);
+    assert_eq!(
+        target.node_addresses(routed).unwrap().unwrap(),
+        [first, alias]
+    );
+    assert_eq!(
+        target.batch(0, 2, false).unwrap(),
+        source.batch(0, 2, false).unwrap()
+    );
 }
 
 #[test]

@@ -30,14 +30,13 @@ pub struct ClusterConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parity {
-    pub min_nodes: Option<std::num::NonZeroUsize>,
-    pub min_zones: Option<std::num::NonZeroUsize>,
+    pub nodes: Option<std::num::NonZeroUsize>,
+    pub zones: Option<std::num::NonZeroUsize>,
     pub share: Option<f64>,
-    pub preferred_nodes: Option<Vec<String>>,
 }
 impl Parity {
     pub fn required_copies(&self, members: usize, preferences: usize) -> usize {
-        let minimum = self.min_nodes.map_or(preferences.max(1), |n| n.get());
+        let minimum = self.nodes.map_or(preferences.max(1), |n| n.get());
         minimum.max((self.share.unwrap_or_default() * members as f64).ceil() as usize)
     }
 }
@@ -63,7 +62,14 @@ pub struct Config {
 }
 impl Config {
     pub fn from_toml(input: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(input).map_err(err)?;
+        let cfg: Self = toml::from_str(input).map_err(|e: toml::de::Error| {
+            for (old, new) in [("min_nodes", "nodes"), ("min_zones", "zones")] {
+                if e.message().starts_with(&format!("unknown field `{old}`")) {
+                    return err(format!("{e}\nrename parity.{old} to parity.{new}"));
+                }
+            }
+            err(e)
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -93,16 +99,9 @@ impl Config {
             if let Table::Stray {
                 parity: Some(p), ..
             } = rule
+                && p.share.is_some_and(|s| !(s > 0.0 && s <= 1.0))
             {
-                if p.share.is_some_and(|s| !(s > 0.0 && s <= 1.0)) {
-                    return Err(err("share must be greater than zero and at most one"));
-                }
-                if p.preferred_nodes
-                    .as_ref()
-                    .is_some_and(|ns| ns.is_empty() || ns.iter().any(|n| n.trim().is_empty()))
-                {
-                    return Err(err("preferred_nodes requires nonempty entries"));
-                }
+                return Err(err("share must be greater than zero and at most one"));
             }
         }
         Ok(())
@@ -130,13 +129,11 @@ fn share_alone_rounds_up_on_ten_members() {
 fn rejects_invalid_parity() {
     let example = include_str!("../murmur.example.toml");
     for field in [
-        "min_nodes=0",
-        "min_zones=-1",
+        "nodes=0",
+        "zones=-1",
         "share=0.0",
         "share=1.01",
         "share=nan",
-        "preferred_nodes='id'",
-        "preferred_nodes=[' ']",
         "eventually_all='all'",
         "unknown=1",
     ] {
@@ -147,6 +144,25 @@ fn rejects_invalid_parity() {
             .is_err(),
             "{field}"
         );
+    }
+}
+
+#[test]
+fn rejects_obsolete_parity_keys() {
+    for (field, message) in [
+        ("min_nodes=2", "rename parity.min_nodes to parity.nodes"),
+        ("min_zones=2", "rename parity.min_zones to parity.zones"),
+        (
+            "preferred_nodes=['peer-1']",
+            "unknown field `preferred_nodes`",
+        ),
+    ] {
+        let example = include_str!("../murmur.example.toml");
+        let error = Config::from_toml(&format!(
+            "{example}\n[tables.old]\ntype='stray'\nparity.{field}"
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
     }
 }
 
