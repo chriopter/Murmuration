@@ -16,11 +16,11 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 | Type | Writes | Copies | Example |
 |---|---|---|---|
-| `coordinated` | any node, via the leader | all nodes | user names, profiles |
-| `partitioned` | any node, straight to the holders | n+1 holders by hash(key), or all | messages |
-| `local` | this node | none | statistics |
+| **coordinated** | any node, via the leader | all nodes | user names, profiles |
+| **partitioned** | any node, straight to the holders | n+1 holders by hash(key), or all | messages |
+| **local** | this node | none | statistics |
 
-<img src="docs/types.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
+<img src="docs/table-types.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
@@ -33,7 +33,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 
 ## Layers
 
-<img src="docs/layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
+<img src="docs/node-layers.svg" width="100%" alt="Application on top of Murmuration, which uses the sync service to reach the next node over mutual TLS, on top of SQLite">
 
 Built on ★ [openraft](https://github.com/databendlabs/openraft), ★ [rusqlite](https://github.com/rusqlite/rusqlite), ★ [rustls](https://github.com/rustls/rustls), ★ [tokio](https://github.com/tokio-rs/tokio) and ★ [tonic](https://github.com/hyperium/tonic) (★ = existing, maintained Rust library).
 
