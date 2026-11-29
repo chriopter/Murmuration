@@ -13,18 +13,18 @@ type = "synchronized"             # unique or changed rows: through the leader
 
 [tables.message]
 type   = "roaming"                # records with their own id, no leader
-home   = ["sender_hub", "recipient_hub"]  # columns with the hubs where it lives
+home   = ["originating_node", "receiver_home_node"]  # columns naming the nodes it lives on
 parity = "30%"                    # spares on 30% of the other hubs, at least 1
 spread = "all"                    # later, in the background, every node
 
 [tables.attachment]
 type   = "roaming"
-home   = "recipient_hub"
+home   = "receiver_home_node"
 parity = 1                        # large files: two nodes only, never spread
 
 [tables.prekey]
 type = "roaming"
-home = "device_hub"               # DELETE ... RETURNING hands a key out once
+home = "owner_home_node"          # DELETE ... RETURNING hands a key out once
 
 [tables.announcement]
 type   = "roaming"

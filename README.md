@@ -30,7 +30,7 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 - **Node:** one server in the mesh. Every node knows every other node.
 - **Leader:** the one node that orders synchronized writes. If it stops or is updated, the others elect a new one.
-- **Holder:** a node that keeps a copy of a roaming row. Any node can compute the holders from the row's key.
+- **Home:** the node a roaming row lives on, named in its `home` column; **spares** keep extra copies on other nodes.
 
 </details>
 
@@ -41,16 +41,16 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 type = &quot;synchronized&quot;</pre></td></tr>
 <tr><td>✉️&nbsp;<b>Message delivery</b></td><td>Goes at once to the hubs of sender and recipient, with spares on 30% of the other hubs; later to all. The recipient reads, confirms, then deletes it.</td><td><pre>[tables.message]
 type   = &quot;roaming&quot;
-home   = [&quot;sender_hub&quot;, &quot;recipient_hub&quot;]
+home   = [&quot;originating_node&quot;, &quot;receiver_home_node&quot;]
 parity = &quot;30%&quot;
 spread = &quot;all&quot;</pre></td></tr>
 <tr><td>📎&nbsp;<b>Attachments</b></td><td>Follow their row. Large files stay on the recipient's hub and one spare and never spread, to save space.</td><td><pre>[tables.attachment]
 type   = &quot;roaming&quot;
-home   = &quot;recipient_hub&quot;
+home   = &quot;receiver_home_node&quot;
 parity = 1</pre></td></tr>
 <tr><td>🔑&nbsp;<b>One-time keys</b></td><td>Live on their owner's hub; <code>DELETE … RETURNING</code> gives each key to exactly one caller.</td><td><pre>[tables.prekey]
 type = &quot;roaming&quot;
-home = &quot;device_hub&quot;</pre></td></tr>
+home = &quot;owner_home_node&quot;</pre></td></tr>
 </table>
 
 ## Configuration
