@@ -18,7 +18,6 @@ type = "synchronized"             # changed rows: through the leader
 type   = "roaming"                # not synchronized: no leader, never changed
 key    = "recipient"              # column that picks the holders (the mailbox nodes)
 parity = 1                        # extra copies, like RAID: 1 survives one lost node
-files  = true                     # a file travels with each row
 # parity  = "all"                 # instead: a copy on every node
 # holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
 

@@ -9,7 +9,7 @@ so storage does not have to grow on every server. Reads stay local and plain SQL
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
 - 🕊️ **Roaming:** not synchronized; rows with their own id, only added and removed, e.g. an incoming message and its file; written straight to its mailbox nodes or to all, found from any
 - 🏠 **Local:** stays on its node
-- 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`
+- 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`; files follow their row
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## Types
@@ -56,7 +56,6 @@ type = "synchronized"             # changed rows: through the leader
 type   = "roaming"                # not synchronized: no leader, never changed
 key    = "recipient"              # column that picks the holders (the mailbox nodes)
 parity = 1                        # extra copies, like RAID: 1 survives one lost node
-files  = true                     # a file travels with each row
 # parity  = "all"                 # instead: a copy on every node
 # holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
 
