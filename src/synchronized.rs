@@ -16,6 +16,7 @@ pub enum Command {
     Insert(String, String, #[serde(default)] Option<Vec<u8>>),
     Update(String, String),
     UpdateRow(crate::Row),
+    Sql(String, Vec<String>),
     Claim(String),
     Invite(Vec<u8>),
     Admit {
@@ -31,6 +32,7 @@ impl std::fmt::Display for Command {
         f.write_str(match self {
             Self::Insert(..) => "insert",
             Self::Update(..) | Self::UpdateRow(_) => "update",
+            Self::Sql(..) => "synced SQL",
             Self::Claim(..) => "claim",
             Self::Admit { .. } => "admit",
             Self::Remove(_) => "remove",
@@ -41,7 +43,7 @@ impl std::fmt::Display for Command {
 openraft::declare_raft_types!(pub C: D=Command,R=bool,Node=BasicNode);
 pub type Group = Raft<C, Store>;
 #[derive(Clone)]
-pub struct Store(pub Arc<Mutex<Connection>>);
+pub struct Store(pub Arc<Mutex<Connection>>, Arc<Vec<String>>);
 fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(err)
 }
@@ -63,7 +65,7 @@ fn set(c: &Connection, k: &str, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 impl Store {
-    pub fn init(c: Connection) -> Result<Self> {
+    pub fn init(c: Connection, tables: Vec<String>) -> Result<Self> {
         c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS records(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -79,7 +81,73 @@ impl Store {
             c.execute_batch("ALTER TABLE records ADD COLUMN blob BLOB")
                 .map_err(err)?;
         }
-        Ok(Self(Arc::new(Mutex::new(c))))
+        for table in &tables {
+            if ["raft_meta", "raft_log", "records", "claims"]
+                .iter()
+                .any(|s| table.eq_ignore_ascii_case(s))
+            {
+                return Err(err("synced table name reserved for internal storage"));
+            }
+            let table = identifier(table);
+            c.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, value TEXT NOT NULL, blob BLOB) STRICT, WITHOUT ROWID")).map_err(err)?;
+        }
+        Ok(Self(Arc::new(Mutex::new(c)), Arc::new(tables)))
+    }
+}
+fn identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+impl Store {
+    // Validate with SQLite's parser on the leader, before anything enters the log.
+    pub fn validate_sql(&self, sql: &str, bindings: usize) -> Result<()> {
+        use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
+        let mut tokens = sql.split_whitespace();
+        let verb = tokens.next().unwrap_or_default().to_ascii_uppercase();
+        let next = tokens.next().unwrap_or_default().to_ascii_uppercase();
+        let simple_update = verb == "UPDATE"
+            && self.1.iter().any(|t| {
+                t.eq_ignore_ascii_case(&next) || identifier(t).eq_ignore_ascii_case(&next)
+            });
+        if !matches!(
+            (verb.as_str(), next.as_str()),
+            ("INSERT", "INTO") | ("DELETE", "FROM")
+        ) && !simple_update
+        {
+            return Err(err(
+                "expected INSERT INTO, UPDATE or DELETE FROM a synced table",
+            ));
+        }
+        let tables = self.1.clone();
+        let mut c = self.0.lock().unwrap();
+        c.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            Insert { table_name }
+            | Delete { table_name }
+            | Update { table_name, .. }
+            | Read { table_name, .. }
+                if ctx.accessor.is_none() && tables.iter().any(|t| t == table_name) =>
+            {
+                Authorization::Allow
+            }
+            _ => Authorization::Deny,
+        }))
+        .map_err(err)?;
+        use rusqlite::fallible_iterator::FallibleIterator;
+        let mut batch = rusqlite::Batch::new(&c, sql);
+        let result = (|| {
+            let s = batch.next().map_err(err)?.ok_or_else(|| err("empty SQL"))?;
+            if batch.next().map_err(err)?.is_some() {
+                return Err(err("expected one synced statement"));
+            }
+
+            if s.parameter_count() == bindings && s.column_count() == 0 {
+                Ok(())
+            } else {
+                Err(err("invalid synced statement parameters or result columns"))
+            }
+        })();
+        c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .map_err(err)?;
+        result
     }
 }
 impl RaftLogReader<C> for Store {
@@ -198,6 +266,8 @@ struct SnapshotRow(String, String, #[serde(default)] Option<Vec<u8>>);
 #[derive(Serialize, Deserialize)]
 struct Image {
     records: Vec<SnapshotRow>,
+    #[serde(default)]
+    tables: std::collections::BTreeMap<String, Vec<SnapshotRow>>,
     claims: Vec<String>,
     #[serde(default)]
     roster: Option<Roster>,
@@ -221,6 +291,18 @@ impl RaftSnapshotBuilder<C> for Store {
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(err)?;
+        let mut tables = std::collections::BTreeMap::new();
+        for name in self.1.iter() {
+            let sql = format!("SELECT id,value,blob FROM {}", identifier(name));
+            let rows = c
+                .prepare(&sql)
+                .map_err(err)?
+                .query_map([], |r| Ok(SnapshotRow(r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(err)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(err)?;
+            tables.insert(name.clone(), rows);
+        }
         Ok(Snapshot {
             meta: SnapshotMeta {
                 last_log_id,
@@ -228,6 +310,7 @@ impl RaftSnapshotBuilder<C> for Store {
             },
             snapshot: encode(&Image {
                 records,
+                tables,
                 claims,
                 roster: meta(&c, "roster")?,
             })?,
@@ -256,6 +339,13 @@ impl RaftStateMachine<C> for Store {
                     set(&tx, "members", &StoredMembership::new(Some(id), m))?;
                     true
                 }
+                Normal(Command::Sql(sql, args)) => {
+                    match tx.execute(&sql, rusqlite::params_from_iter(args)) {
+                        Ok(_) => true,
+                        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => false,
+                        Err(e) => return Err(err(e)),
+                    }
+                }
                 Normal(Command::Insert(k, v, blob)) => {
                     tx.execute(
                         "INSERT INTO records(key,value,blob) VALUES (?,?,?) ON CONFLICT(key) DO NOTHING",
@@ -279,7 +369,7 @@ impl RaftStateMachine<C> for Store {
                         let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
                         let changed = match cmd {
                             Command::Invite(t) => r.invites.insert(t),
-                            Command::Remove(id) => r.peers.remove(&id).is_some(),
+                            Command::Remove(id) => r.peers.remove(&id).is_some_and(|peer| {r.removed.insert(peer.key); true}),
                             Command::Admit {
                                 token,
                                 peer,
@@ -302,6 +392,7 @@ impl RaftStateMachine<C> for Store {
                                         .any(|p| p.name == peer.name || p.addr == peer.addr)
                                     && r.invites.remove(&token)
                                 {
+                                    r.removed.remove(&peer.key);
                                     r.peers.insert(peer.id, peer);
                                     true
                                 } else {
@@ -348,6 +439,19 @@ impl RaftStateMachine<C> for Store {
         {
             set(&tx, "roster", &r)?;
         }
+        for name in self.1.iter() {
+            let table = identifier(name);
+            tx.execute(&format!("DELETE FROM {table}"), [])
+                .map_err(err)?;
+            if let Some(rows) = image.tables.get(name) {
+                let mut insert = tx
+                    .prepare(&format!("INSERT INTO {table}(id,value,blob) VALUES(?,?,?)"))
+                    .map_err(err)?;
+                for SnapshotRow(id, value, blob) in rows {
+                    insert.execute(params![id, value, blob]).map_err(err)?;
+                }
+            }
+        }
         for SnapshotRow(k, v, blob) in image.records {
             tx.execute(
                 "INSERT INTO records(key,value,blob) VALUES (?,?,?)",
@@ -375,6 +479,8 @@ impl RaftStateMachine<C> for Store {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Roster {
     pub peers: std::collections::BTreeMap<u64, crate::Peer>,
+    #[serde(default)]
+    pub removed: std::collections::BTreeSet<Vec<u8>>,
     pub invites: std::collections::BTreeSet<Vec<u8>>,
 }
 impl Store {
@@ -390,6 +496,12 @@ impl Store {
                 .ok_or_else(|| err("missing committed admission"))?
                 .index,
         ))
+    }
+    pub(crate) fn membership_index(&self) -> Result<u64> {
+        let c = self.0.lock().unwrap();
+        Ok(meta::<u64>(&c, "roster_through")?
+            .unwrap_or(0)
+            .max(applied(&c)?.0.map_or(0, |id| id.index)))
     }
     pub(crate) fn seed(&self, r: Roster, through: Option<u64>) -> Result<()> {
         let mut c = self.0.lock().unwrap();

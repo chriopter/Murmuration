@@ -40,9 +40,7 @@ pub struct Parity {
 impl Parity {
     pub fn required_copies(&self, members: usize, preferences: usize) -> usize {
         let minimum = self.min_nodes.map_or(preferences.max(1), |n| n.get());
-        minimum
-            .max((self.share.unwrap_or_default() * members as f64).ceil() as usize)
-            .min(members)
+        minimum.max((self.share.unwrap_or_default() * members as f64).ceil() as usize)
     }
 }
 #[derive(Clone, Debug, Deserialize)]

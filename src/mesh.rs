@@ -41,7 +41,9 @@ impl Link {
         let connector = tower::service_fn(move |_| {
             let tls = tls.clone();
             async move {
-                let tcp = tokio::net::TcpStream::connect(addr).await?;
+                let tcp = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .inspect_err(|error| tracing::warn!(%addr,%error,"mesh connection failed"))?;
                 tcp.set_nodelay(true)?;
                 let io = tls.connect("murmur".try_into().unwrap(), tcp).await?;
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io))

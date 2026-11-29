@@ -7,6 +7,12 @@ use tokio::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
     let args: Vec<_> = env::args().skip(1).collect();
     let cfg = Config::from_toml(&fs::read_to_string(
         env::var("MURMURATION_CONFIG").unwrap_or_else(|_| "murmuration.toml".into()),
@@ -52,8 +58,8 @@ async fn main() -> Result<()> {
                 };
                 let result = match cmd.as_slice() {
                     [s] if s == "invite" => node.invite().await,
-                    [s, id] if s == "remove" => node.remove(id).await.map(|_| String::new()),
-                    [s] if s == "leave" => node.leave().await.map(|_| String::new()),
+                    [s, id] if s == "remove" => node.remove(id).await.map(|_| "ok".into()),
+                    [s] if s == "leave" => node.leave().await.map(|_| "ok".into()),
                     _ => Err(std::io::Error::other("invalid admin command")),
                 };
                 let quit = result.is_ok() && cmd[0] == "leave";

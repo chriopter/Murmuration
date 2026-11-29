@@ -86,8 +86,23 @@ impl Node {
         migrate_database(dir, "partitioned.db", "roaming.db")?;
         migrate_database(dir, "targeted.db", "roaming.db")?;
         let c = Connection::open(dir.join("synchronized.db")).map_err(err)?;
-        let store = Store::init(c)?;
-        if store.roster()?.peers.is_empty() {
+        let store = Store::init(
+            c,
+            cfg.tables
+                .iter()
+                .filter(|(_, table)| matches!(table, crate::Table::Synced {}))
+                .map(|(name, _)| name.clone())
+                .collect(),
+        )?;
+        let saved = store.roster()?;
+        let restarting = !saved.peers.is_empty() && token.is_none();
+        if restarting && saved.removed.contains(&peer.key) {
+            return Err(err(REMOVED));
+        }
+        if restarting {
+            refresh_roster(&cfg, &peer, &identity, &store).await?;
+        }
+        if saved.peers.is_empty() || token.is_some() {
             let (roster, through) = if let Some(token) = token {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -95,9 +110,13 @@ impl Node {
                     .map_err(err)?;
                 let (leader, secret): (crate::Peer, Vec<u8>) =
                     serde_json::from_slice(&bytes).map_err(err)?;
+                if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
+                    return Err(err("invite belongs to an unknown leader"));
+                }
                 let (r, index) = Link::new(&leader, &identity)?
                     .call("join", &(peer.clone(), secret))
                     .await?;
+                tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
                 (r, Some(index))
             } else {
                 let mut r = crate::synchronized::Roster::default();
@@ -105,8 +124,6 @@ impl Node {
                 (r, None)
             };
             store.seed(roster, through)?;
-        } else if token.is_some() {
-            return Err(err("node already initialized"));
         }
         let roster = store.roster()?;
         if !roster.peers.get(&peer.id).is_some_and(|member| {
@@ -184,13 +201,47 @@ impl Node {
             .lock()
             .unwrap()
             .extend([server, heart, maintenance, eventually]);
+        if restarting && !bootstrap {
+            let confirmed = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(leader) = n.leader() {
+                        let check = if leader == n.id() {
+                            n.confirm_member(n.id()).await
+                        } else {
+                            n.0.links.get(leader)?.call("confirm_member", &()).await
+                        };
+                        if let Ok(member) = check {
+                            return if member { Ok(()) } else { Err(err(REMOVED)) };
+                        }
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err(err("cannot confirm membership with the mesh leader")));
+            if let Err(error) = confirmed {
+                n.stop().await?;
+                return Err(error);
+            }
+        }
         Ok(n)
     }
     pub fn id(&self) -> u64 {
         self.0.peer.id
     }
     pub fn connection(&self) -> Result<Connection> {
-        attached(&self.0.cfg.node.data_dir)
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut db = attached(&self.0.cfg.node.data_dir)?;
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
+                if ctx.database_name == Some("synchronized") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))
+        .map_err(err)?;
+        Ok(db)
     }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
@@ -332,29 +383,56 @@ impl Node {
             row,
             deleted: None,
         };
-        let dest = self.record_holders(&record);
-        if let Err(error) = self.replicate(&dest, &record).await {
-            // A destination can stop between heartbeats. Confirm that it is unreachable
-            // before retrying so application errors such as immutable conflicts propagate.
-            let mut unavailable = false;
-            for peer in dest.into_iter().filter(|id| *id != self.id()) {
-                if self
-                    .0
-                    .links
-                    .get(peer)?
-                    .call::<_, BTreeMap<u64, Duration>>("ping", &())
-                    .await
-                    .is_err()
+        self.put_record(&record).await
+    }
+    async fn put_record(&self, record: &Record) -> Result<()> {
+        let dest = loop {
+            let dest = self.record_holders(record);
+            self.check_placement(&dest, record)?;
+            let mut unavailable = Vec::new();
+            for &id in &dest {
+                if id != self.id()
+                    && self
+                        .0
+                        .links
+                        .get(id)?
+                        .call::<_, BTreeMap<u64, Duration>>("ping", &())
+                        .await
+                        .is_err()
                 {
-                    self.0.seen.lock().unwrap().remove(&peer);
-                    unavailable = true;
+                    unavailable.push(id);
                 }
             }
-            if !unavailable {
-                return Err(error);
+            if unavailable.is_empty() {
+                break dest;
             }
-            self.replicate(&self.record_holders(&record), &record)
-                .await?;
+            let mut seen = self.0.seen.lock().unwrap();
+            for id in unavailable {
+                seen.remove(&id);
+            }
+        };
+        let mut inserted = Vec::new();
+        for id in dest {
+            let result = if id == self.id() {
+                self.insert_copy(record)
+            } else {
+                match self.0.links.get(id) {
+                    Ok(link) => link.call("insert_copy", record).await,
+                    Err(e) => Err(e),
+                }
+            };
+            match result {
+                Ok(true) => inserted.push(id),
+                Ok(false) => (),
+                Err(error) => {
+                    let tomb = Record::tomb(
+                        (record.addr.clone(), record.aliases.clone()),
+                        record.row.id.clone(),
+                    );
+                    self.replicate(&inserted, &tomb).await?;
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -423,6 +501,7 @@ impl Node {
         }
     }
     async fn maintain(&self) {
+        let mut previous_leader = None;
         let mut repaired = BTreeSet::new();
         let mut last = Instant::now();
         loop {
@@ -436,7 +515,12 @@ impl Node {
                     )]))
                     .await;
             }
-            if self.leader() == Some(self.id())
+            let leader = self.leader();
+            if leader != previous_leader {
+                tracing::info!(?leader, "leader changed");
+                previous_leader = leader;
+            }
+            if leader == Some(self.id())
                 && let Err(e) = self.update_membership().await
             {
                 tracing::debug!(%e,"membership pending");
@@ -445,6 +529,7 @@ impl Node {
             if live != repaired || last.elapsed() >= Duration::from_secs(30) {
                 match self.repair().await {
                     Ok(()) => {
+                        tracing::info!("roaming repair complete");
                         repaired = live;
                         last = Instant::now()
                     }
@@ -529,6 +614,21 @@ impl Node {
         failure.map_or(Ok(()), Err)
     }
     async fn replicate(&self, dest: &[u64], r: &Record) -> Result<()> {
+        self.check_placement(dest, r)?;
+        for result in join_all(dest.iter().map(|id| async move {
+            if *id == self.id() {
+                self.merge(r)
+            } else {
+                self.0.links.get(*id)?.call("merge", r).await
+            }
+        }))
+        .await
+        {
+            result?
+        }
+        Ok(())
+    }
+    fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
             Some(crate::Table::Roaming { parity }) => {
                 let peers = store_peers(&self.0.links)?;
@@ -556,69 +656,48 @@ impl Node {
             }
             _ => 2,
         };
-        for result in join_all(dest.iter().map(|id| async move {
-            if *id == self.id() {
-                self.merge(r)
-            } else {
-                self.0.links.get(*id)?.call("merge", r).await
-            }
-        }))
-        .await
-        {
-            result?
-        }
         if r.deleted.is_none() && dest.len() < required {
             return Err(err("not enough holders for configured replication"));
         }
         Ok(())
+    }
+    fn insert_copy(&self, r: &Record) -> Result<bool> {
+        let mut target = self.0.target.lock().unwrap();
+        let new = target.find_addr(&r.row.id)?.is_none();
+        target.merge(r, self.replicates_eventually(&r.addr))?;
+        Ok(new)
     }
     fn merge(&self, r: &Record) -> Result<()> {
         let eventually = self.replicates_eventually(&r.addr);
         self.0.target.lock().unwrap().merge(r, eventually)
     }
     pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
-        self.replicate(
-            &self.holders(addr),
-            &Record {
-                addr: addr.into(),
-                aliases: Vec::new(),
-                row,
-                deleted: None,
-            },
-        )
+        self.put_record(&Record {
+            addr: addr.into(),
+            aliases: Vec::new(),
+            row,
+            deleted: None,
+        })
         .await
     }
     pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
-        if let Some((_, name)) = addr.split_once('\0')
-            && let Some(peer) = store_peers(&self.0.links)?.iter().find(|p| p.name == name)
-            && let Ok(rows) = self
-                .0
-                .links
-                .get(peer.id)?
-                .call::<_, Vec<(Row, bool)>>("rows", &addr)
-                .await
-            && !rows.is_empty()
-        {
-            return Ok(rows
-                .into_iter()
-                .filter_map(|(r, dead)| (!dead).then_some(r))
-                .collect());
-        }
-        let replies = join_all(self.live().into_iter().map(|id| async move {
-            self.0
-                .links
-                .get(id)?
-                .call::<_, Vec<(Row, bool)>>("rows", &addr)
-                .await
-        }))
+        let replies = join_all(store_peers(&self.0.links)?.into_iter().map(|p| p.id).map(
+            |id| async move {
+                self.0
+                    .links
+                    .get(id)?
+                    .call::<_, Vec<(Row, Option<i64>)>>("rows", &addr)
+                    .await
+            },
+        ))
         .await;
         let mut rows = BTreeMap::new();
         let mut reachable = false;
         for reply in replies.into_iter().flatten() {
             reachable = true;
             for (row, dead) in reply {
-                let entry = rows.entry(row.id.clone()).or_insert((row, false));
-                entry.1 |= dead;
+                let entry = rows.entry(row.id.clone()).or_insert((row, None));
+                entry.1 = entry.1.max(dead);
             }
         }
         if !reachable {
@@ -626,7 +705,7 @@ impl Node {
         }
         Ok(rows
             .into_values()
-            .filter_map(|(r, dead)| (!dead).then_some(r))
+            .filter_map(|(r, dead)| dead.is_none().then_some(r))
             .collect())
     }
     async fn copies(&self, id: &str) -> Vec<(u64, (String, Vec<String>))> {
@@ -720,7 +799,19 @@ impl Node {
         }
     }
     async fn write(&self, cmd: Command) -> Result<bool> {
+        if let Command::Sql(sql, args) = &cmd {
+            self.0.links.store.validate_sql(sql, args.len())?;
+        }
         Ok(self.0.raft.client_write(cmd).await.map_err(err)?.data)
+    }
+    /// Execute a synced INSERT, UPDATE or DELETE with positional text parameters.
+    pub async fn execute_synced(&self, sql: &str, params: &[&str]) -> Result<()> {
+        let cmd = Command::Sql(sql.into(), params.iter().map(|v| (*v).into()).collect());
+        if self.command(cmd).await? {
+            Ok(())
+        } else {
+            Err(err("synced table constraint violation"))
+        }
     }
     pub async fn insert_unique(&self, key: &str, value: &str) -> Result<bool> {
         self.command(Command::Insert(key.into(), value.into(), None))
@@ -798,7 +889,7 @@ fn migrate_database(dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
 }
 
 fn attached(dir: &Path) -> Result<Connection> {
-    let c = Connection::open_in_memory().map_err(err)?;
+    let mut c = Connection::open_in_memory().map_err(err)?;
     for name in ["synchronized", "roaming", "local"] {
         let path = dir.join(format!("{name}.db"));
         c.execute(
@@ -807,6 +898,24 @@ fn attached(dir: &Path) -> Result<Connection> {
         )
         .map_err(err)?;
     }
+    // Local SQL readers share the replicated database. Writes enter through execute_synced.
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    c.authorizer(Some(|ctx: AuthContext<'_>| {
+        if ctx.database_name == Some("synchronized")
+            && matches!(
+                ctx.action,
+                AuthAction::Insert { .. }
+                    | AuthAction::Update { .. }
+                    | AuthAction::Delete { .. }
+                    | AuthAction::AlterTable { .. }
+            )
+        {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))
+    .map_err(err)?;
     Ok(c)
 }
 #[tonic::async_trait]
@@ -840,6 +949,41 @@ impl Mesh for Node {
                 data: serde_json::to_vec(&peers).unwrap(),
             }));
         }
+        if matches!(p.method.as_str(), "membership" | "confirm_member") {
+            let store = &self.0.links.store;
+            let roster = store
+                .roster()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let id = crate::auth::node_id(&key);
+            let member = roster.peers.get(&id).is_some_and(|p| p.key == key);
+            if !member && !roster.removed.contains(&key) {
+                return Err(Status::permission_denied("unknown member"));
+            }
+            let data = if p.method == "membership" {
+                let state = if member {
+                    Some(
+                        store
+                            .admission()
+                            .map_err(|e| Status::unavailable(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                serde_json::to_vec(&state)
+            } else {
+                serde_json::to_vec(
+                    &self
+                        .confirm_member(id)
+                        .await
+                        .map_err(|e| Status::unavailable(e.to_string()))?,
+                )
+            }
+            .map_err(|e| Status::internal(e.to_string()))?;
+            return Ok(Response::new(Packet {
+                method: String::new(),
+                data,
+            }));
+        }
         if !self
             .0
             .links
@@ -861,6 +1005,14 @@ impl Mesh for Node {
     }
 }
 impl Node {
+    async fn confirm_member(&self, id: u64) -> Result<bool> {
+        self.0
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .map_err(err)?;
+        Ok(self.0.links.store.roster()?.peers.contains_key(&id))
+    }
     async fn dispatch(&self, p: &Packet) -> Result<Vec<u8>> {
         if *self.0.stop.borrow() {
             return Err(err("node stopped"));
@@ -910,12 +1062,20 @@ impl Node {
                 let cmd = arg!();
                 if !matches!(
                     cmd,
-                    Command::Insert(..) | Command::Update(..) | Command::UpdateRow(_)
+                    Command::Sql(..)
+                        | Command::Insert(..)
+                        | Command::Update(..)
+                        | Command::UpdateRow(_)
                 ) {
                     return Err(err("invalid write"));
                 }
                 reply!(self.write(cmd).await?)
             }
+            "insert_copy" => reply!(self.insert_copy(&arg!())?),
+            "remove" => reply!(
+                self.remove_member(serde_json::from_slice::<&str>(&p.data).map_err(err)?)
+                    .await?
+            ),
             "merge" => {
                 self.merge(&arg!())?;
                 reply!(())
@@ -929,7 +1089,7 @@ impl Node {
                     .unwrap()
                     .scan(Some(&addr), true, -1)?
                     .into_iter()
-                    .map(|r| (r.row, r.deleted.is_some()))
+                    .map(|r| (r.row, r.deleted))
                     .collect();
                 reply!(rows)
             }
@@ -948,6 +1108,61 @@ impl Node {
             _ => Err(err("unknown method")),
         }
     }
+}
+
+const REMOVED: &str = "removed from the mesh; join again with a new token";
+
+// Seeds are alternate endpoints, not trust anchors. Authenticate each against
+// an admitted key before accepting its committed membership information.
+async fn refresh_roster(
+    cfg: &Config,
+    me: &crate::Peer,
+    identity: &crate::auth::Identity,
+    store: &Store,
+) -> Result<()> {
+    let saved = store.roster()?;
+    let mut endpoints = Vec::new();
+    for seed in &cfg.cluster.seeds {
+        if let Ok(addrs) = tokio::net::lookup_host(seed).await {
+            endpoints.extend(addrs.filter(|addr| *addr != me.addr));
+        }
+    }
+    let mut contacts = Vec::new();
+    for peer in saved.peers.values().filter(|p| p.id != me.id) {
+        let mut addresses = endpoints.iter().copied().collect::<BTreeSet<_>>();
+        addresses.insert(peer.addr);
+        for addr in addresses {
+            let mut p = peer.clone();
+            p.addr = addr;
+            contacts.push(p);
+        }
+    }
+    let replies = join_all(contacts.iter().map(|p| async {
+        timeout(Duration::from_secs(2), async {
+            Link::new(p, identity)?
+                .call::<_, Option<(crate::synchronized::Roster, u64)>>("membership", &())
+                .await
+        })
+        .await
+        .ok()?
+        .ok()
+    }))
+    .await;
+    let mut newest = None;
+    for reply in replies.into_iter().flatten() {
+        let Some((roster, index)) = reply else {
+            return Err(err(REMOVED));
+        };
+        if newest.as_ref().is_none_or(|(_, i)| index > *i) {
+            newest = Some((roster, index));
+        }
+    }
+    if let Some((roster, index)) = newest
+        && index >= store.membership_index()?
+    {
+        store.seed(roster, Some(index))?;
+    }
+    Ok(())
 }
 
 fn store_peers(links: &Links) -> Result<Vec<crate::Peer>> {
@@ -1056,9 +1271,19 @@ impl Node {
         {
             return Err(err("invalid invite or existing member"));
         }
+        tracing::info!("member joined");
         self.0.links.store.admission()
     }
     pub async fn remove(&self, name: &str) -> Result<()> {
+        let leader = self
+            .leader()
+            .ok_or_else(|| err("leader election in progress"))?;
+        if leader != self.id() {
+            return self.0.links.get(leader)?.call("remove", &name).await;
+        }
+        self.remove_member(name).await
+    }
+    async fn remove_member(&self, name: &str) -> Result<()> {
         let _guard = self.0.membership_lock.lock().await;
         let peer = store_peers(&self.0.links)?
             .into_iter()

@@ -343,6 +343,7 @@ async fn token_replay_and_revocation() {
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.id = "guest".into();
     cfg.node.data_dir = c.dir.join("guest");
+    let guest_cfg = cfg.clone();
     let guest = Node::join(cfg.clone(), &token).await.unwrap();
     cfg.node.id = "another".into();
     cfg.node.data_dir = c.dir.join("another");
@@ -355,7 +356,7 @@ async fn token_replay_and_revocation() {
     })
     .await;
     assert!(guest.insert_unique("member", "yes").await.unwrap());
-    leader.remove("guest").await.unwrap();
+    c.nodes[1].remove("guest").await.unwrap();
     let _open_invite = leader.invite().await.unwrap();
     eventually(|| {
         c.nodes
@@ -365,6 +366,22 @@ async fn token_replay_and_revocation() {
     .await;
     assert!(guest.insert_unique("removed", "no").await.is_err());
     guest.stop().await.unwrap();
+    let error = Node::start(guest_cfg.clone())
+        .await
+        .err()
+        .expect("removed guest restarted");
+    assert!(
+        error
+            .to_string()
+            .contains("removed from the mesh; join again with a new token"),
+        "{error}"
+    );
+    Node::join(guest_cfg, &_open_invite)
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
     c.finish().await;
 }
 
@@ -576,11 +593,231 @@ async fn repair_returns_a_row_to_its_restarted_home() {
         c.nodes[1].roaming_rows("mail", "peer-2").await.unwrap(),
         [r]
     );
+    // A restart must also find the holders when only the seed address is current.
+    c.cfg[2].cluster.seeds = vec![c.cfg[0].node.listen.to_string()];
+    {
+        let db =
+            rusqlite::Connection::open(c.cfg[2].node.data_dir.join("synchronized.db")).unwrap();
+        let data: Vec<u8> = db
+            .query_row("SELECT value FROM raft_meta WHERE key='roster'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut roster: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        for peer in roster["peers"].as_object_mut().unwrap().values_mut() {
+            if peer["name"] != "peer-2" {
+                peer["addr"] = "127.0.0.1:1".into();
+            }
+        }
+        db.execute(
+            "UPDATE raft_meta SET value=? WHERE key='roster'",
+            [serde_json::to_vec(&roster).unwrap()],
+        )
+        .unwrap();
+    }
+    // Only the seed still points to a reachable member in this saved roster.
+    c.cfg[2].cluster.seeds = vec![c.cfg[0].node.listen.to_string()];
+    {
+        let db =
+            rusqlite::Connection::open(c.cfg[2].node.data_dir.join("synchronized.db")).unwrap();
+        let data: Vec<u8> = db
+            .query_row("SELECT value FROM raft_meta WHERE key='roster'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut roster: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        for peer in roster["peers"].as_object_mut().unwrap().values_mut() {
+            if peer["name"] != "peer-2" {
+                peer["addr"] = "127.0.0.1:1".into();
+            }
+        }
+        db.execute(
+            "UPDATE raft_meta SET value=? WHERE key='roster'",
+            [serde_json::to_vec(&roster).unwrap()],
+        )
+        .unwrap();
+    }
     c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
     eventually(|| {
         count(&c.nodes[2], sql) == 1
             && c.nodes[..2].iter().map(|n| count(n, sql)).sum::<usize>() == 1
     })
     .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_roaming_insert_leaves_no_visible_copies() {
+    let c = Cluster::configured(
+        3,
+        "[tables.triplicate]\ntype='roaming'\n[tables.triplicate.parity]\nmin_nodes=3",
+    )
+    .await;
+    let writer = &c.nodes[0];
+    let r = row(9);
+    // Force the last holder's SQLite insert to fail after the preceding holders acknowledge.
+    let dest = writer.holders("triplicate\0row-009");
+    let last = c
+        .nodes
+        .iter()
+        .find(|n| Some(&n.id()) == dest.last())
+        .unwrap();
+    last.connection().unwrap().execute_batch("CREATE TRIGGER roaming.reject_insert BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'injected failure'); END").unwrap();
+    assert!(writer.put_roaming("triplicate", r).await.is_err());
+    assert!(c.nodes.iter().all(|n| count(
+        n,
+        "SELECT count(*) FROM roaming.records WHERE deleted IS NULL"
+    ) == 0));
+    last.connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER roaming.reject_insert")
+        .unwrap();
+    c.nodes[2].stop().await.unwrap();
+    assert!(
+        writer
+            .put_roaming("triplicate", row(10))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not enough holders")
+    );
+    assert!(c.nodes[..2].iter().all(|n| count(
+        n,
+        "SELECT count(*) FROM roaming.records WHERE id = 'triplicate'||char(0)||'row-010'"
+    ) == 0));
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roaming_read_combines_home_and_other_holders() {
+    let c = Cluster::configured(3, "[tables.inbox]\ntype='roaming'").await;
+    let addr = "inbox\0peer-0";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for (index, entries) in [
+        vec![("a", None), ("b", None)],
+        vec![("a", Some(now - 1)), ("c", None)],
+        vec![("a", Some(now)), ("b", None)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = c.nodes[index].connection().unwrap();
+        for (id, deleted) in entries {
+            db.execute(
+                "INSERT INTO roaming.records(id,addr,value,blob,deleted) VALUES(?,?,'msg',0,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted WHERE excluded.deleted IS NOT NULL",
+                rusqlite::params![format!("inbox\0{id}"), addr, deleted],
+            )
+            .unwrap();
+        }
+    }
+    let rows = c.nodes[1].roaming_rows("inbox", "peer-0").await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
+    let c = Cluster::configured(3, "[tables.profile]\ntype='synced'").await;
+    let insert = "INSERT INTO account(id,value) VALUES(?,?)";
+    let (a, b) = tokio::join!(
+        c.nodes[1].execute_synced(insert, &["alice", "one"]),
+        c.nodes[2].execute_synced(insert, &["alice", "two"])
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    c.nodes[1]
+        .execute_synced(
+            "INSERT INTO profile(id,value) VALUES(?,?)",
+            &["alice", "profile"],
+        )
+        .await
+        .unwrap();
+    c.nodes[2]
+        .execute_synced("UPDATE account SET value=? WHERE id=?", &["new", "alice"])
+        .await
+        .unwrap();
+    eventually(|| {
+        c.nodes.iter().all(|n| {
+            count(
+                n,
+                "SELECT count(*) FROM synchronized.account WHERE value='new'",
+            ) == 1
+        })
+    })
+    .await;
+    c.nodes[1]
+        .execute_synced("DELETE FROM account WHERE id=?", &["alice"])
+        .await
+        .unwrap();
+    eventually(|| {
+        c.nodes.iter().all(|n| {
+            count(n, "SELECT count(*) FROM synchronized.account") == 0
+                && count(
+                    n,
+                    "SELECT count(*) FROM synchronized.profile WHERE value='profile'",
+                ) == 1
+        })
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_logs_join_and_acknowledges_admin_commands() {
+    use std::process::{Command, Stdio};
+
+    let c = Cluster::start(3).await;
+    let config = c.dir.join("cli.toml");
+    std::fs::write(&config, format!(
+        "[node]\nid='cli'\nlisten='127.0.0.1:0'\ndata_dir='{}'\nkey='node.key'\n[cluster]\nvoters=3\nseeds=[]",
+        c.dir.join("cli").display()
+    )).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_murmuration"));
+        cmd.env("MURMURATION_CONFIG", &config)
+            .env("RUST_LOG", "murmuration=info")
+            .env("TOKIO_WORKER_THREADS", "2");
+        cmd
+    };
+    let token = c.nodes[0].invite().await.unwrap();
+    let log = c.dir.join("cli.log");
+    let mut child = command()
+        .args(["join", &token])
+        .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
+        .spawn()
+        .unwrap();
+    let result = timeout(Duration::from_secs(15), async {
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            if command().arg("invite").output().unwrap().status.success() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        for args in [vec!["remove", "cli"], vec!["leave"]] {
+            let output = command().args(args).output().unwrap();
+            if !output.status.success() || output.stdout != b"ok\n" {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    if result != Ok(true) {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    let logs = std::fs::read_to_string(log).unwrap();
+    assert!(
+        result == Ok(true) && status.success() && logs.contains("joined mesh"),
+        "{logs}"
+    );
     c.finish().await;
 }

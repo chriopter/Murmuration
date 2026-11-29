@@ -186,7 +186,7 @@ impl ClientCertVerifier for Verifier {
     ) -> std::result::Result<ClientCertVerified, rustls::Error> {
         let pubkey = public(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if !matches!(self,Self::Members(s) if s.roster().is_ok_and(|r|r.peers.values().any(|p|p.key==pubkey) || !r.invites.is_empty()))
+        if !matches!(self,Self::Members(s) if s.roster().is_ok_and(|r|r.peers.values().any(|p|p.key==pubkey) || r.removed.contains(&pubkey) || !r.invites.is_empty()))
         {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
