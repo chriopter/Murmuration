@@ -1,5 +1,5 @@
 use crate::relation::{Relation, literal};
-use crate::{Result, Row, Value, err, mesh::wire::Packet, value::Bound};
+use crate::{Result, Row, Value, err, value::Bound};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 
@@ -110,26 +110,31 @@ impl Query {
         }
         Ok(())
     }
-    pub fn pages(&self, db: &Connection, mut send: impl FnMut(Packet) -> Result<()>) -> Result<()> {
+    pub fn pages(
+        &self,
+        path: &std::path::Path,
+        mut send: impl FnMut(Vec<Hit>) -> Result<()>,
+    ) -> Result<()> {
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(err)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(err)?;
+        let snapshot = db.transaction().map_err(err)?;
         const PAGE: usize = 900 * 1024;
-        let mut pending = Vec::new();
-        self.visit(db, |row| {
-            serde_json::to_writer(&mut pending, &row).map_err(err)?;
-            pending.push(b'\n');
-            while pending.len() >= PAGE {
-                let tail = pending.split_off(PAGE);
-                send(Packet {
-                    method: String::new(),
-                    data: std::mem::replace(&mut pending, tail),
-                })?;
+        let mut batch = Vec::new();
+        let mut size = 0;
+        self.visit(&snapshot, |row| {
+            let bytes = row.id.len() + row.value.len() + 32;
+            if !batch.is_empty() && size + bytes >= PAGE {
+                send(std::mem::take(&mut batch))?;
+                size = 0;
             }
+            size += bytes;
+            batch.push(row);
             Ok(())
         })?;
-        if !pending.is_empty() {
-            send(Packet {
-                method: String::new(),
-                data: pending,
-            })?;
+        if !batch.is_empty() {
+            send(batch)?;
         }
         Ok(())
     }
@@ -143,6 +148,33 @@ pub(crate) fn exact_id(predicate: &str, params: &[Value]) -> bool {
     params.len() == 1
         && left.trim().eq_ignore_ascii_case("id")
         && matches!(right.trim_start_matches('=').trim(), "?" | "?1")
+}
+
+// True when a conjunctive predicate (no OR) constrains `id = ?`.
+pub(crate) fn has_exact_id(predicate: &str) -> bool {
+    let sql = predicate
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if sql.contains(" or ") {
+        return false;
+    }
+    sql.split(" and ").any(|term| {
+        let term = term
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(term)
+            .trim();
+        let Some((left, right)) = term.split_once('=') else {
+            return false;
+        };
+        let rhs = right.trim_start_matches('=').trim();
+        left.trim() == "id"
+            && rhs
+                .strip_prefix('?')
+                .is_some_and(|d| d.is_empty() || d.chars().all(|c| c.is_ascii_digit()))
+    })
 }
 
 // Route simple bound comparisons and IN lists. For an OR every alternative

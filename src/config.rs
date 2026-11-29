@@ -2,14 +2,33 @@ use crate::{Result, err};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Peer {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub zone: String,
     pub id: u64,
     pub name: String,
     pub addr: SocketAddr,
     pub key: Vec<u8>,
+}
+// Empty zones were omitted from signed JSON admissions before zones were supported.
+impl Serialize for Peer {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let zone = !serializer.is_human_readable() || !self.zone.is_empty();
+        let mut peer = serializer.serialize_struct("Peer", 4 + usize::from(zone))?;
+        if zone {
+            peer.serialize_field("zone", &self.zone)?;
+        }
+        peer.serialize_field("id", &self.id)?;
+        peer.serialize_field("name", &self.name)?;
+        peer.serialize_field("addr", &self.addr)?;
+        peer.serialize_field("key", &self.key)?;
+        peer.end()
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

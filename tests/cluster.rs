@@ -1537,3 +1537,360 @@ async fn writers_rank_extra_holders_by_preferred_value_and_member_name() {
     }
     c.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_read_your_writes_immediately_after_synced_write() {
+    use murmuration::Value;
+    let c = Cluster::start(3).await;
+    let n = &c.nodes;
+    // Follower creates table and immediately reads it locally without any wait.
+    n[1].execute_synced(
+        "CREATE TABLE devices(id INTEGER PRIMARY KEY, pubkey BLOB NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&n[1], "SELECT count(*) FROM synchronized.devices"), 0);
+    for i in 1i64..=30 {
+        let follower = &n[1 + (i as usize % 2)];
+        let blob = vec![(i % 251) as u8; 1024];
+        follower
+            .execute_synced(
+                "INSERT INTO devices VALUES(?, ?)",
+                &[Value::Integer(i), Value::Blob(blob)],
+            )
+            .await
+            .unwrap();
+        // Read-your-writes: the follower's own app.db MUST already contain row `i`.
+        assert_eq!(
+            count(
+                follower,
+                &format!("SELECT count(*) FROM synchronized.devices WHERE id={i}")
+            ),
+            1,
+            "follower did not see its own committed write {i}"
+        );
+    }
+    // Concurrent burst across both followers: every caller sees its own write immediately.
+    let futs = (100i64..120).map(|i| {
+        let follower = n[1 + (i as usize % 2)].clone();
+        async move {
+            follower
+                .execute_synced(
+                    "INSERT INTO devices VALUES(?, ?)",
+                    &[Value::Integer(i), Value::Blob(vec![42; 256])],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                count(
+                    &follower,
+                    &format!("SELECT count(*) FROM synchronized.devices WHERE id={i}")
+                ),
+                1
+            );
+        }
+    });
+    join_all(futs).await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_synced_write_keeps_sql_lock_until_apply() {
+    let c = Cluster::start(3).await;
+    let n = &c.nodes;
+    n[0].execute_synced(
+        "CREATE TABLE log_items(id INTEGER PRIMARY KEY, tag TEXT)",
+        &[],
+    )
+    .await
+    .unwrap();
+    // Repeatedly cancel follower writes mid-flight while concurrent writes proceed.
+    // sql_lock must never be released before an in-flight Raft write finishes applying,
+    // so subsequent writes never hit "synced database changed during write".
+    for round in 0..5 {
+        let base = round * 10000;
+        let follower1 = n[1].clone();
+        let big_sql = format!(
+            "WITH RECURSIVE nums(x) AS (VALUES({base}) UNION ALL SELECT x+1 FROM nums WHERE x<{}) INSERT INTO log_items SELECT x, 'big' FROM nums",
+            base + 2000
+        );
+        let cancel_me = tokio::spawn(async move {
+            let _ = follower1.execute_synced(&big_sql, &[]).await;
+        });
+        sleep(Duration::from_millis(2)).await;
+        cancel_me.abort();
+        let _ = cancel_me.await;
+
+        let writers = (0..6).map(|j| {
+            let follower = n[1 + (j % 2)].clone();
+            let id = base + 5000 + j as i64;
+            async move {
+                follower
+                    .execute_synced(
+                        "INSERT INTO log_items VALUES(?, 'ok')",
+                        &[murmuration::Value::Integer(id)],
+                    )
+                    .await
+            }
+        });
+        for res in join_all(writers).await {
+            res.expect("subsequent write must not fail after a cancelled write");
+        }
+    }
+    assert_eq!(
+        count(
+            &n[0],
+            "SELECT count(*) FROM synchronized.log_items WHERE tag='ok'"
+        ),
+        30
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_empty_home_query_sends_zero_remote_rpcs() {
+    use murmuration::Value;
+    let c = Cluster::configured(
+        4,
+        r#"[tables.inbox]
+type = "stray"
+schema = "CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, to_node TEXT, seq INTEGER)"
+[tables.inbox.parity]
+preferred_nodes = ["to_node"]
+min_nodes = 2"#,
+    )
+    .await;
+    let n = &c.nodes;
+    // Plant a row directly on peer-0 claiming to_node = peer-1. If peer-1 or peer-3
+    // fanned out on an empty pinned home query, they would discover this planted row!
+    {
+        let mut db = n[0].connection().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO stray.inbox VALUES('planted', 'peer-1', 1)", [])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO stray.records(id,addr,value,blob,materialized) VALUES(?,?,'',0,1)",
+            ["inbox\0planted", "inbox\0peer-1"],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let home_param = [Value::Text("peer-1".into())];
+    // Querying pinned empty home on peer-1 itself must visit locally with 0 remote RPCs
+    // and trust the complete empty answer without fanning out.
+    let before_local = n[1].outbound_rpc_count();
+    for _ in 0..20 {
+        let res = n[1]
+            .query_stray("inbox", "to_node = ?", &home_param, "seq ASC", 50)
+            .await
+            .unwrap();
+        assert!(res.complete);
+        assert!(res.rows.is_empty());
+    }
+    let local_rpcs = n[1].outbound_rpc_count() - before_local;
+    assert!(
+        local_rpcs <= 1,
+        "20 pinned empty local queries triggered {local_rpcs} remote RPCs (expected 0; <=1 allowing a background tick)"
+    );
+
+    // Querying pinned empty home peer-1 from peer-3 must ask ONLY peer-1 (1 RPC/query),
+    // never fanning out to peer-0 or peer-2.
+    let before_remote = n[3].outbound_rpc_count();
+    for _ in 0..10 {
+        let res = n[3]
+            .query_stray("inbox", "to_node = ?", &home_param, "seq ASC", 50)
+            .await
+            .unwrap();
+        assert!(res.complete);
+        assert!(res.rows.is_empty());
+    }
+    let remote_rpcs = n[3].outbound_rpc_count() - before_remote;
+    assert!(
+        (10..=12).contains(&remote_rpcs),
+        "10 pinned empty remote queries triggered {remote_rpcs} RPCs (expected ~10, not 30 fan-out)"
+    );
+
+    // Also verify missing file returns io::ErrorKind::NotFound.
+    let missing_err = n[1]
+        .open_stray_file("inbox", "nonexistent")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_succeeds_with_holder_down_and_propagates_on_return() {
+    let mut c = Cluster::configured(
+        3,
+        r#"[tables.mail]
+type = "stray"
+[tables.mail.parity]
+preferred_nodes = ["home"]
+min_nodes = 2"#,
+    )
+    .await;
+    let mut r = row(42);
+    r.value = r#"{"home":"peer-1"}"#.into();
+    c.nodes[1].put_stray("mail", r.clone()).await.unwrap();
+    let holders = c.nodes[1].holders("mail\0peer-1");
+    assert_eq!(holders.len(), 2);
+    let spare = c.nodes.iter().position(|n| n.id() == holders[1]).unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[spare],
+            "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
+        ) == 1
+    })
+    .await;
+
+    // Kill the spare holder and immediately delete the row (before heartbeat notices it's down).
+    c.nodes[spare].stop().await.unwrap();
+    c.nodes[1].delete_stray("mail", &r.id).await.unwrap();
+    assert_eq!(
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL"
+        ),
+        1
+    );
+    assert!(c.nodes[1].get_stray("mail", &r.id).await.unwrap().is_none());
+
+    // Bring the spare back online; parity must propagate the tombstone to it.
+    c.nodes[spare] = Node::start(c.cfg[spare].clone()).await.unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[spare],
+            "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
+        ) == 0
+            && count(
+                &c.nodes[spare],
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+            ) == 1
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
+    let guard = CLUSTER_TEST.lock().await;
+    let example = include_str!("../murmuration.example.toml");
+    let config = Config::from_toml(&format!(
+        "{example}\n[tables.inbox]\ntype='stray'\nschema='CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, to_node TEXT)'\n[tables.inbox.parity]\npreferred_nodes=['to_node']\nmin_nodes=2"
+    ))
+    .unwrap();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "test-20node-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    let mut cfg = Vec::with_capacity(20);
+    let mut sockets = Vec::with_capacity(20);
+    for i in 0..20 {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = config.clone();
+        c.node.listen = socket.local_addr().unwrap();
+        c.node.data_dir = dir.join(i.to_string());
+        c.node.id = format!("peer-{i}");
+        c.node.zone = format!("zone-{}", i % 3);
+        c.cluster.voters = 5;
+        cfg.push(c);
+        sockets.push(Some(socket));
+    }
+    let leader = Node::from_listener(cfg[0].clone(), sockets[0].take().unwrap())
+        .await
+        .unwrap();
+    eventually(|| leader.leader() == Some(leader.id())).await;
+    let mut tokens = Vec::with_capacity(19);
+    for _ in 1..20 {
+        tokens.push(leader.invite().await.unwrap());
+    }
+    let mut nodes = vec![leader];
+    // Join all 19 followers concurrently.
+    let joined = join_all((1..20).map(|i| {
+        let c = cfg[i].clone();
+        let token = tokens[i - 1].clone();
+        let sock = sockets[i].take();
+        async move {
+            drop(sock);
+            Node::join(c, &token).await.unwrap()
+        }
+    }))
+    .await;
+    nodes.extend(joined);
+
+    let leader_id = nodes[0].id();
+    timeout(Duration::from_secs(30), async {
+        while !nodes
+            .iter()
+            .all(|n| n.leader() == Some(leader_id) && n.live_members().len() == 20)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("20-node cluster did not converge");
+
+    // Write stray rows so stray.db is populated, then wait for parity to settle.
+    for (i, node) in nodes.iter().enumerate() {
+        let r = Row {
+            id: format!("msg-{i:03}"),
+            value: format!(r#"{{"to_node":"peer-{i}"}}"#),
+            blob: None,
+        };
+        node.put_stray("inbox", r).await.unwrap();
+    }
+    timeout(Duration::from_secs(15), async {
+        while !nodes
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM stray.spread") == 0)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("parity did not settle");
+
+    // Allow initial startup/join probes to finish, then measure steady-state RPCs over 4 s
+    // (spanning > 1 old 3 s repair interval and 8 heartbeat ticks).
+    sleep(Duration::from_secs(1)).await;
+    let before: Vec<u64> = nodes.iter().map(|n| n.outbound_rpc_count()).collect();
+    let start = std::time::Instant::now();
+    sleep(Duration::from_secs(4)).await;
+    let elapsed = start.elapsed().as_secs_f64();
+    let deltas: Vec<u64> = nodes
+        .iter()
+        .zip(&before)
+        .map(|(n, b)| n.outbound_rpc_count() - b)
+        .collect();
+    let total_rpcs: u64 = deltas.iter().sum();
+    let total_rate = total_rpcs as f64 / elapsed;
+    let max_follower_rate = deltas[1..].iter().copied().max().unwrap_or(0) as f64 / elapsed;
+
+    // Before our scaling fixes: 20*19 = 380 pings/s + 19*10 = 190 Raft heartbeats/s + 3s repair scans
+    // (> 570 RPCs/s cluster-wide, ~19+ RPCs/s per follower).
+    // After our fixes: O(1) per follower (<= 2 pings/s) and O(N) total (~75 RPCs/s).
+    assert!(
+        max_follower_rate <= 4.0,
+        "steady-state follower RPC rate too high: {max_follower_rate:.1} RPCs/s (deltas={deltas:?})"
+    );
+    assert!(
+        total_rate <= 120.0,
+        "steady-state 20-node cluster RPC rate too high: {total_rate:.1} RPCs/s (deltas={deltas:?})"
+    );
+
+    for n in nodes {
+        n.stop().await.unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    drop(guard);
+}

@@ -1,16 +1,20 @@
-use crate::{Result, err};
-use futures_util::StreamExt;
+use crate::{Result, err, not_connected};
+use futures_util::{FutureExt, StreamExt};
 use openraft::{
     BasicNode, OptionalSend, Raft, StoredMembership, entry::RaftEntry, storage::*,
     type_config::alias::*,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fmt::Debug,
     ops::{Bound, RangeBounds},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
+use tokio::sync::watch;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Sql {
@@ -43,13 +47,19 @@ impl std::fmt::Display for Command {
 }
 openraft::declare_raft_types!(pub C: D=Command,R=bool,Node=BasicNode);
 pub type Group = Raft<C, Store>;
+
 #[derive(Clone)]
-pub struct Store(
-    pub Arc<Mutex<Connection>>,
-    Arc<Mutex<Connection>>,
-    crate::events::Events,
-);
-fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
+pub struct Store {
+    meta: Arc<Mutex<Connection>>,
+    app: Arc<Mutex<Connection>>,
+    app_path: Option<PathBuf>,
+    snapshot_install: Arc<Mutex<()>>,
+    roster: Arc<RwLock<Arc<Roster>>>,
+    events: crate::events::Events,
+    applied_watch: Arc<watch::Sender<u64>>,
+}
+
+fn encode_meta(v: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(err)
 }
 fn meta<T: DeserializeOwned>(c: &Connection, k: &str) -> Result<Option<T>> {
@@ -64,39 +74,136 @@ fn meta<T: DeserializeOwned>(c: &Connection, k: &str) -> Result<Option<T>> {
 fn set(c: &Connection, k: &str, v: &impl Serialize) -> Result<()> {
     c.execute(
         "REPLACE INTO raft_meta VALUES (?,?)",
-        params![k, encode(v)?],
+        params![k, encode_meta(v)?],
     )
     .map_err(err)?;
     Ok(())
 }
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotHeader {
+    sql_index: u64,
+    roster: Option<Roster>,
+}
+
+fn pack_snapshot(header: &SnapshotHeader, database: &[u8]) -> Result<Vec<u8>> {
+    let h = crate::codec::to_vec(header)?;
+    let hlen = u32::try_from(h.len()).map_err(err)?;
+    let mut out = Vec::with_capacity(4 + h.len() + database.len());
+    out.extend_from_slice(&hlen.to_be_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(database);
+    Ok(out)
+}
+
+fn unpack_snapshot(bytes: &[u8]) -> Result<(SnapshotHeader, &[u8])> {
+    if bytes.len() < 4 {
+        return Err(err("truncated snapshot header"));
+    }
+    let hlen = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if bytes.len() < 4 + hlen {
+        return Err(err("truncated snapshot payload"));
+    }
+    let header: SnapshotHeader = crate::codec::from_slice(&bytes[4..4 + hlen])?;
+    Ok((header, &bytes[4 + hlen..]))
+}
+
 impl Store {
     pub fn events(&self) -> &crate::events::Events {
-        &self.2
+        &self.events
     }
     pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
-        let _app = self.1.lock().unwrap();
+        let _app = self.app.lock().unwrap();
         self.events().subscribe(table)
     }
-    pub fn init(c: Connection, mut app: Connection) -> Result<Self> {
-        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);").map_err(err)?;
+    #[cfg(test)]
+    pub fn init(c: Connection, app: Connection) -> Result<Self> {
+        Self::init_at(None, c, app)
+    }
+    pub fn init_at(app_path: Option<PathBuf>, c: Connection, mut app: Connection) -> Result<Self> {
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA wal_autocheckpoint=16384;
+             PRAGMA busy_timeout=5000;
+             CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);",
+        )
+        .map_err(err)?;
         if c.table_exists(None, "records").map_err(err)? {
             return Err(err(
                 "legacy fixed-schema database requires export and import into a new cluster",
             ));
         }
-        app.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON")
-            .map_err(err)?;
+        app.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA wal_autocheckpoint=16384;
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
+        )
+        .map_err(err)?;
         if let Some(bytes) = database(&c)? {
             publish(&mut app, &bytes)?;
             c.execute("DELETE FROM raft_meta WHERE key='database'", [])
                 .map_err(err)?;
         }
-        Ok(Self(
-            Arc::new(Mutex::new(c)),
-            Arc::new(Mutex::new(app)),
-            Default::default(),
-        ))
+        if let Some(ref path) = app_path {
+            // The image already carries the SQL index. After a crash publish it
+            // only if the matching Raft metadata transaction committed.
+            let pending = path.with_added_extension("pending");
+            if pending.exists() {
+                let source = memory(&std::fs::read(&pending)?)?;
+                if database_index(&source)? == meta(&c, "sql_index")?.unwrap_or(0) {
+                    copy_database(&source, &mut app)?;
+                }
+                std::fs::remove_file(pending)?;
+            }
+        }
+        let initial_roster: Roster = meta(&c, "roster")?.unwrap_or_default();
+        let initial_applied = applied(&c)?.0.map_or(0, |id| id.index);
+        Ok(Self {
+            meta: Arc::new(Mutex::new(c)),
+            app: Arc::new(Mutex::new(app)),
+            app_path,
+            snapshot_install: Default::default(),
+            roster: Arc::new(RwLock::new(Arc::new(initial_roster))),
+            events: Default::default(),
+            applied_watch: Arc::new(watch::Sender::new(initial_applied)),
+        })
+    }
+
+    pub async fn wait_applied(
+        &self,
+        index: u64,
+        budget: Duration,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut rx = self.applied_watch.subscribe();
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(budget, rx.wait_for(|&applied| applied >= index)) => {
+                match res {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(_)) => Err(not_connected("store closed while waiting for local apply")),
+                    Err(_) => Err(not_connected(format!(
+                        "follower apply timed out waiting for log index {index}"
+                    ))),
+                }
+            }
+            _ = stop.wait_for(|stopped| *stopped) => Err(not_connected("node stopped while waiting for local apply")),
+        }
+    }
+
+    pub async fn prepare_async(
+        &self,
+        statements: crate::value::Statements,
+        file: Option<Attachment>,
+    ) -> Result<(Command, crate::value::Results)> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.prepare(&statements, file.as_ref()))
+            .await
+            .map_err(err)?
     }
 
     pub fn prepare(
@@ -106,9 +213,9 @@ impl Store {
     ) -> Result<(Command, crate::value::Results)> {
         use rusqlite::fallible_iterator::FallibleIterator;
         use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
-        let c = self.0.lock().unwrap();
+        let c = self.meta.lock().unwrap();
         let base = meta(&c, "sql_index")?.unwrap_or(0);
-        let mut app = self.1.lock().unwrap();
+        let mut app = self.app.lock().unwrap();
         drop(c);
         let db = &mut *app;
         db.execute_batch("BEGIN").map_err(err)?;
@@ -368,7 +475,7 @@ impl Drop for Capture<'_> {
         unsafe { rusqlite::ffi::sqlite3session_delete(self.1) };
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Attachment {
     pub table: String,
     pub key: String,
@@ -402,15 +509,12 @@ fn publish(app: &mut Connection, bytes: &[u8]) -> Result<()> {
 fn copy_database(source: &Connection, app: &mut Connection) -> Result<()> {
     rusqlite::backup::Backup::new(source, app)
         .map_err(err)?
-        .run_to_completion(128, std::time::Duration::from_millis(1), None)
+        .run_to_completion(1024, Duration::ZERO, None)
         .map_err(err)
 }
 fn snapshot_database(app: &Connection) -> Result<Vec<u8>> {
     let mut db = memory(&[])?;
-    rusqlite::backup::Backup::new(app, &mut db)
-        .map_err(err)?
-        .run_to_completion(128, std::time::Duration::from_millis(1), None)
-        .map_err(err)?;
+    copy_database(app, &mut db)?;
     let mut bytes = db.serialize(rusqlite::MAIN_DB).map_err(err)?.to_vec();
     // Deserialized databases run without a WAL file.
     bytes[18..20].fill(1);
@@ -599,6 +703,16 @@ fn changeset_events(
     Ok(())
 }
 
+fn database_index(db: &Connection) -> Result<u64> {
+    let high: i32 = db
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .map_err(err)?;
+    let low: i32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(err)?;
+    Ok(u64::from(high as u32) << 32 | u64::from(low as u32))
+}
+
 fn apply_sql(
     app: &mut Connection,
     index: u64,
@@ -610,17 +724,13 @@ fn apply_sql(
     let tx = app.transaction().map_err(err)?;
     // Store the 64-bit index in SQLite's two application-owned header fields.
     // A crash after this commit but before raft_meta commits replays the same entry.
-    let high: i32 = tx
-        .query_row("PRAGMA application_id", [], |r| r.get(0))
-        .map_err(err)?;
-    let low: i32 = tx
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(err)?;
-    if (u64::from(high as u32) << 32 | u64::from(low as u32)) == index {
+    if database_index(&tx)? == index {
         return Ok(());
     }
     // DDL can create, rename or drop populated tables outside a changeset.
-    let before = if operations.iter().any(|op| matches!(op, Operation::Ddl(_))) {
+    let before = if operations.iter().any(|op| matches!(op, Operation::Ddl(_)))
+        && !events.watched_tables().is_empty()
+    {
         Some(watched_rows(&tx, events)?)
     } else {
         None
@@ -643,7 +753,7 @@ fn apply_sql(
                 tx.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
                     .map_err(err)?;
                 result.map_err(err)?;
-                if before.is_none() {
+                if before.is_none() && !events.watched_tables().is_empty() {
                     changeset_events(&tx, &bytes, events, &mut pending)?;
                 }
             }
@@ -679,19 +789,27 @@ impl RaftLogReader<C> for Store {
             Bound::Excluded(0) => return Ok(vec![]),
             Bound::Excluded(n) => n - 1,
         };
-        let c = self.0.lock().unwrap();
-        let mut s = c
-            .prepare_cached("SELECT entry FROM raft_log WHERE idx BETWEEN ? AND ? ORDER BY idx")
-            .map_err(err)?;
-        s.query_map(params![lo as i64, hi.min(i64::MAX as u64) as i64], |r| {
-            r.get::<_, Vec<u8>>(0)
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = meta_db.lock().unwrap();
+            let mut s = c
+                .prepare_cached("SELECT entry FROM raft_log WHERE idx BETWEEN ? AND ? ORDER BY idx")
+                .map_err(err)?;
+            s.query_map(params![lo as i64, hi.min(i64::MAX as u64) as i64], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .map_err(err)?
+            .map(|b| crate::codec::log_entry(&b.map_err(err)?))
+            .collect()
         })
+        .await
         .map_err(err)?
-        .map(|b| serde_json::from_slice(&b.map_err(err)?).map_err(err))
-        .collect()
     }
     async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>> {
-        meta(&self.0.lock().unwrap(), "vote")
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || meta(&meta_db.lock().unwrap(), "vote"))
+            .await
+            .map_err(err)?
     }
 }
 impl RaftLogStorage<C> for Store {
@@ -700,189 +818,268 @@ impl RaftLogStorage<C> for Store {
         self.clone()
     }
     async fn get_log_state(&mut self) -> Result<LogState<C>> {
-        let c = self.0.lock().unwrap();
-        let last_purged_log_id = meta(&c, "purged")?;
-        let bytes: Option<Vec<u8>> = c
-            .query_row(
-                "SELECT entry FROM raft_log ORDER BY idx DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(err)?;
-        let last_log_id = bytes
-            .map(|b| serde_json::from_slice::<EntryOf<C>>(&b).map(|e| e.log_id()))
-            .transpose()
-            .map_err(err)?
-            .or(last_purged_log_id);
-        Ok(LogState {
-            last_log_id,
-            last_purged_log_id,
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = meta_db.lock().unwrap();
+            let last_purged_log_id = meta(&c, "purged")?;
+            let bytes: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT entry FROM raft_log ORDER BY idx DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            let last_log_id = bytes
+                .map(|b| crate::codec::log_entry(&b).map(|e| e.log_id()))
+                .transpose()?
+                .or(last_purged_log_id);
+            Ok(LogState {
+                last_log_id,
+                last_purged_log_id,
+            })
         })
+        .await
+        .map_err(err)?
     }
     async fn save_vote(&mut self, v: &VoteOf<C>) -> Result<()> {
-        set(&self.0.lock().unwrap(), "vote", v)
+        let meta_db = self.meta.clone();
+        let v = *v;
+        tokio::task::spawn_blocking(move || set(&meta_db.lock().unwrap(), "vote", &v))
+            .await
+            .map_err(err)?
     }
     async fn save_committed(&mut self, v: Option<LogIdOf<C>>) -> Result<()> {
-        set(&self.0.lock().unwrap(), "commit", &v)
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || set(&meta_db.lock().unwrap(), "commit", &v))
+            .await
+            .map_err(err)?
     }
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>> {
-        Ok(meta(&self.0.lock().unwrap(), "commit")?.flatten())
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || Ok(meta(&meta_db.lock().unwrap(), "commit")?.flatten()))
+            .await
+            .map_err(err)?
     }
     async fn append<I>(&mut self, entries: I, cb: IOFlushed<C>) -> Result<()>
     where
         I: IntoIterator<Item = EntryOf<C>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let result = (|| {
-            let mut c = self.0.lock().unwrap();
-            let tx = c.transaction().map_err(err)?;
-            for e in entries {
-                tx.execute(
-                    "REPLACE INTO raft_log VALUES (?,?)",
-                    params![e.log_id().index as i64, encode(&e)?],
-                )
-                .map_err(err)?;
-            }
-            tx.commit().map_err(err)
-        })();
-        cb.io_completed(result.as_ref().map(|_| ()).map_err(err));
-        result
+        let meta_db = self.meta.clone();
+        let batch: Vec<EntryOf<C>> = entries.into_iter().collect();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let mut c = meta_db.lock().unwrap();
+                let tx = c.transaction().map_err(err)?;
+                {
+                    let mut stmt = tx
+                        .prepare_cached("REPLACE INTO raft_log VALUES (?,?)")
+                        .map_err(err)?;
+                    for e in batch {
+                        stmt.execute(params![e.log_id().index as i64, crate::codec::to_vec(&e)?])
+                            .map_err(err)?;
+                    }
+                }
+                tx.commit().map_err(err)
+            })();
+            cb.io_completed(result.as_ref().map(|_| ()).map_err(err));
+            result
+        })
+        .await
+        .map_err(err)?
     }
     async fn truncate_after(&mut self, id: Option<LogIdOf<C>>) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM raft_log WHERE idx>?",
-                [id.map_or(-1, |l| l.index as i64)],
-            )
-            .map_err(err)?;
-        Ok(())
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || {
+            meta_db
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM raft_log WHERE idx>?",
+                    [id.map_or(-1, |l| l.index as i64)],
+                )
+                .map_err(err)?;
+            Ok(())
+        })
+        .await
+        .map_err(err)?
     }
     async fn purge(&mut self, id: LogIdOf<C>) -> Result<()> {
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction().map_err(err)?;
-        tx.execute("DELETE FROM raft_log WHERE idx<=?", [id.index as i64])
-            .map_err(err)?;
-        set(&tx, "purged", &id)?;
-        tx.commit().map_err(err)
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = meta_db.lock().unwrap();
+            let tx = c.transaction().map_err(err)?;
+            tx.execute("DELETE FROM raft_log WHERE idx<=?", [id.index as i64])
+                .map_err(err)?;
+            set(&tx, "purged", &id)?;
+            tx.commit().map_err(err)
+        })
+        .await
+        .map_err(err)?
     }
 }
+
 type Applied = (Option<LogIdOf<C>>, StoredMembershipOf<C>);
 fn applied(c: &Connection) -> Result<Applied> {
     Ok((meta(c, "applied")?, meta(c, "members")?.unwrap_or_default()))
 }
-#[derive(Serialize, Deserialize)]
-struct Image {
-    database: Vec<u8>,
-    sql_index: u64,
-    roster: Option<Roster>,
-}
+
 impl RaftSnapshotBuilder<C> for Store {
     type SnapshotData = Vec<u8>;
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, Vec<u8>>> {
-        let c = self.0.lock().unwrap();
-        let (last_log_id, last_membership) = applied(&c)?;
-        Ok(Snapshot {
-            meta: SnapshotMeta {
-                last_log_id,
-                last_membership,
-            },
-            snapshot: encode(&Image {
-                database: snapshot_database(&self.1.lock().unwrap())?,
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Serialize the pin with snapshot installation, whose database copy runs off meta.
+            let install = store.snapshot_install.lock().unwrap();
+            let ro = store
+                .app_path
+                .as_ref()
+                .map(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY))
+                .transpose()
+                .map_err(err)?;
+            let c = store.meta.lock().unwrap();
+            let (last_log_id, last_membership) = applied(&c)?;
+            let header = SnapshotHeader {
                 sql_index: meta(&c, "sql_index")?.unwrap_or(0),
                 roster: meta(&c, "roster")?,
-            })?,
+            };
+            let database = if let Some(ro) = ro {
+                ro.execute_batch("BEGIN; SELECT rootpage FROM sqlite_schema LIMIT 1")
+                    .map_err(err)?;
+                drop(c);
+                drop(install);
+                snapshot_database(&ro)?
+            } else {
+                let app = store.app.lock().unwrap();
+                drop(c);
+                drop(install);
+                snapshot_database(&app)?
+            };
+            Ok(Snapshot {
+                meta: SnapshotMeta {
+                    last_log_id,
+                    last_membership,
+                },
+                snapshot: pack_snapshot(&header, &database)?,
+            })
         })
+        .await
+        .map_err(err)?
     }
 }
+
 impl RaftStateMachine<C> for Store {
     type SnapshotData = Vec<u8>;
     type SnapshotBuilder = Self;
     async fn applied_state(&mut self) -> Result<Applied> {
-        applied(&self.0.lock().unwrap())
+        let meta_db = self.meta.clone();
+        tokio::task::spawn_blocking(move || applied(&meta_db.lock().unwrap()))
+            .await
+            .map_err(err)?
     }
     async fn apply<S>(&mut self, mut entries: S) -> Result<()>
     where
         S: futures_util::Stream<Item = Result<EntryResponder<C>>> + Unpin + OptionalSend,
     {
-        while let Some(item) = entries.next().await {
-            let (e, reply) = item?;
-            let id = e.log_id();
-            let mut c = self.0.lock().unwrap();
-            let tx = c.transaction().map_err(err)?;
-            use openraft::impls::EntryPayload::*;
-            let won = match e.payload {
-                Blank => true,
-                Membership(m) => {
-                    set(&tx, "members", &StoredMembership::new(Some(id), m))?;
-                    true
-                }
-                Normal(Command::Sql { base, operations }) => {
-                    if base != meta(&tx, "sql_index")?.unwrap_or(0) {
-                        false
-                    } else {
-                        let mut app = self.1.lock().unwrap();
-                        apply_sql(&mut app, id.index, operations, &self.2)?;
-                        set(&tx, "sql_index", &id.index)?;
-                        true
-                    }
-                }
-                Normal(cmd @ (Command::Invite(_) | Command::Admit { .. } | Command::Remove(_))) => {
-                    if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
-                        true
-                    } else {
-                        let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
-                        let changed = match cmd {
-                            Command::Invite(t) => r.invites.insert(t),
-                            Command::Remove(id) => r.peers.remove(&id).is_some_and(|peer| {
-                                r.removed.insert(peer.key);
-                                true
-                            }),
-                            Command::Admit {
-                                token,
-                                peer,
-                                signer,
-                                signature,
-                            } => {
-                                let valid = r.peers.get(&signer).is_some_and(|p| {
-                                    aws_lc_rs::signature::UnparsedPublicKey::new(
-                                        &aws_lc_rs::signature::ED25519,
-                                        &p.key,
-                                    )
-                                    .verify(&serde_json::to_vec(&peer).unwrap(), &signature)
-                                    .is_ok()
-                                });
-                                if valid
-                                    && !r.peers.contains_key(&peer.id)
-                                    && !r
-                                        .peers
-                                        .values()
-                                        .any(|p| p.name == peer.name || p.addr == peer.addr)
-                                    && r.invites.remove(&token)
-                                {
-                                    r.removed.remove(&peer.key);
-                                    r.peers.insert(peer.id, peer);
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => unreachable!(),
-                        };
-                        if changed {
-                            set(&tx, "roster", &r)?
-                        }
-                        changed
-                    }
-                }
-            };
-            set(&tx, "applied", &id)?;
-            tx.commit().map_err(err)?;
-            if let Some(r) = reply {
-                r.send(won)
+        while let Some(first) = entries.next().await {
+            let mut batch = vec![first?];
+            while let Some(Some(next)) = entries.next().now_or_never() {
+                batch.push(next?);
             }
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || {
+                for (e, reply) in batch {
+                    let id = e.log_id();
+                    let mut c = store.meta.lock().unwrap();
+                    let tx = c.transaction().map_err(err)?;
+                    let mut updated_roster: Option<Roster> = None;
+                    use openraft::impls::EntryPayload::*;
+                    let won = match e.payload {
+                        Blank => true,
+                        Membership(m) => {
+                            set(&tx, "members", &StoredMembership::new(Some(id), m))?;
+                            true
+                        }
+                        Normal(Command::Sql { base, operations }) => {
+                            if base != meta(&tx, "sql_index")?.unwrap_or(0) {
+                                false
+                            } else {
+                                let mut app = store.app.lock().unwrap();
+                                apply_sql(&mut app, id.index, operations, &store.events)?;
+                                set(&tx, "sql_index", &id.index)?;
+                                true
+                            }
+                        }
+                        Normal(
+                            cmd @ (Command::Invite(_) | Command::Admit { .. } | Command::Remove(_)),
+                        ) => {
+                            if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
+                                true
+                            } else {
+                                let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
+                                let changed = match cmd {
+                                    Command::Invite(t) => r.invites.insert(t),
+                                    Command::Remove(id) => {
+                                        r.peers.remove(&id).is_some_and(|peer| {
+                                            r.removed.insert(peer.key);
+                                            true
+                                        })
+                                    }
+                                    Command::Admit {
+                                        token,
+                                        peer,
+                                        signer,
+                                        signature,
+                                    } => {
+                                        let valid = r.peers.get(&signer).is_some_and(|p| {
+                                            aws_lc_rs::signature::UnparsedPublicKey::new(
+                                                &aws_lc_rs::signature::ED25519,
+                                                &p.key,
+                                            )
+                                            .verify(&serde_json::to_vec(&peer).unwrap(), &signature)
+                                            .is_ok()
+                                        });
+                                        if valid
+                                            && !r.peers.contains_key(&peer.id)
+                                            && !r
+                                                .peers
+                                                .values()
+                                                .any(|p| p.name == peer.name || p.addr == peer.addr)
+                                            && r.invites.remove(&token)
+                                        {
+                                            r.removed.remove(&peer.key);
+                                            r.peers.insert(peer.id, peer);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                if changed {
+                                    set(&tx, "roster", &r)?;
+                                    updated_roster = Some(r);
+                                }
+                                changed
+                            }
+                        }
+                    };
+                    set(&tx, "applied", &id)?;
+                    tx.commit().map_err(err)?;
+                    if let Some(r) = updated_roster {
+                        *store.roster.write().unwrap() = Arc::new(r);
+                    }
+                    drop(c);
+                    store.applied_watch.send_replace(id.index);
+                    if let Some(r) = reply {
+                        r.send(won)
+                    }
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await
+            .map_err(err)??;
         }
         Ok(())
     }
@@ -890,34 +1087,76 @@ impl RaftStateMachine<C> for Store {
         self.clone()
     }
     async fn install_snapshot(&mut self, m: &SnapshotMetaOf<C>, bytes: Vec<u8>) -> Result<()> {
-        let image: Image = serde_json::from_slice(&bytes).map_err(err)?;
-        let mut c = self.0.lock().unwrap();
-        let tx = c.transaction().map_err(err)?;
-        tx.execute(
-            "REPLACE INTO raft_meta VALUES('database',?)",
-            [&image.database],
-        )
-        .map_err(err)?;
-        set(&tx, "sql_index", &image.sql_index)?;
-        if let Some(r) = image.roster
-            && meta::<u64>(&tx, "roster_through")?
-                .is_none_or(|through| m.last_log_id.is_some_and(|id| id.index >= through))
-        {
-            set(&tx, "roster", &r)?;
-        }
-        set(&tx, "applied", &m.last_log_id)?;
-        set(&tx, "members", &m.last_membership)?;
-        tx.commit().map_err(err)?;
-        let mut app = self.1.lock().unwrap();
-        let source = memory(&image.database)?;
-        let pending = diff_rows(watched_rows(&app, self.events())?, &source)?;
-        copy_database(&source, &mut app)?;
-        for event in pending {
-            self.events().send(event);
-        }
-        c.execute("DELETE FROM raft_meta WHERE key='database'", [])
-            .map_err(err)?;
-        Ok(())
+        let store = self.clone();
+        let m = m.clone();
+        tokio::task::spawn_blocking(move || {
+            let (header, db_bytes) = unpack_snapshot(&bytes)?;
+            // Validate and load incoming SQLite bytes off all Store locks.
+            if !db_bytes.starts_with(b"SQLite format 3\0") {
+                return Err(err("invalid SQLite snapshot"));
+            }
+            let source = memory(db_bytes)?;
+            if database_index(&source)? != header.sql_index {
+                return Err(err("snapshot SQL index mismatch"));
+            }
+            let _install = store.snapshot_install.lock().unwrap();
+            let pending_file = store
+                .app_path
+                .as_ref()
+                .map(|p| p.with_added_extension("pending"));
+            if let Some(ref pending) = pending_file {
+                use std::io::Write;
+                let tmp = pending.with_added_extension("tmp");
+                let mut staged = std::fs::File::create(&tmp)?;
+                staged.write_all(db_bytes)?;
+                staged.sync_all()?;
+                std::fs::rename(tmp, pending)?;
+                std::fs::File::open(pending.parent().unwrap())?.sync_all()?;
+            }
+            let mut c = store.meta.lock().unwrap();
+            let mut app = store.app.lock().unwrap();
+            {
+                let tx = c.transaction().map_err(err)?;
+                set(&tx, "sql_index", &header.sql_index)?;
+                let mut updated = None;
+                if let Some(r) = header.roster
+                    && meta::<u64>(&tx, "roster_through")?
+                        .is_none_or(|through| m.last_log_id.is_some_and(|id| id.index >= through))
+                {
+                    set(&tx, "roster", &r)?;
+                    updated = Some(r);
+                }
+                set(&tx, "applied", &m.last_log_id)?;
+                set(&tx, "members", &m.last_membership)?;
+                tx.commit().map_err(err)?;
+                if let Some(r) = updated {
+                    *store.roster.write().unwrap() = Arc::new(r);
+                }
+            }
+            drop(c);
+            let pending_events = {
+                let events = if store.events.watched_tables().is_empty() {
+                    Vec::new()
+                } else {
+                    diff_rows(watched_rows(&app, &store.events)?, &source)?
+                };
+                copy_database(&source, &mut app)?;
+                events
+            };
+            drop(app);
+            if let Some(pending) = pending_file {
+                std::fs::remove_file(pending)?;
+            }
+            for event in pending_events {
+                store.events.send(event);
+            }
+            if let Some(id) = m.last_log_id {
+                store.applied_watch.send_replace(id.index);
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(err)?
     }
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C, Vec<u8>>>> {
         if self.applied_state().await?.0.is_none() {
@@ -936,11 +1175,11 @@ pub(crate) struct Roster {
     pub invites: std::collections::BTreeSet<Vec<u8>>,
 }
 impl Store {
-    pub(crate) fn roster(&self) -> Result<Roster> {
-        Ok(meta(&self.0.lock().unwrap(), "roster")?.unwrap_or_default())
+    pub(crate) fn roster(&self) -> Arc<Roster> {
+        self.roster.read().unwrap().clone()
     }
     pub(crate) fn admission(&self) -> Result<(Roster, u64)> {
-        let c = self.0.lock().unwrap();
+        let c = self.meta.lock().unwrap();
         Ok((
             meta(&c, "roster")?.unwrap_or_default(),
             applied(&c)?
@@ -949,20 +1188,28 @@ impl Store {
                 .index,
         ))
     }
+    pub(crate) async fn admission_async(&self) -> Result<(Roster, u64)> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.admission())
+            .await
+            .map_err(err)?
+    }
     pub(crate) fn membership_index(&self) -> Result<u64> {
-        let c = self.0.lock().unwrap();
+        let c = self.meta.lock().unwrap();
         Ok(meta::<u64>(&c, "roster_through")?
             .unwrap_or(0)
             .max(applied(&c)?.0.map_or(0, |id| id.index)))
     }
     pub(crate) fn seed(&self, r: Roster, through: Option<u64>) -> Result<()> {
-        let mut c = self.0.lock().unwrap();
+        let mut c = self.meta.lock().unwrap();
         let tx = c.transaction().map_err(err)?;
         set(&tx, "roster", &r)?;
         if let Some(index) = through {
             set(&tx, "roster_through", &index)?
         }
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        *self.roster.write().unwrap() = Arc::new(r);
+        Ok(())
     }
 }
 
@@ -974,7 +1221,7 @@ async fn snapshot_events_describe_committed_differences() {
     )
     .unwrap();
     store
-        .1
+        .app
         .lock()
         .unwrap()
         .execute_batch(
@@ -983,7 +1230,7 @@ async fn snapshot_events_describe_committed_differences() {
         .unwrap();
     let snapshot = store.build_snapshot().await.unwrap();
     store
-        .1
+        .app
         .lock()
         .unwrap()
         .execute_batch("DELETE FROM things WHERE k=1; INSERT INTO things VALUES(3)")
@@ -1002,4 +1249,146 @@ async fn snapshot_events_describe_committed_differences() {
         (crate::RowEventKind::Deleted, "3")
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn disk_snapshot_builds_from_readonly_connection_without_json_bloat() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = Connection::open(dir.path().join("synchronized.db")).unwrap();
+    let app_path = dir.path().join("app.db");
+    let app = Connection::open(&app_path).unwrap();
+    let mut store = Store::init_at(Some(app_path.clone()), meta, app).unwrap();
+    store
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB);
+             INSERT INTO blobs VALUES(1, randomblob(65536));",
+        )
+        .unwrap();
+    let snapshot = store.build_snapshot().await.unwrap();
+    // Raw SQLite bytes + tiny header must be well under JSON's ~3.5x expansion.
+    assert!(
+        snapshot.snapshot.len() < 128 * 1024,
+        "snapshot was {} bytes",
+        snapshot.snapshot.len()
+    );
+    // Verify install works on a fresh disk store.
+    let dir2 = tempfile::tempdir().unwrap();
+    let app2_path = dir2.path().join("app.db");
+    let mut store2 = Store::init_at(
+        Some(app2_path.clone()),
+        Connection::open(dir2.path().join("synchronized.db")).unwrap(),
+        Connection::open(&app2_path).unwrap(),
+    )
+    .unwrap();
+    store2
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    let len: i64 = store2
+        .app
+        .lock()
+        .unwrap()
+        .query_row("SELECT length(data) FROM blobs WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(len, 65536);
+}
+
+#[tokio::test]
+async fn disk_snapshot_builds_cleanly_during_concurrent_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        Some(app_path.clone()),
+        Connection::open(dir.path().join("synchronized.db")).unwrap(),
+        Connection::open(&app_path).unwrap(),
+    )
+    .unwrap();
+    store
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT)")
+        .unwrap();
+    let app_writer = store.app.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        for i in 0..200 {
+            let db = app_writer.lock().unwrap();
+            db.execute("INSERT INTO items VALUES(?, 'hello')", [i])
+                .unwrap();
+            drop(db);
+            std::thread::yield_now();
+        }
+    });
+    let mut snapshots = Vec::new();
+    for _ in 0..5 {
+        snapshots.push(store.build_snapshot().await.unwrap());
+    }
+    writer.await.unwrap();
+    for snap in snapshots {
+        let (_hdr, db_bytes) = unpack_snapshot(&snap.snapshot).unwrap();
+        let mem = memory(db_bytes).unwrap();
+        let count: i64 = mem
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert!((0..=200).contains(&count));
+    }
+}
+
+#[test]
+fn restart_publishes_only_a_committed_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let open = || {
+        Store::init_at(
+            Some(path.clone()),
+            Connection::open(dir.path().join("meta.db")).unwrap(),
+            Connection::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let store = open();
+    let source = Connection::open_in_memory().unwrap();
+    source
+        .execute_batch("PRAGMA user_version=7; CREATE TABLE installed(id)")
+        .unwrap();
+    let image = snapshot_database(&source).unwrap();
+    for committed in [false, true] {
+        std::fs::write(path.with_added_extension("pending"), &image).unwrap();
+        if committed {
+            set(&store.meta.lock().unwrap(), "sql_index", &7).unwrap();
+        }
+        let reopened = open();
+        assert_eq!(
+            reopened
+                .app
+                .lock()
+                .unwrap()
+                .table_exists(None, "installed")
+                .unwrap(),
+            committed
+        );
+        assert!(!path.with_added_extension("pending").exists());
+    }
+}
+
+#[tokio::test]
+async fn follower_wait_observes_stop_before_subscribing() {
+    let store = Store::init(
+        Connection::open_in_memory().unwrap(),
+        Connection::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    let stop = watch::Sender::new(true);
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        store.wait_applied(1, Duration::from_secs(30), &mut stop.subscribe()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
 }

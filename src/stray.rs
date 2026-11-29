@@ -1,4 +1,4 @@
-use crate::{Result, RowEvent, RowEventKind, err, events::Events, relation::Relation};
+use crate::{Result, RowEvent, RowEventKind, err, events::Events, not_found, relation::Relation};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,6 +11,7 @@ use std::{
 pub struct Row {
     pub id: String,
     pub value: String,
+    #[serde(default)]
     pub blob: Option<Vec<u8>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,12 +54,32 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
+// A stored copy has historically been acknowledged with JSON null.
 #[derive(Serialize, Deserialize)]
+enum Release {
+    Released,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "Option<Release>", into = "Option<Release>")]
 pub(crate) enum CopyAck {
     Released,
-    // Preserve the existing null acknowledgement for a successful merge.
-    #[serde(untagged)]
     Stored,
+}
+impl From<Option<Release>> for CopyAck {
+    fn from(value: Option<Release>) -> Self {
+        match value {
+            Some(_) => Self::Released,
+            None => Self::Stored,
+        }
+    }
+}
+impl From<CopyAck> for Option<Release> {
+    fn from(value: CopyAck) -> Self {
+        match value {
+            CopyAck::Released => Some(Release::Released),
+            CopyAck::Stored => None,
+        }
+    }
 }
 impl CopyAck {
     pub fn require_stored(self) -> Result<()> {
@@ -81,7 +102,13 @@ impl Target {
         events: Events,
     ) -> Result<Self> {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
-        db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER);CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);").map_err(err)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA wal_autocheckpoint=16384;
+            PRAGMA busy_timeout=5000;
+            CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER);
+            CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);
+            CREATE INDEX IF NOT EXISTS by_deleted ON records(deleted) WHERE deleted IS NOT NULL;").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
@@ -162,7 +189,7 @@ impl Target {
         for file in fs::read_dir(&dir)? {
             let file = file?;
             let name = file.file_name();
-            if name == "incoming" {
+            if name.to_str().is_some_and(|n| n.starts_with("incoming")) {
                 fs::remove_file(file.path())?;
             } else if let Some(slot) = name.to_str().and_then(|n| n.parse::<i64>().ok()) {
                 let used: bool = db
@@ -233,27 +260,24 @@ impl Target {
         record.deleted = Some(now());
         Ok(Some(record))
     }
-    pub fn records(&self) -> Result<Vec<Record>> {
-        let mut q = self
-            .db
-            .prepare_cached(
-                "SELECT slot,id,addr,value,blob,deleted,written FROM records ORDER BY id",
-            )
-            .map_err(err)?;
-        let mut rows = q.query([]).map_err(err)?;
+    pub fn batch(
+        &self,
+        after_slot: i64,
+        limit: usize,
+        pending: bool,
+    ) -> Result<Vec<(i64, Record)>> {
+        let sql = if pending {
+            "SELECT slot,id,addr,value,blob,deleted,written FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
+        } else {
+            "SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE slot>? ORDER BY slot LIMIT ?"
+        };
+        let mut q = self.db.prepare_cached(sql).map_err(err)?;
+        let mut rows = q.query(params![after_slot, limit as i64]).map_err(err)?;
         let mut out = Vec::new();
-        while let Some(r) = rows.next().map_err(err)? {
-            out.push(self.record(r)?);
+        while let Some(row) = rows.next().map_err(err)? {
+            out.push((row.get(0).map_err(err)?, self.record(row)?));
         }
         Ok(out)
-    }
-    pub fn next_after(&self, slot: i64) -> Result<Option<(i64, Record)>> {
-        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE slot>? ORDER BY slot LIMIT 1").map_err(err)?;
-        let mut rows = q.query([slot]).map_err(err)?;
-        rows.next()
-            .map_err(err)?
-            .map(|row| Ok((row.get(0).map_err(err)?, self.record(row)?)))
-            .transpose()
     }
     fn record(&self, r: &rusqlite::Row<'_>) -> Result<Record> {
         let slot: i64 = r.get(0).map_err(err)?;
@@ -281,24 +305,49 @@ impl Target {
         })
     }
     pub fn open_file(&self, id: &str) -> Result<fs::File> {
-        let slot: i64 = self
+        let slot: Option<i64> = self
             .db
             .query_row(
                 "SELECT slot FROM records WHERE id=? AND deleted IS NULL AND blob=1",
                 [id],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(err)?;
+        let slot = slot.ok_or_else(|| not_found("file not found"))?;
         fs::File::open(self.dir.join(slot.to_string()))
     }
-    pub fn pending(&self) -> Result<Vec<Record>> {
-        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM spread JOIN records USING(slot) ORDER BY slot").map_err(err)?;
-        let mut rows = q.query([]).map_err(err)?;
-        let mut out = Vec::new();
+    // Membership maintenance only queues affected rows. The parity worker owns
+    // replication and discards a temporary holder only after delivery.
+    pub fn queue_repair(
+        &mut self,
+        after: i64,
+        limit: usize,
+        changed: impl Fn(&str, &[String]) -> bool,
+    ) -> Result<Option<i64>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT slot,addr FROM records WHERE slot>? ORDER BY slot LIMIT ?")
+            .map_err(err)?;
+        let mut rows = query.query(params![after, limit as i64]).map_err(err)?;
+        let mut slots = Vec::new();
+        let mut last = None;
         while let Some(row) = rows.next().map_err(err)? {
-            out.push(self.record(row)?);
+            let slot = row.get(0).map_err(err)?;
+            last = Some(slot);
+            if changed(&row.get::<_, String>(1).map_err(err)?, &self.aliases(slot)?) {
+                slots.push(slot);
+            }
         }
-        Ok(out)
+        drop(rows);
+        drop(query);
+        let tx = self.db.transaction().map_err(err)?;
+        for slot in slots {
+            tx.execute("INSERT OR IGNORE INTO spread VALUES(?)", [slot])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(last)
     }
     pub fn finish_parity(&self, r: &Record) -> Result<()> {
         self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
@@ -452,12 +501,10 @@ impl Target {
             }
             if has_blob {
                 let path = self.dir.join(slot.to_string());
-                let tmp = self.dir.join("incoming");
+                let tmp = self.dir.join(format!("incoming-{slot}"));
                 let mut f = fs::File::create(&tmp)?;
                 std::io::copy(&mut r.reader()?, &mut f)?;
-                f.sync_all()?;
                 fs::rename(tmp, path)?;
-                fs::File::open(&self.dir)?.sync_all()?;
             }
         }
         if queue_parity {
@@ -484,7 +531,7 @@ impl Target {
         }
         let removed: Option<(i64, bool)> = tx
             .query_row(
-                "DELETE FROM records WHERE id=? AND deleted IS ? RETURNING slot,blob",
+                "DELETE FROM records WHERE id=?1 AND deleted IS ?2 RETURNING slot,blob",
                 params![id, deleted],
                 |s| Ok((s.get(0)?, s.get(1)?)),
             )
@@ -576,4 +623,18 @@ fn deletion(table: &str, id: &str) -> RowEvent {
         kind: RowEventKind::Deleted,
         columns: Vec::new(),
     }
+}
+
+#[test]
+fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut target =
+        Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let tomb = Record::tomb(("addr".into(), vec![]), "id".into());
+    target.merge(&tomb, true).unwrap();
+    assert!(target.queue_repair(0, 128, |_, _| true).unwrap().is_some());
+    assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
+    target.finish_parity(&tomb).unwrap();
+    target.discard("id", tomb.deleted, false).unwrap();
+    assert!(target.tombstone("id").unwrap().is_none());
 }

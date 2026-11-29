@@ -1,22 +1,30 @@
 use crate::{
-    Config, Result, err,
+    Config, Result, err, io_to_status, is_transport_error,
     mesh::{
-        Link, Links,
+        Link, Links, SeenMap,
         wire::{
             Packet,
             mesh_server::{Mesh, MeshServer},
         },
     },
+    not_connected, not_found,
     stray::{CopyAck, Record, Row, Target},
     synchronized::{C, Command, Group, Store},
+    timed_out,
 };
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::{BasicNode, raft::StreamAppendResult, storage::Snapshot};
+use openraft::{
+    BasicNode,
+    raft::StreamAppendResult,
+    storage::Snapshot,
+    type_config::alias::{SnapshotMetaOf, VoteOf},
+};
 use rusqlite::Connection;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -26,7 +34,15 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
-use tonic::{Request, Response, Status};
+mod rpc;
+
+const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
+const REPAIR_BATCH_SIZE: usize = 128;
+const ELECTION_MIN_MS: u64 = 2000;
+const ELECTION_MAX_MS: u64 = 4000;
+const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
+const FOLLOWER_APPLY_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, PartialEq)]
 pub struct StrayQueryResult {
     pub rows: Vec<Row>,
@@ -45,16 +61,17 @@ struct Inner {
     cfg: Config,
     peer: crate::Peer,
     bootstrap: bool,
-    sql_lock: tokio::sync::Mutex<()>,
+    sql_lock: Arc<tokio::sync::Mutex<()>>,
     membership_lock: tokio::sync::Mutex<()>,
     links: Links,
     raft: Group,
-    target: Mutex<Target>,
+    target: Arc<Mutex<Target>>,
     parity_work: tokio::sync::Notify,
-    seen: Mutex<BTreeMap<u64, (Instant, Duration)>>,
+    membership_work: tokio::sync::Notify,
     stop: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
+
 impl Node {
     pub async fn start(cfg: Config) -> Result<Self> {
         let socket = TcpListener::bind(cfg.node.listen).await?;
@@ -99,9 +116,14 @@ impl Node {
         migrate_database(dir, "roaming.db", "stray.db")?;
         migrate_database(dir, "partitioned.db", "stray.db")?;
         migrate_database(dir, "targeted.db", "stray.db")?;
+        let app_path = dir.join("app.db");
         let c = Connection::open(dir.join("synchronized.db")).map_err(err)?;
-        let store = Store::init(c, Connection::open(dir.join("app.db")).map_err(err)?)?;
-        let saved = store.roster()?;
+        let store = Store::init_at(
+            Some(app_path.clone()),
+            c,
+            Connection::open(&app_path).map_err(err)?,
+        )?;
+        let saved = store.roster();
         let restarting = !saved.peers.is_empty() && token.is_none();
         if restarting && saved.removed.contains(&peer.key) {
             return Err(err(REMOVED));
@@ -132,7 +154,7 @@ impl Node {
             };
             store.seed(roster, through)?;
         }
-        let roster = store.roster()?;
+        let roster = store.roster();
         if !roster.peers.get(&peer.id).is_some_and(|member| {
             member.key == peer.key && member.name == peer.name && member.addr == peer.addr
         }) {
@@ -142,18 +164,40 @@ impl Node {
         }
         let bootstrap = roster.peers.len() == 1;
         let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone())?);
+        let seen: SeenMap = Arc::new(Mutex::new(
+            roster
+                .peers
+                .keys()
+                .map(|&id| (id, (Instant::now(), Duration::MAX)))
+                .collect(),
+        ));
         let links = Links {
             store: store.clone(),
             identity,
             cache: Default::default(),
+            seen,
+            seen_gen: Default::default(),
+            rpc_count: Default::default(),
         };
         let target = Target::open(dir.clone(), &cfg.tables, store.events().clone())?;
+        // Ensure local.db runs in WAL mode with synchronous=NORMAL.
+        {
+            let local = Connection::open(dir.join("local.db")).map_err(err)?;
+            local
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     PRAGMA synchronous=NORMAL;
+                     PRAGMA wal_autocheckpoint=16384;
+                     PRAGMA busy_timeout=5000;",
+                )
+                .map_err(err)?;
+        }
         attached(dir)?;
         let settings = openraft::Config {
             cluster_name: "murmur".into(),
-            heartbeat_interval: 100,
-            election_timeout_min: 350,
-            election_timeout_max: 700,
+            heartbeat_interval: HEARTBEAT_TICK.as_millis() as u64,
+            election_timeout_min: ELECTION_MIN_MS,
+            election_timeout_max: ELECTION_MAX_MS,
             ..Default::default()
         }
         .validate()
@@ -168,11 +212,6 @@ impl Node {
         .await
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
-        // Give configured peers the same three-second startup window as an observed peer.
-        let seen = store_peers(&links)?
-            .iter()
-            .map(|p| (p.id, (Instant::now(), Duration::MAX)))
-            .collect();
         let n = Self(Arc::new(Inner {
             cfg,
             peer,
@@ -181,9 +220,9 @@ impl Node {
             membership_lock: Default::default(),
             links,
             raft,
-            target: Mutex::new(target),
+            target: Arc::new(Mutex::new(target)),
             parity_work: Default::default(),
-            seen: Mutex::new(seen),
+            membership_work: Default::default(),
             stop,
             tasks: Mutex::new(vec![]),
         }));
@@ -191,13 +230,20 @@ impl Node {
         let service = MeshServer::new(n.clone()).max_decoding_message_size(u32::MAX as usize);
         let server = tokio::spawn(async move {
             if let Err(e) = tonic::transport::Server::builder()
+                .http2_keepalive_interval(Some(Duration::from_secs(10)))
+                .http2_keepalive_timeout(Some(Duration::from_secs(5)))
+                .max_concurrent_streams(1024)
+                .concurrency_limit_per_connection(1024)
+                .initial_connection_window_size(Some(4 * 1024 * 1024))
+                .initial_stream_window_size(Some(1024 * 1024))
+                .tcp_nodelay(true)
                 .add_service(service)
                 .serve_with_incoming_shutdown(incoming(socket, tls), async move {
                     let _ = rx.changed().await;
                 })
                 .await
             {
-                tracing::error!(%e,"mesh server stopped")
+                tracing::error!(%e, "mesh server stopped")
             }
         });
         let bg = n.clone();
@@ -227,7 +273,11 @@ impl Node {
                 }
             })
             .await
-            .unwrap_or_else(|_| Err(err("cannot confirm membership with the mesh leader")));
+            .unwrap_or_else(|_| {
+                Err(not_connected(
+                    "cannot confirm membership with the mesh leader",
+                ))
+            });
             if let Err(error) = confirmed {
                 n.stop().await?;
                 return Err(error);
@@ -235,6 +285,17 @@ impl Node {
         }
         Ok(n)
     }
+
+    async fn with_target<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Target) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let target = self.0.target.clone();
+        tokio::task::spawn_blocking(move || f(&mut target.lock().unwrap()))
+            .await
+            .map_err(err)?
+    }
+
     /// Receive committed row arrivals and removals on this node. On
     /// broadcast::error::RecvError::Lagged, re-query the table to recover missed changes.
     pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
@@ -254,8 +315,17 @@ impl Node {
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
     }
+    /// Total outbound mesh RPCs sent by this node since start.
+    pub fn outbound_rpc_count(&self) -> u64 {
+        self.0.links.rpc_count()
+    }
     pub fn live_members(&self) -> Vec<u64> {
         self.live()
+    }
+    fn live_ttl(peer_count: usize) -> Duration {
+        let remote = peer_count.saturating_sub(1) as u64;
+        let cycle_ms = remote.saturating_mul(HEARTBEAT_TICK.as_millis() as u64);
+        Duration::from_millis(cycle_ms.saturating_mul(2).max(4000))
     }
     fn live(&self) -> Vec<u64> {
         self.members()
@@ -266,26 +336,46 @@ impl Node {
     }
     /// Registered members, including those currently unreachable.
     pub fn members(&self) -> Vec<Member> {
-        let peers = store_peers(&self.0.links).unwrap_or_default();
-        let seen = self.0.seen.lock().unwrap();
-        peers
-            .into_iter()
+        let roster = self.0.links.store.roster();
+        let ttl = Self::live_ttl(roster.peers.len());
+        let seen = self.0.links.seen.lock().unwrap();
+        roster
+            .peers
+            .values()
             .map(|p| Member {
                 id: p.id,
-                name: p.name,
-                zone: p.zone,
+                name: p.name.clone(),
+                zone: p.zone.clone(),
                 live: p.id == self.id()
                     || seen
                         .get(&p.id)
-                        .is_some_and(|(last, _)| last.elapsed() < Duration::from_secs(3)),
+                        .is_some_and(|(last, _)| last.elapsed() < ttl),
             })
             .collect()
+    }
+    fn note_inbound_peer(&self, id: u64) {
+        if id == self.id() {
+            return;
+        }
+        let existing_rtt = self
+            .0
+            .links
+            .seen
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or(Duration::MAX, |(_, rtt)| *rtt);
+        self.0.links.mark_seen(id, existing_rtt);
     }
     pub fn holders(&self, addr: &str) -> Vec<u64> {
         self.placement(addr, &[])
     }
     fn placement(&self, addr: &str, aliases: &[String]) -> Vec<u64> {
         self.placement_on(addr, aliases, self.live())
+    }
+    fn ideal_holders(&self, r: &Record) -> Vec<u64> {
+        let all: Vec<u64> = self.0.links.store.roster().peers.keys().copied().collect();
+        self.placement_on(&r.addr, &r.aliases, all)
     }
     fn placement_on(&self, addr: &str, aliases: &[String], live: Vec<u64>) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
@@ -295,7 +385,8 @@ impl Node {
             return live.into_iter().take(2).collect();
         };
         let Some(rule) = parity else { return live };
-        let peers = store_peers(&self.0.links).unwrap_or_default();
+        let roster = self.0.links.store.roster();
+        let peers = &roster.peers;
         let values: Vec<_> = std::iter::once(value)
             .chain(
                 aliases
@@ -306,14 +397,11 @@ impl Node {
         let homes: Vec<_> = values
             .iter()
             .filter(|_| rule.preferred_nodes.is_some())
-            .map(|name| peers.iter().find(|p| p.name == **name).map(|p| p.id))
+            .map(|name| peers.values().find(|p| p.name == **name).map(|p| p.id))
             .collect();
         let mut candidates = live;
         candidates.sort_by_cached_key(|id| {
-            let name = peers
-                .iter()
-                .find(|p| p.id == *id)
-                .map_or("", |p| p.name.as_str());
+            let name = peers.get(id).map_or("", |p| p.name.as_str());
             let key = serde_json::to_vec(&(&values, name)).expect("string tuple");
             (
                 homes
@@ -328,12 +416,7 @@ impl Node {
         let zones = rule.min_zones.map_or(1, |n| n.get());
         let mut covered = BTreeSet::new();
         let mut dest = Vec::new();
-        let zone = |id| {
-            peers
-                .iter()
-                .find(|p| p.id == id)
-                .map_or("", |p| p.zone.as_str())
-        };
+        let zone = |id| peers.get(&id).map_or("", |p| p.zone.as_str());
         while !candidates.is_empty()
             && (dest.len() < required
                 || covered.len() < zones
@@ -386,11 +469,11 @@ impl Node {
         };
         let mut addresses = Vec::new();
         if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
-            let peers = store_peers(&self.0.links)?;
+            let roster = self.0.links.store.roster();
             let values = serde_json::from_str::<serde_json::Value>(&row.value).ok();
             for column in entries {
                 let field = values.as_ref().and_then(|v| v.get(column));
-                let fixed = peers.iter().any(|p| p.name == *column);
+                let fixed = roster.peers.values().any(|p| p.name == *column);
                 let value = if fixed {
                     if column == "id" || field.is_some() {
                         return Err(err(format!(
@@ -423,25 +506,38 @@ impl Node {
             written: crate::stray::write_time(),
             deleted: None,
         };
-        let holders = self.record_holders(&record);
-        if holders.contains(&self.id()) {
-            self.first_copy(&record)?;
-        } else {
-            let nearest = {
-                let seen = self.0.seen.lock().unwrap();
-                holders
-                    .iter()
-                    .copied()
-                    .min_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt))
+        let mut tried = BTreeSet::new();
+        let mut last_err = None;
+        for _ in 0..2 {
+            let mut candidates = self.record_holders(&record);
+            if candidates.contains(&self.id()) {
+                return self.first_copy(&record).await;
             }
-            .ok_or_else(|| err("no valid holder"))?;
-            self.0
-                .links
-                .get(nearest)?
-                .copy_record::<()>("first_copy", &record)
-                .await?;
+            candidates.retain(|id| !tried.contains(id));
+            if candidates.is_empty() {
+                break;
+            }
+            {
+                let seen = self.0.links.seen.lock().unwrap();
+                candidates.sort_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt));
+            }
+            for id in candidates {
+                tried.insert(id);
+                let result = match self.0.links.get(id) {
+                    Ok(link) => link.copy_record::<()>("first_copy", &record).await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_transport_error(&e) => {
+                        self.0.links.evict(id);
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
-        Ok(())
+        Err(last_err.unwrap_or_else(|| not_connected("no valid holder")))
     }
     async fn put_record(&self, record: &Record) -> Result<()> {
         let dest = loop {
@@ -464,15 +560,14 @@ impl Node {
             if unavailable.is_empty() {
                 break dest;
             }
-            let mut seen = self.0.seen.lock().unwrap();
             for id in unavailable {
-                seen.remove(&id);
+                self.0.links.evict(id);
             }
         };
         let mut inserted = Vec::new();
         for id in dest {
             let result = if id == self.id() {
-                self.insert_copy(record)
+                self.insert_copy(record).await
             } else {
                 match self.0.links.get(id) {
                     Ok(link) => link.copy_record("insert_copy", record).await,
@@ -487,7 +582,7 @@ impl Node {
                         (record.addr.clone(), record.aliases.clone()),
                         record.row.id.clone(),
                     );
-                    self.replicate(&inserted, &tomb).await?;
+                    let _ = self.copy_to(&inserted, &tomb).await;
                     return Err(error);
                 }
             }
@@ -514,10 +609,16 @@ impl Node {
             .transpose()
     }
     pub async fn delete_stray(&self, table: &str, id: &str) -> Result<()> {
+        self.delete_stray_on(table, id, &[]).await
+    }
+    /// Delete a stray row, checking `self` and `hint_nodes` (e.g. known home holders)
+    /// before any broader search, and replicating the tombstone only to the row's holders.
+    pub async fn delete_stray_on(&self, table: &str, id: &str, hint_nodes: &[u64]) -> Result<()> {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
-        self.delete(&format!("{table}\0{id}")).await
+        self.delete_with_hints(&format!("{table}\0{id}"), hint_nodes)
+            .await
     }
     /// Release this node's copy of an immutable stray ID, including future repairs.
     pub fn forget_local(&self, table: &str, id: &str) -> Result<()> {
@@ -531,41 +632,86 @@ impl Node {
             .discard(&format!("{table}\0{id}"), None, true)
     }
     async fn heartbeat(&self) {
-        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        let mut timer = tokio::time::interval(HEARTBEAT_TICK);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut probed: BTreeSet<u64> = BTreeSet::new();
+        let mut cursor = 0usize;
         loop {
             timer.tick().await;
-            let peers = store_peers(&self.0.links).unwrap_or_default();
-            join_all(
-                peers
-                    .iter()
-                    .filter(|p| p.id != self.id())
-                    .map(|p| async move {
-                        let start = Instant::now();
-                        if let Ok(Ok(_)) = timeout(Duration::from_millis(800), async {
-                            self.0
-                                .links
-                                .get(p.id)?
-                                .call::<_, BTreeMap<u64, Duration>>("ping", &())
-                                .await
-                        })
+            let roster = self.0.links.store.roster();
+            let remotes: Vec<u64> = roster
+                .peers
+                .keys()
+                .copied()
+                .filter(|&id| id != self.id())
+                .collect();
+            probed.retain(|id| roster.peers.contains_key(id));
+            if remotes.is_empty() {
+                continue;
+            }
+            // Probe newly admitted peers promptly (up to 4 per tick) so they become live quickly.
+            let mut batch: Vec<u64> = remotes
+                .iter()
+                .copied()
+                .filter(|id| !probed.contains(id))
+                .take(4)
+                .collect();
+            for &id in &batch {
+                probed.insert(id);
+            }
+            // Otherwise probe at most 1 peer per tick in round-robin order (<= 2 RPCs/s per node),
+            // skipping peers already seen recently via Raft heartbeats or normal traffic.
+            if batch.is_empty() {
+                let fresh_window = Duration::from_millis(
+                    ((remotes.len() as u64) * (HEARTBEAT_TICK.as_millis() as u64) / 2).max(1000),
+                );
+                let len = remotes.len();
+                let seen = self.0.links.seen.lock().unwrap();
+                for offset in 0..len {
+                    let idx = (cursor + offset) % len;
+                    let id = remotes[idx];
+                    let is_fresh = seen
+                        .get(&id)
+                        .is_some_and(|(last, _)| last.elapsed() < fresh_window);
+                    if !is_fresh {
+                        batch.push(id);
+                        cursor = (idx + 1) % len;
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    cursor = (cursor + 1) % len;
+                }
+            }
+            join_all(batch.into_iter().map(|id| async move {
+                let res = timeout(Duration::from_millis(1000), async {
+                    self.0
+                        .links
+                        .get(id)?
+                        .call::<_, BTreeMap<u64, Duration>>("ping", &())
                         .await
-                        {
-                            let rtt = start.elapsed();
-                            self.0
-                                .seen
-                                .lock()
-                                .unwrap()
-                                .insert(p.id, (Instant::now(), rtt));
-                        }
-                    }),
-            )
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => (),
+                    Err(_) => {
+                        self.0.links.evict(id);
+                    }
+                    Ok(Err(e)) if is_transport_error(&e) => {
+                        self.0.links.evict(id);
+                    }
+                    Ok(Err(_)) => (),
+                }
+            }))
             .await;
         }
     }
     async fn maintain(&self) {
         let mut previous_leader = None;
-        let mut repaired = BTreeSet::new();
-        let mut last = Instant::now();
+        let mut repaired = Vec::new();
+        let mut repaired_gen: u64 = self.0.links.seen_generation();
+        let mut last_full_sweep = Instant::now();
+        let mut last_expire = Instant::now();
         loop {
             if self.0.bootstrap && matches!(self.0.raft.is_initialized().await, Ok(false)) {
                 let _ = self
@@ -583,102 +729,172 @@ impl Node {
                 previous_leader = leader;
             }
             if leader == Some(self.id())
-                && let Err(e) = self.update_membership().await
+                && let Ok(Err(e)) | Err(e) =
+                    timeout(Duration::from_secs(3), self.update_membership())
+                        .await
+                        .map_err(timed_out)
             {
-                tracing::debug!(%e,"membership pending");
+                tracing::debug!(%e, "membership pending");
             }
-            let live = self.live().into_iter().collect();
-            if live != repaired || last.elapsed() >= Duration::from_secs(3) {
-                match self.repair().await {
+            let current_gen = self.0.links.seen_generation();
+            let live = self.live();
+            let periodic = last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
+            if periodic || live != repaired || current_gen != repaired_gen {
+                self.0.parity_work.notify_one();
+                // A peer can leave and return between ticks with no net change.
+                let old = (!periodic && live != repaired).then_some(repaired.as_slice());
+                match self.repair(old, &live).await {
                     Ok(()) => {
-                        tracing::info!("stray repair complete");
+                        if old.is_none() {
+                            last_full_sweep = Instant::now();
+                        }
                         repaired = live;
-                        last = Instant::now()
+                        repaired_gen = current_gen;
                     }
-                    Err(e) => tracing::debug!(%e,"repair pending"),
+                    Err(e) => tracing::debug!(%e, "repair pending"),
                 }
             }
-            if let Err(e) = self.0.target.lock().unwrap().expire() {
-                tracing::error!(%e,"expire failed")
+            if last_expire.elapsed() >= Duration::from_secs(2) {
+                if let Err(e) = self.with_target(|t| t.expire()).await {
+                    tracing::error!(%e, "expire failed");
+                }
+                last_expire = Instant::now();
             }
-            sleep(Duration::from_millis(350)).await;
+            tokio::select! {
+                _ = self.0.membership_work.notified() => (),
+                _ = sleep(Duration::from_millis(350)) => (),
+            }
         }
     }
     fn record_holders(&self, r: &Record) -> Vec<u64> {
         self.placement(&r.addr, &r.aliases)
     }
-    fn first_copy(&self, record: &Record) -> Result<()> {
-        self.0
-            .target
-            .lock()
-            .unwrap()
-            .merge(record, true)?
-            .require_stored()?;
+    async fn first_copy(&self, record: &Record) -> Result<()> {
+        let rec = record.clone();
+        self.with_target(move |t| t.merge(&rec, true)?.require_stored())
+            .await?;
         self.0.parity_work.notify_one();
         Ok(())
     }
     async fn apply_parity(&self) {
         loop {
-            tokio::select! {
-                _ = self.0.parity_work.notified() => (),
-                _ = sleep(Duration::from_secs(1)) => (),
-            }
-            let pending = self.0.target.lock().unwrap().pending();
-            if let Ok(records) = pending {
-                for r in records {
+            let mut after_slot = 0i64;
+            let mut retry_soon = false;
+            let mut waiting_offline = false;
+            loop {
+                let batch = match self
+                    .with_target(move |t| t.batch(after_slot, REPAIR_BATCH_SIZE, true))
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::error!(%e, "parity pending read failed");
+                        retry_soon = true;
+                        break;
+                    }
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (slot, r) in batch {
+                    after_slot = slot;
                     let dest = self.record_holders(&r);
-                    if self.copy_to(&dest, &r).await.is_ok()
-                        && self.check_placement(&dest, &r).is_ok()
-                    {
-                        let _ = self.0.target.lock().unwrap().finish_parity(&r);
+                    let remote: Vec<u64> =
+                        dest.iter().copied().filter(|&id| id != self.id()).collect();
+                    match self.copy_to(&remote, &r).await {
+                        Ok(stored) => {
+                            let complete = if r.deleted.is_some() {
+                                self.ideal_holders(&r).iter().all(|h| dest.contains(h))
+                            } else {
+                                self.check_placement(&dest, &r).is_ok()
+                            };
+                            if !complete {
+                                waiting_offline = true;
+                                continue;
+                            }
+                            let discard = stored
+                                && !dest.contains(&self.id())
+                                && self.record_holders(&r) == dest;
+                            if let Err(e) = self
+                                .with_target(move |t| {
+                                    if discard {
+                                        t.discard(&r.row.id, r.deleted, false)
+                                    } else {
+                                        t.finish_parity(&r)
+                                    }
+                                })
+                                .await
+                            {
+                                tracing::debug!(%e, "parity completion pending");
+                                retry_soon = true;
+                            }
+                        }
+                        Err(_) => retry_soon = true,
                     }
                 }
+                tokio::task::yield_now().await;
             }
-        }
-    }
-    async fn repair(&self) -> Result<()> {
-        let records = self.0.target.lock().unwrap().records()?;
-        let mut failure = None;
-        for r in records {
-            let dest = self.record_holders(&r);
-            match self.replicate(&dest, &r).await {
-                Ok(true) => (),
-                Ok(false) => continue, // Every destination intentionally released this ID.
-                Err(e) => {
-                    failure = Some(e);
-                    continue;
+            if retry_soon {
+                tokio::select! {
+                    _ = self.0.parity_work.notified() => (),
+                    _ = sleep(Duration::from_secs(1)) => (),
                 }
-            }
-            if !dest.contains(&self.id()) && self.record_holders(&r) == dest {
-                self.0
-                    .target
-                    .lock()
-                    .unwrap()
-                    .discard(&r.row.id, r.deleted, false)?;
+            } else if waiting_offline {
+                tokio::select! {
+                    _ = self.0.parity_work.notified() => (),
+                    _ = sleep(Duration::from_secs(30)) => (),
+                }
+            } else {
+                self.0.parity_work.notified().await;
             }
         }
-        failure.map_or(Ok(()), Err)
     }
-    async fn replicate(&self, dest: &[u64], r: &Record) -> Result<bool> {
-        self.check_placement(dest, r)?;
-        self.copy_to(dest, r).await
+    async fn repair(&self, old_live: Option<&[u64]>, live: &[u64]) -> Result<()> {
+        let mut after_slot = 0i64;
+        let old_live = old_live.map(<[_]>::to_vec);
+        let live = live.to_vec();
+        loop {
+            let node = self.clone();
+            let old = old_live.clone();
+            let live = live.clone();
+            let last = self
+                .with_target(move |target| {
+                    target.queue_repair(after_slot, REPAIR_BATCH_SIZE, |addr, aliases| {
+                        old.as_ref().is_none_or(|old| {
+                            node.placement_on(addr, aliases, old.clone())
+                                != node.placement_on(addr, aliases, live.clone())
+                        })
+                    })
+                })
+                .await?;
+            let Some(last) = last else {
+                return Ok(());
+            };
+            after_slot = last;
+            self.0.parity_work.notify_one();
+        }
     }
     async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
         let mut stored = false;
         let mut failure = None;
-        for &id in dest {
-            let result = if id == self.id() {
-                self.merge(r)
+        let results = join_all(dest.iter().map(async |&id| {
+            if id == self.id() {
+                self.merge(r).await
             } else {
-                match self.0.links.get(id) {
-                    Ok(link) => link.copy_record("merge", r).await,
-                    Err(e) => Err(e),
-                }
-            };
+                self.0.links.get(id)?.copy_record("merge", r).await
+            }
+        }))
+        .await;
+        for (&id, result) in dest.iter().zip(results) {
             match result {
                 Ok(CopyAck::Stored) => stored = true,
                 Ok(CopyAck::Released) => (),
-                Err(e) => failure = Some(e),
+                Err(e) => {
+                    if is_transport_error(&e) {
+                        self.0.links.evict(id);
+                    }
+                    failure = Some(e);
+                }
             }
         }
         failure.map_or(Ok(stored), Err)
@@ -686,10 +902,11 @@ impl Node {
     fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
             Some(crate::Table::Stray { parity, .. }) => {
-                let peers = store_peers(&self.0.links)?;
+                let roster = self.0.links.store.roster();
+                let peers = &roster.peers;
                 if let Some(rule) = parity {
                     let zones: BTreeSet<_> = peers
-                        .iter()
+                        .values()
                         .filter(|p| dest.contains(&p.id))
                         .map(|p| &p.zone)
                         .collect();
@@ -716,14 +933,28 @@ impl Node {
         }
         Ok(())
     }
-    fn insert_copy(&self, r: &Record) -> Result<bool> {
-        let mut target = self.0.target.lock().unwrap();
-        let new = target.find_addr(&r.row.id)?.is_none();
-        target.merge(r, false)?.require_stored()?;
-        Ok(new)
+    async fn insert_copy(&self, r: &Record) -> Result<bool> {
+        let rec = r.clone();
+        self.with_target(move |target| {
+            let new = target.find_addr(&rec.row.id)?.is_none();
+            target.merge(&rec, false)?.require_stored()?;
+            Ok(new)
+        })
+        .await
     }
-    fn merge(&self, r: &Record) -> Result<CopyAck> {
-        self.0.target.lock().unwrap().merge(r, false)
+    async fn merge(&self, r: &Record) -> Result<CopyAck> {
+        // If we are receiving a copy while not currently in our own view of holders
+        // (asymmetric failure detection during handoff/repair), queue parity so we
+        // either confirm the peer is down or hand it back and discard once converged.
+        let queue_parity = !self.record_holders(r).contains(&self.id());
+        let rec = r.clone();
+        let ack = self
+            .with_target(move |t| t.merge(&rec, queue_parity))
+            .await?;
+        if queue_parity {
+            self.0.parity_work.notify_one();
+        }
+        Ok(ack)
     }
     pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
         self.put_record(&Record {
@@ -742,39 +973,47 @@ impl Node {
         query: &crate::query::Query,
         mut visit: impl FnMut(crate::query::Hit) -> Result<()>,
     ) -> Result<()> {
-        use tokio::io::AsyncBufReadExt;
+        if peer == self.id() {
+            let path = self.0.cfg.node.data_dir.join("stray.db");
+            let query = query.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<crate::query::Hit>>>(4);
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = query.pages(&path, |batch| tx.blocking_send(Ok(batch)).map_err(err))
+                {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            });
+            while let Some(batch) = rx.recv().await {
+                for hit in batch? {
+                    visit(hit)?;
+                }
+            }
+            return Ok(());
+        }
         let packet = Packet {
             method: String::new(),
-            data: serde_json::to_vec(query).map_err(err)?,
+            data: crate::codec::to_vec(query)?,
         };
-        let offline = |e| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
-        let status = |e: Status| match e.code() {
-            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::DeadlineExceeded => {
-                offline(e.to_string())
-            }
-            _ => err(e),
-        };
-        let stream = self
+        let link = self
             .0
             .links
             .get(peer)
-            .map_err(|e| offline(e.to_string()))?
-            .client()
-            .map_err(|e| offline(e.to_string()))?
+            .map_err(|e| not_connected(e.to_string()))?;
+        let mut client = link.client()?;
+        link.note_rpc_start();
+        let start = Instant::now();
+        let mut stream = client
             .query(packet)
             .await
-            .map_err(status)?
+            .map_err(|s| link.handle_status(s))?
             .into_inner();
-        use futures_util::TryStreamExt;
-        let mut lines = tokio_util::io::StreamReader::new(
-            stream
-                .map_ok(|p| tonic::codegen::Bytes::from(p.data))
-                .map_err(status),
-        )
-        .lines();
-        while let Some(line) = lines.next_line().await? {
-            visit(serde_json::from_str(&line).map_err(err)?)?;
+        while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
+            let hits: Vec<crate::query::Hit> = crate::codec::from_slice(&chunk.data)?;
+            for hit in hits {
+                visit(hit)?;
+            }
         }
+        link.note_success(start.elapsed());
         Ok(())
     }
     /// Filter the declared SQL columns on their holders. A missing preferred
@@ -795,7 +1034,15 @@ impl Node {
             .as_ref()
             .and_then(|p| p.preferred_nodes.as_deref())
             .unwrap_or_default();
-        let roster = store_peers(&self.0.links)?;
+        let roster: Vec<crate::Peer> = self
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .values()
+            .cloned()
+            .collect();
         let pins = crate::query::pinned(where_sql, params, preferred, &roster);
         let live = self.live();
         let mut complete = if pins.is_empty() {
@@ -817,7 +1064,7 @@ impl Node {
             take,
         };
         if pins.is_empty() && limit > 0 && crate::query::exact_id(where_sql, params) {
-            let row = self.first_row(&query(1)).await?;
+            let row = self.first_row_with_hints(&query(1), &[]).await?;
             return Ok(StrayQueryResult {
                 rows: row.into_iter().collect(),
                 complete,
@@ -837,11 +1084,17 @@ impl Node {
                 })
                 .await
             {
-                Ok(()) if !rows.is_empty() || limit == 0 => {
+                // Trust a complete pinned home answer even when 0 rows match (no fan-out).
+                // Only fall back when an exact `id = ?` point lookup misses while parity
+                // may still be in flight from another writer.
+                Ok(())
+                    if !rows.is_empty() || limit == 0 || !crate::query::has_exact_id(where_sql) =>
+                {
                     return Ok(StrayQueryResult { rows, complete });
                 }
                 Ok(()) => peers = live.clone(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                Err(e) if is_transport_error(&e) => {
+                    self.0.links.evict(*home);
                     complete = false;
                     unavailable.insert(*home);
                     peers = live.iter().copied().filter(|id| id != home).collect();
@@ -851,12 +1104,18 @@ impl Node {
         }
         let mut take = limit;
         loop {
-            let db = Connection::open_in_memory().map_err(err)?;
-            db.execute_batch(
-                "CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER); BEGIN",
-            )
-            .map_err(err)?;
-            let relation = self.0.target.lock().unwrap().query_workspace(&db, table)?;
+            let tbl = table.to_owned();
+            let (db, relation) = self
+                .with_target(move |t| {
+                    let db = Connection::open_in_memory().map_err(err)?;
+                    db.execute_batch(
+                        "CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER); BEGIN",
+                    )
+                    .map_err(err)?;
+                    let relation = t.query_workspace(&db, &tbl)?;
+                    Ok((db, relation))
+                })
+                .await?;
             let db = Mutex::new(db);
             let request = query(take);
             let fetch = |peer| {
@@ -901,7 +1160,10 @@ impl Node {
             {
                 match result {
                     Ok(count) => full |= count == take,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => failed.push(peer),
+                    Err(e) if is_transport_error(&e) => {
+                        self.0.links.evict(peer);
+                        failed.push(peer);
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -922,11 +1184,17 @@ impl Node {
                 });
             }
             let db = db.into_inner().unwrap();
-            let mut rows = Vec::new();
-            query(limit).visit(&db, |h| {
-                rows.push(unqualify_row(h.row())?);
-                Ok(())
-            })?;
+            let final_query = query(limit);
+            let rows = tokio::task::spawn_blocking(move || {
+                let mut rows = Vec::new();
+                final_query.visit(&db, |h| {
+                    rows.push(unqualify_row(h.row())?);
+                    Ok(())
+                })?;
+                Ok::<_, std::io::Error>(rows)
+            })
+            .await
+            .map_err(err)??;
             if rows.len() as i64 == limit || !full {
                 return Ok(StrayQueryResult { rows, complete });
             }
@@ -941,7 +1209,7 @@ impl Node {
         let mut hits = BTreeMap::new();
         let peers = self.live();
         if peers.is_empty() {
-            return Err(err("no live holders"));
+            return Err(not_connected("no live holders"));
         }
         for peer in peers {
             self.visit_peer(peer, &query, |hit| {
@@ -965,20 +1233,28 @@ impl Node {
         &self,
         peer: u64,
         id: &str,
-    ) -> Result<impl tokio::io::AsyncBufRead + Unpin + use<>> {
+    ) -> Result<Pin<Box<dyn tokio::io::AsyncBufRead + Send>>> {
+        if peer == self.id() {
+            let key = id.to_owned();
+            let file = self.with_target(move |t| t.open_file(&key)).await?;
+            return Ok(Box::pin(tokio::io::BufReader::new(
+                tokio::fs::File::from_std(file),
+            )));
+        }
         let packet = Packet {
             method: String::new(),
-            data: serde_json::to_vec(id).map_err(err)?,
+            data: crate::codec::to_vec(id)?,
         };
-        let response = self
-            .0
-            .links
-            .get(peer)?
-            .client()?
+        let link = self.0.links.get(peer)?;
+        let mut client = link.client()?;
+        link.note_rpc_start();
+        let start = Instant::now();
+        let response = client
             .read_file(packet)
             .await
-            .map_err(err)?;
-        Ok(packet_reader(response.into_inner()))
+            .map_err(|s| link.handle_status(s))?;
+        link.note_success(start.elapsed());
+        Ok(Box::pin(packet_reader(response.into_inner())))
     }
     pub async fn open_stray_file(
         &self,
@@ -1024,7 +1300,7 @@ impl Node {
                 return Ok(file);
             }
         }
-        Err(err("file not found on reachable holders"))
+        Err(not_found("file not found on reachable holders"))
     }
     async fn preferred_file_peers(
         &self,
@@ -1033,8 +1309,8 @@ impl Node {
         key: &str,
         live: &[u64],
     ) -> Result<Vec<u64>> {
-        let roster = store_peers(&self.0.links)?;
-        let member = |name: &str| roster.iter().find(|p| p.name == name).map(|p| p.id);
+        let roster = self.0.links.store.roster();
+        let member = |name: &str| roster.peers.values().find(|p| p.name == name).map(|p| p.id);
         if entries.iter().all(|e| e == "id" || member(e).is_some()) {
             return Ok(entries
                 .iter()
@@ -1043,7 +1319,8 @@ impl Node {
         }
         // Column-based placement is recorded with the row. Look up just its
         // routing metadata before opening a file stream on a preferred peer.
-        let mut address = self.0.target.lock().unwrap().find_addr(key)?;
+        let k = key.to_owned();
+        let mut address = self.with_target(move |t| t.find_addr(&k)).await?;
         for &peer in live {
             if address.is_some() {
                 break;
@@ -1065,41 +1342,62 @@ impl Node {
     }
     /// Look up row metadata by immutable id, returning the first holder's hit.
     pub async fn get_stray(&self, table: &str, id: &str) -> Result<Option<Row>> {
+        self.get_stray_from(table, id, &[]).await
+    }
+    /// Look up row metadata by immutable id, checking `self` and `hint_nodes` first.
+    pub async fn get_stray_from(
+        &self,
+        table: &str,
+        id: &str,
+        hint_nodes: &[u64],
+    ) -> Result<Option<Row>> {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
         let query = crate::query::Query::Exact(format!("{table}\0{id}"));
-        self.first_row(&query).await
+        self.first_row_with_hints(&query, hint_nodes).await
     }
-    async fn first_row(&self, query: &crate::query::Query) -> Result<Option<Row>> {
-        let mut reads: FuturesUnordered<_> = self
-            .live()
-            .into_iter()
-            .map(|peer| async move {
-                let mut found = None;
-                self.visit_peer(peer, query, |h| {
-                    found = Some(h);
-                    Ok(())
-                })
-                .await?;
-                Ok::<_, std::io::Error>(found)
+    async fn first_row_with_hints(
+        &self,
+        query: &crate::query::Query,
+        hint_nodes: &[u64],
+    ) -> Result<Option<Row>> {
+        let fetch = async |peer| {
+            let mut found = None;
+            self.visit_peer(peer, query, |hit| {
+                found = Some(hit);
+                Ok(())
             })
-            .collect();
-        let mut failure = None;
-        while let Some(reply) = reads.next().await {
-            match reply {
-                Ok(Some(hit)) => {
-                    return if hit.deleted.is_none() {
-                        Ok(Some(unqualify_row(hit.row())?))
-                    } else {
-                        Ok(None)
-                    };
+            .await?;
+            Ok::<_, std::io::Error>(found)
+        };
+        let row = |hit: crate::query::Hit| {
+            if hit.deleted.is_some() {
+                Ok(None)
+            } else {
+                unqualify_row(hit.row()).map(Some)
+            }
+        };
+        if let Some(hit) = fetch(self.id()).await? {
+            return row(hit);
+        }
+        let live = self.live();
+        for hinted in [true, false] {
+            let mut reads: FuturesUnordered<_> = live
+                .iter()
+                .copied()
+                .filter(|&p| p != self.id() && hint_nodes.contains(&p) == hinted)
+                .map(&fetch)
+                .collect();
+            while let Some(reply) = reads.next().await {
+                match reply {
+                    Ok(Some(hit)) => return row(hit),
+                    Err(e) if !hinted && !is_transport_error(&e) => return Err(e),
+                    _ => (),
                 }
-                Err(e) => failure = Some(e),
-                Ok(None) => (),
             }
         }
-        failure.map_or(Ok(None), Err)
+        Ok(None)
     }
     pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
         use tokio::io::AsyncReadExt;
@@ -1126,88 +1424,246 @@ impl Node {
         }
         Ok(rows)
     }
-    async fn copies(&self, id: &str) -> Vec<(u64, Record)> {
-        let peers = self.live();
-        let found = join_all(peers.iter().map(|peer| async move {
-            self.0
-                .links
-                .get(*peer)?
-                .call::<_, Option<Record>>("locate", &id)
-                .await
+    async fn locate_on(&self, peers: &[u64], id: &str) -> Vec<(u64, Record)> {
+        let found = join_all(peers.iter().copied().map(|peer| async move {
+            if peer == self.id() {
+                let key = id.to_owned();
+                self.with_target(move |t| t.tombstone(&key)).await
+            } else {
+                self.0
+                    .links
+                    .get(peer)?
+                    .call::<_, Option<Record>>("locate", &id)
+                    .await
+            }
         }))
         .await;
         peers
-            .into_iter()
+            .iter()
+            .copied()
             .zip(found)
-            .filter_map(|(peer, result)| result.ok().flatten().map(|address| (peer, address)))
+            .filter_map(|(peer, result)| result.ok().flatten().map(|rec| (peer, rec)))
             .collect()
     }
+    async fn copies(&self, id: &str) -> Vec<(u64, Record)> {
+        let peers = self.live();
+        self.locate_on(&peers, id).await
+    }
+    fn deterministic_holders_for_id(&self, id: &str) -> Option<Vec<u64>> {
+        let (table, key) = id.split_once('\0')?;
+        let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
+            return None;
+        };
+        let Some(rule) = parity else {
+            return Some(self.live());
+        };
+        let Some(entries) = &rule.preferred_nodes else {
+            return Some(self.placement(id, &[]));
+        };
+        let roster = self.0.links.store.roster();
+        if entries
+            .iter()
+            .all(|e| e == "id" || roster.peers.values().any(|p| p.name == *e))
+        {
+            let mut addrs: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{table}\0{}", if e == "id" { key } else { e }))
+                .collect();
+            let primary = addrs.remove(0);
+            addrs.retain(|a| a != &primary);
+            addrs.sort();
+            addrs.dedup();
+            return Some(self.placement(&primary, &addrs));
+        }
+        None
+    }
     pub async fn delete(&self, id: &str) -> Result<()> {
-        let copies = self.copies(id).await;
+        self.delete_with_hints(id, &[]).await
+    }
+    async fn delete_with_hints(&self, id: &str, hint_nodes: &[u64]) -> Result<()> {
+        // 1. Check local target first (0 remote RPCs if this node holds the row).
+        let local_key = id.to_owned();
+        let mut copies: Vec<(u64, Record)> =
+            match self.with_target(move |t| t.tombstone(&local_key)).await? {
+                Some(tomb) => vec![(self.id(), tomb)],
+                None => Vec::new(),
+            };
+        // 2. If not local, query hinted or deterministic holders without scanning all nodes.
+        let mut searched = BTreeSet::from([self.id()]);
+        if copies.is_empty() {
+            let live = self.live();
+            let mut priority = Vec::new();
+            for &h in hint_nodes {
+                if live.contains(&h) && searched.insert(h) {
+                    priority.push(h);
+                }
+            }
+            if priority.is_empty()
+                && let Some(det) = self.deterministic_holders_for_id(id)
+            {
+                for h in det {
+                    if live.contains(&h) && searched.insert(h) {
+                        priority.push(h);
+                    }
+                }
+            }
+            if !priority.is_empty() {
+                copies = self.locate_on(&priority, id).await;
+            }
+        }
+        // 3. Fallback to remaining live peers only if not found on local or pinned holders.
+        if copies.is_empty() {
+            let remaining: Vec<u64> = self
+                .live()
+                .into_iter()
+                .filter(|p| !searched.contains(p))
+                .collect();
+            if !remaining.is_empty() {
+                copies = self.locate_on(&remaining, id).await;
+            }
+        }
         let (_, tomb) = copies
             .first()
-            .ok_or_else(|| err("row ID not found on reachable peers"))?;
+            .ok_or_else(|| not_found("row ID not found on reachable peers"))?;
         let tomb = tomb.clone();
         let mut dest = self.record_holders(&tomb);
-        dest.extend(copies.into_iter().map(|(peer, _)| peer));
+        dest.extend(copies.iter().map(|(peer, _)| *peer));
         dest.sort_unstable();
         dest.dedup();
-        self.replicate(&dest, &tomb).await.map(|_| ())
+        let remote: Vec<_> = dest.iter().copied().filter(|&p| p != self.id()).collect();
+        let needs_parity = self.copy_to(&remote, &tomb).await.is_err()
+            || self
+                .ideal_holders(&tomb)
+                .iter()
+                .any(|id| !dest.contains(id));
+        if needs_parity {
+            self.first_copy(&tomb).await?;
+        } else if dest.contains(&self.id()) {
+            self.with_target(move |t| t.merge(&tomb, false)).await?;
+        }
+        Ok(())
     }
     pub async fn delete_returning(&self, addr: &str) -> Result<Option<Row>> {
-        let candidates = join_all(self.live().into_iter().map(|peer| async move {
-            self.0
-                .links
-                .get(peer)?
-                .call::<_, Option<(i64, String, String)>>("candidate", &addr)
-                .await
-        }))
-        .await;
-        if candidates.iter().all(Result::is_err) {
-            return Err(err("no reachable peer"));
-        }
-        let Some((_, id, primary_addr)) = candidates
+        let live = self.live();
+        let holders = self.placement(addr, &[]);
+        let mut searched = BTreeSet::new();
+        let mut probe_sets: Vec<Vec<u64>> = Vec::new();
+        let primary_set: Vec<u64> = holders
             .into_iter()
-            .filter_map(|r| r.ok().flatten())
-            .min()
-        else {
+            .filter(|p| live.contains(p) && searched.insert(*p))
+            .collect();
+        if !primary_set.is_empty() {
+            probe_sets.push(primary_set);
+        }
+        let rest: Vec<u64> = live
+            .iter()
+            .copied()
+            .filter(|p| searched.insert(*p))
+            .collect();
+        if !rest.is_empty() {
+            probe_sets.push(rest);
+        }
+        let mut best: Option<(i64, String, String)> = None;
+        let mut any_ok = false;
+        for group in probe_sets {
+            let candidates = join_all(group.into_iter().map(|peer| async move {
+                if peer == self.id() {
+                    let a = addr.to_owned();
+                    self.with_target(move |t| t.candidate(&a)).await
+                } else {
+                    self.0
+                        .links
+                        .get(peer)?
+                        .call::<_, Option<(i64, String, String)>>("candidate", &addr)
+                        .await
+                }
+            }))
+            .await;
+            for opt in candidates.into_iter().flatten() {
+                any_ok = true;
+                if let Some(cand) = opt
+                    && best.as_ref().is_none_or(|cur| cand < *cur)
+                {
+                    best = Some(cand);
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        if !any_ok {
+            return Err(not_connected("no reachable peer"));
+        }
+        let Some((_, id, primary_addr)) = best else {
             return Ok(None);
         };
         // Route every alias to the same live copy, even while placement is being repaired.
-        let copies = self.copies(&id).await;
-        let Some((first, _)) = copies.first() else {
-            return Ok(None);
-        };
+        let mut candidate_holders = self.placement(&primary_addr, &[]);
         let home = primary_addr.split_once('\0').and_then(|(_, name)| {
-            store_peers(&self.0.links)
-                .ok()?
-                .into_iter()
+            self.0
+                .links
+                .store
+                .roster()
+                .peers
+                .values()
                 .find(|p| p.name == name)
                 .map(|p| p.id)
         });
+        if let Some(h) = home
+            && !candidate_holders.contains(&h)
+        {
+            candidate_holders.insert(0, h);
+        }
+        let mut copies = self.locate_on(&candidate_holders, &id).await;
+        if copies.is_empty() {
+            copies = self.copies(&id).await;
+        }
+        let Some((first, _)) = copies.first() else {
+            return Ok(None);
+        };
         let primary = home
             .filter(|p| copies.iter().any(|(id, _)| id == p))
             .unwrap_or(*first);
+        if primary == self.id() {
+            let a = primary_addr.clone();
+            let k = id.clone();
+            let claimed = self.with_target(move |t| t.claim(&a, &k)).await?;
+            let Some((mut row, file)) = claimed else {
+                return Ok(None);
+            };
+            self.delete(&id).await?;
+            if let Some(file) = file {
+                let mut bytes = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(
+                    &mut tokio::fs::File::from_std(file),
+                    &mut bytes,
+                )
+                .await?;
+                row.blob = Some(bytes);
+            }
+            return Ok(Some(row));
+        }
         let packet = Packet {
             method: "claim".into(),
-            data: serde_json::to_vec(&(primary_addr, id)).map_err(err)?,
+            data: crate::codec::to_vec(&(primary_addr, id))?,
         };
-        let mut stream = self
-            .0
-            .links
-            .get(primary)?
-            .client()?
+        let link = self.0.links.get(primary)?;
+        let mut client = link.client()?;
+        link.note_rpc_start();
+        let start = Instant::now();
+        let mut stream = client
             .read_file(packet)
             .await
-            .map_err(err)?
+            .map_err(|s| link.handle_status(s))?
             .into_inner();
         let header = stream
             .message()
             .await
-            .map_err(err)?
+            .map_err(|s| link.handle_status(s))?
             .ok_or_else(|| err("missing claim result"))?;
-        let claimed: Option<(Row, bool)> = serde_json::from_slice(&header.data).map_err(err)?;
+        let claimed: Option<(Row, bool)> = crate::codec::from_slice(&header.data)?;
         let Some((mut row, file)) = claimed else {
+            link.note_success(start.elapsed());
             return Ok(None);
         };
         if file {
@@ -1215,10 +1671,27 @@ impl Node {
             tokio::io::AsyncReadExt::read_to_end(&mut packet_reader(stream), &mut bytes).await?;
             row.blob = Some(bytes);
         }
+        link.note_success(start.elapsed());
         Ok(Some(row))
     }
+    async fn client_write_classified(
+        &self,
+        cmd: Command,
+    ) -> Result<openraft::raft::ClientWriteResponse<C>> {
+        use openraft::errors::{ClientWriteError, RaftError};
+        self.0.raft.client_write(cmd).await.map_err(|e| match e {
+            RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
+                not_connected(format!("forward to leader: {fwd}"))
+            }
+            RaftError::APIError(ClientWriteError::LogEntryDiscarded(fwd)) => {
+                not_connected(format!("log entry discarded: {fwd}"))
+            }
+            RaftError::Fatal(f) => not_connected(f),
+            other => err(other),
+        })
+    }
     async fn write(&self, cmd: Command) -> Result<bool> {
-        Ok(self.0.raft.client_write(cmd).await.map_err(err)?.data)
+        Ok(self.client_write_classified(cmd).await?.data)
     }
     pub async fn execute_synced(
         &self,
@@ -1284,50 +1757,118 @@ impl Node {
         statements: crate::value::Statements,
         file: Option<crate::synchronized::Attachment>,
     ) -> Result<crate::value::Results> {
-        let leader = self
-            .leader()
-            .ok_or_else(|| err("leader election in progress"))?;
-        if leader == self.id() {
-            self.write_sql(&statements, file.as_ref()).await
-        } else {
-            self.0
-                .links
-                .get(leader)?
-                .call("write", &(statements, file))
-                .await
+        let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS);
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            let leader = self.leader();
+            let response = match leader {
+                Some(id) if id == self.id() => {
+                    self.write_sql(statements.clone(), file.clone()).await
+                }
+                Some(id) => {
+                    self.0
+                        .links
+                        .get(id)?
+                        .call("write", &(&statements, &file))
+                        .await
+                }
+                None => Err(not_connected("leader election in progress")),
+            };
+            match response {
+                Ok((results, index)) => {
+                    if leader != Some(self.id()) {
+                        self.0
+                            .links
+                            .store
+                            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+                            .await?;
+                    }
+                    return Ok(results);
+                }
+                Err(e) if is_retryable_write_error(&e) && Instant::now() < deadline => {
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(250));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    async fn wait_leader_caught_up(&self) -> Result<()> {
+        // The leader's blank entry fences preparation against unapplied writes
+        // from previous terms. In steady state the first metrics read suffices.
+        let mut rx = self.0.raft.metrics();
+        let budget = Duration::from_millis(ELECTION_MAX_MS);
+        match timeout(budget, async {
+            loop {
+                {
+                    let cur = rx.borrow_watched();
+                    if cur.current_leader != Some(self.id()) {
+                        return Err(not_connected("forward to leader: leadership changed"));
+                    }
+                    if cur.last_applied.map(|id| id.leader_id) == Some(cur.vote.leader_id) {
+                        return Ok(());
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return Err(not_connected("raft stopped"));
+                }
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(timed_out("timed out waiting for leader apply catch-up")),
         }
     }
     async fn write_sql(
         &self,
-        statements: &crate::value::Statements,
-        file: Option<&crate::synchronized::Attachment>,
-    ) -> Result<crate::value::Results> {
-        let _guard = self.0.sql_lock.lock().await;
-        self.0
-            .raft
-            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
-            .await
-            .map_err(err)?;
-        let (cmd, results) = self.0.links.store.prepare(statements, file)?;
-        if self.write(cmd).await? {
-            Ok(results)
-        } else {
+        statements: crate::value::Statements,
+        file: Option<crate::synchronized::Attachment>,
+    ) -> Result<(crate::value::Results, u64)> {
+        // Spawn-protect sql_lock + client_write so cancelling an RPC never releases
+        // sql_lock before the in-flight Raft entry finishes applying.
+        let node = self.clone();
+        let guard = node.0.sql_lock.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let _guard = guard;
+            node.wait_leader_caught_up().await?;
+            for _ in 0..3 {
+                let (cmd, results) = node
+                    .0
+                    .links
+                    .store
+                    .prepare_async(statements.clone(), file.clone())
+                    .await?;
+                let resp = node.client_write_classified(cmd).await?;
+                if resp.data {
+                    return Ok((results, resp.log_id.index));
+                }
+            }
             Err(err("synced database changed during write"))
-        }
+        })
+        .await
+        .map_err(err)?
     }
     pub async fn leave(&self) -> Result<()> {
         if self.leader() == Some(self.id()) {
-            let live = self.live();
-            let next = self
-                .0
-                .raft
-                .metrics()
-                .borrow_watched()
-                .membership_config
-                .membership()
-                .voter_ids()
-                .find(|id| *id != self.id() && live.contains(id))
-                .ok_or_else(|| err("no successor"))?;
+            let find_next = || {
+                let live = self.live();
+                self.0
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .find(|id| *id != self.id() && live.contains(id))
+            };
+            let next = match find_next() {
+                Some(id) => id,
+                None => {
+                    let _ = timeout(Duration::from_secs(2), self.update_membership()).await;
+                    find_next().ok_or_else(|| not_connected("no successor"))?
+                }
+            };
             self.0
                 .raft
                 .trigger()
@@ -1343,7 +1884,7 @@ impl Node {
                 }
             })
             .await
-            .map_err(err)?;
+            .map_err(timed_out)?;
         }
         let _ = timeout(Duration::from_secs(3), self.handoff()).await;
         self.stop().await
@@ -1362,7 +1903,10 @@ impl Node {
         .await;
         let mut slot = 0;
         loop {
-            let next = self.0.target.lock().unwrap().next_after(slot)?;
+            let s = slot;
+            let next = self
+                .with_target(move |t| Ok(t.batch(s, 1, false)?.pop()))
+                .await?;
             let Some((k, record)) = next else {
                 return Ok(());
             };
@@ -1386,6 +1930,19 @@ impl Node {
         self.0.raft.shutdown().await.map_err(err)
     }
 }
+
+fn is_retryable_write_error(e: &std::io::Error) -> bool {
+    if e.kind() != std::io::ErrorKind::NotConnected {
+        return false;
+    }
+    let lower = e.to_string().to_ascii_lowercase();
+    lower.contains("leader election in progress")
+        || lower.contains("forward to leader")
+        || lower.contains("has to forward request")
+        || lower.contains("peer leaving")
+        || lower.contains("node stopped")
+}
+
 fn migrate_database(dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
     let old = dir.join(old);
     let new = dir.join(new);
@@ -1425,356 +1982,25 @@ fn attached(dir: &Path) -> Result<Connection> {
         c.execute(&format!("ATTACH DATABASE ? AS {name}"), [uri])
             .map_err(err)?;
     }
+    c.execute_batch(
+        "PRAGMA busy_timeout=5000;
+         PRAGMA local.synchronous=NORMAL;
+         PRAGMA local.wal_autocheckpoint=16384;
+         PRAGMA stray.synchronous=NORMAL;
+         PRAGMA stray.wal_autocheckpoint=16384;",
+    )
+    .map_err(err)?;
     Ok(c)
 }
+
 fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRead + Unpin {
     use futures_util::TryStreamExt;
     tokio_util::io::StreamReader::new(
         stream
             .map_ok(|p| tonic::codegen::Bytes::from(p.data))
-            .map_err(err),
+            .map_err(crate::status_err),
     )
 }
-type PacketStream =
-    std::pin::Pin<Box<dyn futures_util::Stream<Item = std::result::Result<Packet, Status>> + Send>>;
-fn invalid(e: impl std::fmt::Display) -> Status {
-    Status::invalid_argument(e.to_string())
-}
-fn failed(e: impl std::fmt::Display) -> Status {
-    Status::failed_precondition(e.to_string())
-}
-fn peer_key<T>(req: &Request<T>) -> std::result::Result<Vec<u8>, Status> {
-    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-    let certs = req
-        .extensions()
-        .get::<TlsConnectInfo<TcpConnectInfo>>()
-        .and_then(|i| i.peer_certs())
-        .ok_or_else(|| Status::unauthenticated("missing certificate"))?;
-    crate::auth::public(
-        certs
-            .first()
-            .ok_or_else(|| Status::unauthenticated("missing certificate"))?,
-    )
-    .map_err(|e| Status::unauthenticated(e.to_string()))
-}
-impl Node {
-    fn require_member<T>(&self, req: &Request<T>) -> std::result::Result<(), Status> {
-        let key = peer_key(req)?;
-        if !self
-            .0
-            .links
-            .store
-            .roster()
-            .is_ok_and(|r| r.peers.values().any(|p| p.key == key))
-        {
-            return Err(Status::permission_denied("unknown member"));
-        }
-        if *self.0.stop.borrow() {
-            return Err(Status::unavailable("node stopped"));
-        }
-        Ok(())
-    }
-}
-#[tonic::async_trait]
-impl Mesh for Node {
-    async fn upload(
-        &self,
-        req: Request<tonic::Streaming<Packet>>,
-    ) -> std::result::Result<Response<Packet>, Status> {
-        self.require_member(&req)?;
-        let mut stream = req.into_inner();
-        let header = stream
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("missing header"))?;
-        let (mut record, expected): (Record, u64) =
-            serde_json::from_slice(&header.data).map_err(invalid)?;
-        if header.method == "merge"
-            && record.deleted.is_none()
-            && self
-                .0
-                .target
-                .lock()
-                .unwrap()
-                .released(&record.row.id)
-                .map_err(failed)?
-        {
-            return Ok(Response::new(Packet {
-                method: String::new(),
-                data: serde_json::to_vec(&CopyAck::Released).map_err(failed)?,
-            }));
-        }
-        let tmp = tempfile::NamedTempFile::new_in(&self.0.cfg.node.data_dir).map_err(failed)?;
-        let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(failed)?);
-        use tokio::io::AsyncWriteExt;
-        let mut received = 0;
-        while let Some(chunk) = stream.message().await? {
-            received += chunk.data.len() as u64;
-            if received > expected {
-                return Err(invalid("file length exceeded"));
-            }
-            out.write_all(&chunk.data).await.map_err(failed)?;
-        }
-        if received != expected {
-            return Err(invalid("incomplete file"));
-        }
-        out.flush().await.map_err(failed)?;
-        record.path = Some(tmp.path().to_owned());
-        let data = match header.method.as_str() {
-            "merge" => serde_json::to_vec(&self.merge(&record).map_err(failed)?),
-            "first_copy" => serde_json::to_vec(&self.first_copy(&record).map_err(failed)?),
-            "insert_copy" => serde_json::to_vec(&self.insert_copy(&record).map_err(failed)?),
-            _ => return Err(invalid("unknown upload")),
-        }
-        .map_err(failed)?;
-        Ok(Response::new(Packet {
-            method: String::new(),
-            data,
-        }))
-    }
-    type QueryStream = PacketStream;
-    async fn query(
-        &self,
-        req: Request<Packet>,
-    ) -> std::result::Result<Response<PacketStream>, Status> {
-        self.require_member(&req)?;
-        let query: crate::query::Query =
-            serde_json::from_slice(&req.get_ref().data).map_err(invalid)?;
-        let path = self.0.cfg.node.data_dir.join("stray.db");
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
-        tokio::task::spawn_blocking(move || {
-            let run = || {
-                let mut db =
-                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .map_err(err)?;
-                let snapshot = db.transaction().map_err(err)?;
-                query.pages(&snapshot, |packet| {
-                    tx.blocking_send(Ok(packet)).map_err(err)
-                })
-            };
-            if let Err(e) = run() {
-                let _ = tx.blocking_send(Err(failed(e)));
-            }
-        });
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
-    }
-    type ReadFileStream = PacketStream;
-    async fn read_file(
-        &self,
-        req: Request<Packet>,
-    ) -> std::result::Result<Response<PacketStream>, Status> {
-        self.require_member(&req)?;
-        use futures_util::{StreamExt, stream};
-        let packet = req.into_inner();
-        let mut header = None;
-        let file = if packet.method == "claim" {
-            let (addr, id): (String, String) =
-                serde_json::from_slice(&packet.data).map_err(invalid)?;
-            let claimed = self
-                .0
-                .target
-                .lock()
-                .unwrap()
-                .claim(&addr, &id)
-                .map_err(failed)?;
-            let (row, file) = match claimed {
-                Some((row, file)) => {
-                    self.delete(&id).await.map_err(failed)?;
-                    (Some((row, file.is_some())), file)
-                }
-                None => (None, None),
-            };
-            header = Some(Ok(Packet {
-                method: String::new(),
-                data: serde_json::to_vec(&row).map_err(failed)?,
-            }));
-            file
-        } else {
-            let id: String = serde_json::from_slice(&packet.data).map_err(invalid)?;
-            Some(
-                self.0
-                    .target
-                    .lock()
-                    .unwrap()
-                    .open_file(&id)
-                    .map_err(failed)?,
-            )
-        };
-        let chunks = file.into_iter().map(|file| {
-            crate::mesh::file_chunks(tokio::fs::File::from_std(file)).map(|r| r.map_err(failed))
-        });
-        Ok(Response::new(Box::pin(
-            stream::iter(header).chain(stream::iter(chunks).flatten()),
-        )))
-    }
-    async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
-        let key = peer_key(&req)?;
-        let p = req.into_inner();
-        if p.method == "join" {
-            let (peer, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&p.data)
-                .map_err(|_| Status::invalid_argument("invalid join"))?;
-            if peer.key != key || peer.id != crate::auth::node_id(&key) {
-                return Err(Status::permission_denied("identity mismatch"));
-            }
-            let peers = self
-                .admit(peer, secret)
-                .await
-                .map_err(|e| Status::permission_denied(e.to_string()))?;
-            return Ok(Response::new(Packet {
-                method: String::new(),
-                data: serde_json::to_vec(&peers).unwrap(),
-            }));
-        }
-        if matches!(p.method.as_str(), "membership" | "confirm_member") {
-            let store = &self.0.links.store;
-            let roster = store
-                .roster()
-                .map_err(|e| Status::internal(e.to_string()))?;
-            let id = crate::auth::node_id(&key);
-            let member = roster.peers.get(&id).is_some_and(|p| p.key == key);
-            if !member && !roster.removed.contains(&key) {
-                return Err(Status::permission_denied("unknown member"));
-            }
-            let data = if p.method == "membership" {
-                let state = if member {
-                    if let Ok(link) = self.0.links.get(id) {
-                        link.mark_returning();
-                    }
-                    Some(
-                        store
-                            .admission()
-                            .map_err(|e| Status::unavailable(e.to_string()))?,
-                    )
-                } else {
-                    None
-                };
-                serde_json::to_vec(&state)
-            } else {
-                serde_json::to_vec(
-                    &self
-                        .confirm_member(id)
-                        .await
-                        .map_err(|e| Status::unavailable(e.to_string()))?,
-                )
-            }
-            .map_err(|e| Status::internal(e.to_string()))?;
-            return Ok(Response::new(Packet {
-                method: String::new(),
-                data,
-            }));
-        }
-        if !self
-            .0
-            .links
-            .store
-            .roster()
-            .is_ok_and(|r| r.peers.values().any(|p| p.key == key))
-        {
-            return Err(Status::permission_denied("unknown member"));
-        }
-
-        let data = self
-            .dispatch(&p, crate::auth::node_id(&key))
-            .await
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
-        Ok(Response::new(Packet {
-            method: String::new(),
-            data,
-        }))
-    }
-}
-impl Node {
-    async fn confirm_member(&self, id: u64) -> Result<bool> {
-        self.0
-            .raft
-            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
-            .await
-            .map_err(err)?;
-        Ok(self.0.links.store.roster()?.peers.contains_key(&id))
-    }
-    async fn dispatch(&self, p: &Packet, sender: u64) -> Result<Vec<u8>> {
-        if *self.0.stop.borrow() {
-            return Err(err("node stopped"));
-        }
-        macro_rules! arg {
-            () => {
-                serde_json::from_slice(&p.data).map_err(err)?
-            };
-        }
-        macro_rules! reply {
-            ($e:expr) => {
-                serde_json::to_vec(&$e).map_err(err)
-            };
-        }
-        let raft = &self.0.raft;
-        match p.method.as_str() {
-            "leaving" => {
-                self.0.links.get(sender)?.mark_leaving();
-                self.0.seen.lock().unwrap().remove(&sender);
-                reply!(())
-            }
-            "ping" => reply!(
-                self.0
-                    .seen
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(id, (_, rtt))| (*id, *rtt))
-                    .collect::<BTreeMap<_, _>>()
-            ),
-            "append" => {
-                let r: StreamAppendResult<C> = raft
-                    .append_entries(arg!())
-                    .await
-                    .map_err(err)?
-                    .map_err(Into::into);
-                reply!(r)
-            }
-            "vote" => reply!(raft.vote(arg!()).await.map_err(err)?),
-            "prevote" => reply!(raft.pre_vote(arg!()).await.map_err(err)?),
-            "transfer" => reply!(raft.handle_transfer_leader(arg!()).await.map_err(err)?),
-            "snapshot" => {
-                let (v, meta, snapshot) = arg!();
-                reply!(
-                    raft.install_full_snapshot(v, Snapshot { meta, snapshot })
-                        .await
-                        .map_err(err)?
-                )
-            }
-            "invite" => reply!(self.issue_invite().await?),
-            "write" => {
-                let (statements, file): (
-                    crate::value::Statements,
-                    Option<crate::synchronized::Attachment>,
-                ) = arg!();
-                reply!(self.write_sql(&statements, file.as_ref()).await?)
-            }
-            "first_copy" => reply!(self.first_copy(&arg!())?),
-            "insert_copy" => reply!(self.insert_copy(&arg!())?),
-            "remove" => reply!(
-                self.remove_member(serde_json::from_slice::<&str>(&p.data).map_err(err)?)
-                    .await?
-            ),
-            "merge" => reply!(self.merge(&arg!())?),
-            "stray_address" => {
-                let id: String = arg!();
-                reply!(self.0.target.lock().unwrap().find_addr(&id)?)
-            }
-            "locate" => {
-                let id: String = arg!();
-                reply!(self.0.target.lock().unwrap().tombstone(&id)?)
-            }
-            "candidate" => {
-                let addr: String = arg!();
-                reply!(self.0.target.lock().unwrap().candidate(&addr)?)
-            }
-            _ => Err(err("unknown method")),
-        }
-    }
-}
-
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 
 // Seeds are alternate endpoints, not trust anchors. Authenticate each against
@@ -1785,7 +2011,7 @@ async fn refresh_roster(
     identity: &crate::auth::Identity,
     store: &Store,
 ) -> Result<()> {
-    let saved = store.roster()?;
+    let saved = store.roster();
     let mut endpoints = Vec::new();
     for seed in &cfg.cluster.seeds {
         if let Ok(addrs) = tokio::net::lookup_host(seed).await {
@@ -1830,9 +2056,6 @@ async fn refresh_roster(
     Ok(())
 }
 
-fn store_peers(links: &Links) -> Result<Vec<crate::Peer>> {
-    Ok(links.store.roster()?.peers.into_values().collect())
-}
 fn incoming(
     socket: TcpListener,
     tls: tokio_rustls::TlsAcceptor,
@@ -1847,7 +2070,7 @@ fn incoming(
                 tcp.set_nodelay(true)?;
                 timeout(Duration::from_secs(5), tls.accept(tcp))
                     .await
-                    .map_err(err)?
+                    .map_err(timed_out)?
             }
         })
         .buffer_unordered(128)
@@ -1856,18 +2079,27 @@ fn incoming(
 impl Node {
     async fn update_membership(&self) -> Result<()> {
         let _guard = self.0.membership_lock.lock().await;
-        let mut peers = store_peers(&self.0.links)?;
+        let mut peers: Vec<crate::Peer> = self
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .values()
+            .cloned()
+            .collect();
         {
-            let seen = self.0.seen.lock().unwrap();
+            let seen = self.0.links.seen.lock().unwrap();
             peers.sort_by_key(|p| seen.get(&p.id).map_or(Duration::MAX, |(_, rtt)| *rtt));
         }
-        let m = self
+        let mut m = self
             .0
             .raft
             .metrics()
             .borrow_watched()
             .membership_config
             .clone();
+        let mut added_learner = false;
         for p in &peers {
             if m.membership().get_node(&p.id).is_none() {
                 self.0
@@ -1875,8 +2107,17 @@ impl Node {
                     .add_learner(p.id, BasicNode::new(p.addr.to_string()), false)
                     .await
                     .map_err(err)?;
-                return Ok(());
+                added_learner = true;
             }
+        }
+        if added_learner {
+            m = self
+                .0
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .clone();
         }
         let live = self.live();
         let mut voters: BTreeSet<_> = m
@@ -1904,7 +2145,7 @@ impl Node {
     pub async fn invite(&self) -> Result<String> {
         let leader = self
             .leader()
-            .ok_or_else(|| err("leader election in progress"))?;
+            .ok_or_else(|| not_connected("leader election in progress"))?;
         if leader == self.id() {
             self.issue_invite().await
         } else {
@@ -1936,13 +2177,14 @@ impl Node {
         {
             return Err(err("invalid invite or existing member"));
         }
+        self.0.membership_work.notify_one();
         tracing::info!("member joined");
-        self.0.links.store.admission()
+        self.0.links.store.admission_async().await
     }
     pub async fn remove(&self, name: &str) -> Result<()> {
         let leader = self
             .leader()
-            .ok_or_else(|| err("leader election in progress"))?;
+            .ok_or_else(|| not_connected("leader election in progress"))?;
         if leader != self.id() {
             return self.0.links.get(leader)?.call("remove", &name).await;
         }
@@ -1950,10 +2192,16 @@ impl Node {
     }
     async fn remove_member(&self, name: &str) -> Result<()> {
         let _guard = self.0.membership_lock.lock().await;
-        let peer = store_peers(&self.0.links)?
-            .into_iter()
+        let peer = self
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .values()
             .find(|p| p.name == name)
-            .ok_or_else(|| err("unknown member"))?;
+            .cloned()
+            .ok_or_else(|| not_found("unknown member"))?;
         if peer.id == self.id() {
             return Err(err("transfer leadership before removing this node"));
         }
@@ -1987,6 +2235,8 @@ impl Node {
         if !self.write(Command::Remove(peer.id)).await? {
             return Err(err("member already removed"));
         }
+        self.0.links.evict(peer.id);
+        self.0.links.reset_channel(peer.id);
         Ok(())
     }
 }
@@ -1999,4 +2249,35 @@ fn unqualify_row(mut row: Row) -> Result<Row> {
         .1
         .to_owned();
     Ok(row)
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_write_does_not_submit_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
+    cfg.node.data_dir = dir.path().into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let node = Node::start(cfg).await.unwrap();
+    node.execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let guard = node.0.sql_lock.lock().await;
+    let mut write =
+        Box::pin(node.write_sql(vec![("INSERT INTO account VALUES(1)".into(), vec![])], None));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    drop(write);
+    tokio::task::yield_now().await;
+    drop(guard);
+    node.execute_synced("INSERT INTO account VALUES(2)", &[])
+        .await
+        .unwrap();
+    let count: i64 = node
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM synchronized.account", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    node.stop().await.unwrap();
 }
