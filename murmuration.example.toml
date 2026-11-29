@@ -15,7 +15,7 @@ type = "synchronized"             # unique or changed rows: through the leader
 type   = "roaming"                # records with their own id, no leader
 store_on = ["from_node", "to_node"]  # columns naming the nodes it is stored on
 parity   = { share = "30%", min = 2 }  # survives losing 30% of the nodes, at least 2
-spread = "all"                    # later, in the background, every node
+eventually = "all"                # later, in the background; not counted in parity
 
 [tables.attachment]
 type   = "roaming"
