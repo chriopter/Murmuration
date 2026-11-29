@@ -1,2 +1,15 @@
-target/
+# Rust build output
+/target/
+
+# Local node data and keys
+*.db
+*.db-wal
+*.db-shm
+*.key
+/data/
+
+# Editor and tool state
 .trommi/
+.idea/
+.vscode/
+.DS_Store
