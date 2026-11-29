@@ -1,39 +1,28 @@
-# One file per node; only [node] differs between nodes.
+# one per server; only [node] differs
 
 [node]
-id       = "fsn-1"                 # unique name in the mesh
-zone     = "eu"                    # where it stands
-listen   = "0.0.0.0:7400"          # address of the sync service
-data_dir = "/var/lib/murmur"  # SQLite files and the Raft log
-key      = "node.key"              # own key, created on first start
+id       = "fra-1"                  # unique name in the mesh
+zone     = "eu"                     # where it stands; parity spreads over zones
+listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
+data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
+key      = "node.key"               # own key, created on first start
 
 [cluster]
-voters = 5                         # the closest nodes elect the leader
-seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
+voters = 5                          # the closest nodes elect the leader
+seeds  = ["fra-1.example.net:7400"] # nodes to contact at start
 
-# synced: through the leader, on every node
-[tables.account]
+[tables.account]                    # synced: agreed by all nodes via the leader
 type = "synced"
 
-# stray: confirmed on the nearest node, readable everywhere, parity follows
-[tables.message]
+[tables.message]                    # stray: instant local write, copies follow
+type   = "stray"
+schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"
+parity.min_nodes = 3                # at least 3 copies (becomes parity.nodes)
+parity.share = 0.3                  # or 30 % of all nodes; the higher wins
+parity.min_zones = 2                # in at least 2 zones (becomes parity.zones)
+
+[tables.news]                       # stray without parity: every node holds every record
 type = "stray"
 
-[tables.message.parity]
-min_nodes       = 3                         # at least 3 copies
-min_zones       = 2                         # in at least 2 zones
-share           = 0.3                       # or 30% of all nodes; the larger wins
-preferred_nodes = ["from_node", "to_node"]  # columns: each row names its own nodes, e.g. to_node = "tok-1"
-
-[tables.attachment]
-type = "stray"
-
-[tables.attachment.parity]
-preferred_nodes = ["fsn-1", "hel-1"]        # exactly these two
-
-[tables.announcement]
-type = "stray"                     # no parity block: every node
-
-# local: this node only (the default)
-[tables.stat]
+[tables.stat]                       # local: stays on this node (the default)
 type = "local"
