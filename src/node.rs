@@ -9,10 +9,10 @@ use crate::{
     },
     not_connected, not_found,
     stray::{CopyAck, Record, Row, Target, Write},
-    synchronized::{C, Command, Group, Store},
+    synchronized::{C, Command, Group, Roster, Store},
     timed_out,
 };
-use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures_util::{StreamExt, TryStreamExt, future::join_all, stream::FuturesUnordered};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{
     BasicNode,
@@ -39,6 +39,10 @@ mod rpc;
 const POINT_PROBES: usize = 8;
 const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
 const REPAIR_BATCH_SIZE: usize = 256;
+// Keep wire pages large, but yield the SQLite writer between replica commits.
+const PARITY_COMMIT_ROWS: usize = 96;
+const PARITY_IN_FLIGHT: usize = 2;
+type ParityWrite = Box<dyn FnOnce(&mut Target) + Send>;
 const ELECTION_MIN_MS: u64 = 2000;
 const ELECTION_MAX_MS: u64 = 4000;
 const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
@@ -67,7 +71,8 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
-    writes: tokio::sync::mpsc::Sender<Vec<Write>>,
+    writes: tokio::sync::mpsc::Sender<Write>,
+    parity_writes: tokio::sync::mpsc::Sender<ParityWrite>,
     parity_work: tokio::sync::Notify,
     membership_work: tokio::sync::Notify,
     stop: watch::Sender<bool>,
@@ -96,28 +101,31 @@ impl Node {
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
-        let (identity, store, target) = tokio::task::spawn_blocking(move || -> Result<_> {
-            std::fs::create_dir_all(&dir)?;
-            let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
-            let app_path = dir.join("app.db");
-            let app = Connection::open(&app_path).map_err(err)?;
-            let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
-            let store = Store::init_at(app_path, meta, app)?;
-            let target = Target::open(dir.clone(), &tables, store.events().clone())?;
-            Connection::open(dir.join("local.db"))
-                .map_err(err)?
-                .execute_batch(
-                    "PRAGMA journal_mode=WAL;
+        let (identity, store, target, reader) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                std::fs::create_dir_all(&dir)?;
+                let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
+                let app_path = dir.join("app.db");
+                let app = Connection::open(&app_path).map_err(err)?;
+                let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
+                let store = Store::init_at(app_path, meta, app)?;
+                let target = Target::open(dir.clone(), &tables, store.events().clone())?;
+                Connection::open(dir.join("local.db"))
+                    .map_err(err)?
+                    .execute_batch(
+                        "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
                  PRAGMA wal_autocheckpoint=16384;
                  PRAGMA busy_timeout=5000;",
-                )
-                .map_err(err)?;
-            attached(&dir)?;
-            Ok((identity, store, target))
-        })
-        .await
-        .map_err(err)??;
+                    )
+                    .map_err(err)?;
+                attached(&dir)?;
+                let path = dir.join("stray.db");
+                let reader = target.reader(&path)?;
+                Ok((identity, store, target, reader))
+            })
+            .await
+            .map_err(err)??;
         let key = identity.key();
         let mut addr = socket.local_addr()?;
         if addr.ip().is_unspecified() {
@@ -220,18 +228,45 @@ impl Node {
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
         let target = Arc::new(Mutex::new(target));
-        let (writes, mut queued) = tokio::sync::mpsc::channel::<Vec<Write>>(256);
+        let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
+        let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
         let writer_target = target.clone();
         let writer = tokio::spawn(async move {
-            while let Some(mut batch) = queued.recv().await {
-                while batch.len() < 256 {
-                    let Ok(next) = queued.try_recv() else { break };
-                    batch.extend(next);
+            let mut batch = Vec::new();
+            let mut last_replica = Instant::now();
+            loop {
+                let work = tokio::select! {
+                    biased;
+                    n = queued.recv_many(&mut batch, 256) => {
+                        if n == 0 { break }
+                        if last_replica.elapsed() >= Duration::from_millis(4) {
+                            replicas.try_recv().ok()
+                        } else {
+                            None
+                        }
+                    }
+                    work = replicas.recv() => {
+                        let Some(work) = work else { break };
+                        Some(work)
+                    }
+                };
+                if work.is_some() {
+                    last_replica = Instant::now();
                 }
                 let target = writer_target.clone();
-                tokio::task::spawn_blocking(move || target.lock().unwrap().write_batch(batch))
-                    .await
-                    .expect("stray writer panicked");
+                let first = std::mem::take(&mut batch);
+                tokio::task::spawn_blocking(move || {
+                    // Confirm foreground writes first. A continuously busy queue
+                    // still gives replicas a turn, one bounded transaction at a time.
+                    if !first.is_empty() {
+                        target.lock().unwrap().write_batch(first);
+                    }
+                    if let Some(work) = work {
+                        work(&mut target.lock().unwrap());
+                    }
+                })
+                .await
+                .expect("stray writer panicked");
             }
         });
         let n = Self(Arc::new(Inner {
@@ -244,6 +279,7 @@ impl Node {
             raft,
             target,
             writes,
+            parity_writes,
             parity_work: Default::default(),
             membership_work: Default::default(),
             stop,
@@ -274,7 +310,7 @@ impl Node {
         let bg = n.clone();
         let maintenance = tokio::spawn(async move { bg.maintain().await });
         let bg = n.clone();
-        let parity = tokio::spawn(async move { bg.apply_parity().await });
+        let parity = tokio::spawn(async move { bg.apply_parity(reader).await });
         n.0.tasks
             .lock()
             .unwrap()
@@ -380,13 +416,27 @@ impl Node {
     }
     /// Rank holders for an addressed row using its unqualified row ID.
     pub fn placement_for_row(&self, addr: &str, aliases: &[String], id: &str) -> Vec<u64> {
-        self.placement_on(addr, aliases, id, self.live_members())
+        self.placement_on(
+            addr,
+            aliases,
+            id,
+            self.live_members(),
+            &self.0.links.store.roster(),
+        )
     }
     fn ideal_holders(&self, r: &Record) -> Vec<u64> {
-        let all: Vec<u64> = self.0.links.store.roster().peers.keys().copied().collect();
-        self.placement_on(&r.addr, &r.aliases, r.id(), all)
+        let roster = self.0.links.store.roster();
+        let all = roster.peers.keys().copied().collect();
+        self.placement_on(&r.addr, &r.aliases, r.id(), all, &roster)
     }
-    fn placement_on(&self, addr: &str, aliases: &[String], id: &str, live: Vec<u64>) -> Vec<u64> {
+    fn placement_on(
+        &self,
+        addr: &str,
+        aliases: &[String],
+        id: &str,
+        live: Vec<u64>,
+        roster: &Roster,
+    ) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
             return Vec::new();
         };
@@ -394,44 +444,40 @@ impl Node {
             return Vec::new();
         };
         let Some(rule) = parity else { return live };
-        let roster = self.0.links.store.roster();
         let peers = &roster.peers;
-        let values: Vec<_> = std::iter::once(value)
+        let homes: Vec<_> = std::iter::once(value)
             .chain(
                 aliases
                     .iter()
                     .filter_map(|a| a.split_once('\0').map(|(_, v)| v)),
             )
-            .collect();
-        let homes: Vec<_> = values
-            .iter()
             .filter(|_| rule.preferred_nodes.is_some())
-            .map(|name| peers.values().find(|p| p.name == **name).map(|p| p.id))
+            .map(|name| peers.values().find(|p| p.name == name).map(|p| p.id))
             .collect();
-        let mut candidates = live;
-        candidates.sort_by_cached_key(|peer| {
-            let name = peers.get(peer).map_or("", |p| p.name.as_str());
-            (
-                homes
-                    .iter()
-                    .position(|h| *h == Some(*peer))
-                    .unwrap_or(usize::MAX),
-                std::cmp::Reverse(holder_score(id, name)),
-                *peer,
-            )
-        });
         let required = rule.required_copies(peers.len(), homes.len());
         let zones = rule.min_zones.map_or(1, |n| n.get());
+        let zone = |id| peers.get(&id).map_or("", |p| p.zone.as_str());
         let mut covered = BTreeSet::new();
         let mut dest = Vec::new();
-        let zone = |id| peers.get(&id).map_or("", |p| p.zone.as_str());
-        while !candidates.is_empty()
-            && (dest.len() < required
-                || covered.len() < zones
-                || homes.contains(&Some(candidates[0])))
-        {
-            let index = if !homes.contains(&Some(candidates[0]))
-                && required.saturating_sub(dest.len()) <= zones.saturating_sub(covered.len())
+        let mut candidates = live;
+        // Preferred homes have a fixed order. Hash only when a spare is needed.
+        for home in homes.into_iter().flatten() {
+            if let Some(i) = candidates.iter().position(|&p| p == home) {
+                candidates.swap_remove(i);
+                dest.push(home);
+                covered.insert(zone(home));
+            }
+        }
+        if dest.len() >= required && covered.len() >= zones {
+            return dest;
+        }
+        candidates.sort_by_cached_key(|peer| {
+            let name = peers.get(peer).map_or("", |p| p.name.as_str());
+            (std::cmp::Reverse(holder_score(id, name)), *peer)
+        });
+        while !candidates.is_empty() && (dest.len() < required || covered.len() < zones) {
+            let index = if required.saturating_sub(dest.len())
+                <= zones.saturating_sub(covered.len())
                 && covered.len() < zones
             {
                 candidates
@@ -693,11 +739,12 @@ impl Node {
                         .copied()
                         .filter(|p| live.contains(p) != repaired.contains(p)),
                 );
-                let pending = changed.iter().copied().collect::<Vec<_>>();
-                let result = self
-                    .with_target(move |t| t.queue_repair(full, &pending))
-                    .await;
-                if result.is_ok() {
+                let scans = if full {
+                    vec![None]
+                } else {
+                    changed.iter().copied().map(Some).collect()
+                };
+                if self.queue_repairs(scans).await.is_ok() {
                     self.0.parity_work.notify_one();
                     if full {
                         last_full_sweep = Instant::now();
@@ -720,26 +767,43 @@ impl Node {
             }
         }
     }
+    async fn queue_repairs(&self, scans: Vec<Option<u64>>) -> Result<()> {
+        // Bound the sweep even when new first copies are arriving continuously.
+        let through = self.with_target(|t| t.last_slot()).await?;
+        for peer in scans {
+            let mut after = 0;
+            while after < through {
+                let next = self
+                    .parity_write(move |t| t.queue_repair(peer, after, through, REPAIR_BATCH_SIZE))
+                    .await?;
+                let Some(slot) = next else { break };
+                after = slot;
+                self.0.parity_work.notify_one();
+            }
+        }
+        Ok(())
+    }
     fn record_holders(&self, r: &Record) -> Vec<u64> {
         self.placement_for_row(&r.addr, &r.aliases, r.id())
     }
-    fn holders_and_dependencies(&self, r: &Record) -> (Vec<u64>, Vec<u64>) {
-        let live = self.live_members();
-        let holders = self.placement_on(&r.addr, &r.aliases, r.id(), live.clone());
-        let mut deps = holders.clone();
-        for peer in self
-            .0
-            .links
-            .store
-            .roster()
-            .peers
-            .keys()
-            .filter(|p| !live.contains(p))
-        {
-            let mut returned = live.clone();
+    fn holders_and_dependencies(
+        &self,
+        r: &Record,
+        live: &[u64],
+        roster: &Roster,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let holders = self.placement_on(&r.addr, &r.aliases, r.id(), live.to_vec(), roster);
+        // Only remote liveness changes trigger a dependency repair.
+        let mut deps: Vec<_> = holders
+            .iter()
+            .copied()
+            .filter(|&peer| peer != self.id())
+            .collect();
+        for peer in roster.peers.keys().filter(|p| !live.contains(p)) {
+            let mut returned = live.to_vec();
             returned.push(*peer);
             if self
-                .placement_on(&r.addr, &r.aliases, r.id(), returned)
+                .placement_on(&r.addr, &r.aliases, r.id(), returned, roster)
                 .contains(peer)
             {
                 deps.push(*peer);
@@ -748,108 +812,69 @@ impl Node {
         (holders, deps)
     }
     async fn first_copy(&self, record: Record) -> Result<()> {
-        self.write_copy(record, true, None).await?.require_stored()
-    }
-
-    async fn write_copy(
-        &self,
-        record: Record,
-        parity: bool,
-        dependencies: Option<Vec<u64>>,
-    ) -> Result<CopyAck> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.0
             .writes
-            .send(vec![Write {
+            .send(Write {
                 record,
-                parity,
-                dependencies,
+                parity: true,
+                dependencies: None,
                 reply,
-            }])
+            })
             .await
             .map_err(err)?;
-        let ack = rx.await.map_err(err)??;
-        if parity {
-            self.0.parity_work.notify_one();
-        }
-        Ok(ack)
+        rx.await.map_err(err)??.require_stored()?;
+        self.0.parity_work.notify_one();
+        Ok(())
     }
-    async fn apply_parity(&self) {
+
+    async fn parity_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Target) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .parity_writes
+            .send(Box::new(move |t| {
+                let _ = reply.send(f(t));
+            }))
+            .await
+            .map_err(err)?;
+        rx.await.map_err(err)?
+    }
+
+    async fn apply_parity(&self, reader: Target) {
+        let reader = Arc::new(Mutex::new(reader));
         loop {
-            let read_page =
-                |slot| self.with_target(move |t| t.batch(slot, REPAIR_BATCH_SIZE, true));
-            let mut page = read_page(0).await;
+            let pages = futures_util::stream::try_unfold(0, |slot| {
+                let reader = reader.clone();
+                async move {
+                    let batch = tokio::task::spawn_blocking(move || {
+                        reader.lock().unwrap().batch(slot, REPAIR_BATCH_SIZE, true)
+                    })
+                    .await
+                    .map_err(err)??;
+                    let next = batch.last().map(|(slot, _)| *slot);
+                    Ok::<_, std::io::Error>(next.map(|slot| (batch, slot)))
+                }
+            });
+            let results = pages
+                .map_ok(|batch| self.apply_parity_page(batch))
+                .try_buffer_unordered(PARITY_IN_FLIGHT);
+            tokio::pin!(results);
             let mut retry_soon = false;
             let mut waiting_offline = false;
-            loop {
-                let batch = match page {
-                    Ok(b) => b,
+            while let Some(result) = results.next().await {
+                match result {
+                    Ok((retry, offline)) => {
+                        retry_soon |= retry;
+                        waiting_offline |= offline;
+                    }
                     Err(e) => {
                         tracing::error!(%e, "parity pending read failed");
                         retry_soon = true;
-                        break;
-                    }
-                };
-                let Some(&(last_slot, _)) = batch.last() else {
-                    break;
-                };
-                let mut completed = Vec::new();
-                let destinations: Vec<_> =
-                    batch.iter().map(|(_, r)| self.record_holders(r)).collect();
-                let (results, next) = tokio::join!(
-                    self.copy_parity_batch(&batch, &destinations),
-                    read_page(last_slot)
-                );
-                page = next;
-                for (((_, r), dest), result) in batch.into_iter().zip(destinations).zip(results) {
-                    match result {
-                        Ok(stored) => {
-                            let complete = if r.deleted.is_some() {
-                                self.ideal_holders(&r).iter().all(|h| dest.contains(h))
-                            } else {
-                                self.check_placement(&dest, &r).is_ok()
-                            };
-                            if !complete {
-                                waiting_offline = true;
-                                continue;
-                            }
-                            if stored && !dest.contains(&self.id()) {
-                                let node = self.clone();
-                                if let Err(e) = self
-                                    .with_target(move |t| {
-                                        if node.record_holders(&r) == dest {
-                                            t.discard(&r.row.id, r.deleted, false)?;
-                                        }
-                                        Ok(())
-                                    })
-                                    .await
-                                {
-                                    tracing::debug!(%e, "parity discard pending");
-                                    retry_soon = true;
-                                }
-                            } else {
-                                completed.push((r, dest));
-                            }
-                        }
-                        Err(_) => retry_soon = true,
                     }
                 }
-                if !completed.is_empty() {
-                    let node = self.clone();
-                    if let Err(e) = self
-                        .with_target(move |t| {
-                            t.complete_parity(completed.into_iter().filter_map(|(r, dest)| {
-                                let (holders, deps) = node.holders_and_dependencies(&r);
-                                (holders == dest).then_some((r, deps))
-                            }))
-                        })
-                        .await
-                    {
-                        tracing::debug!(%e, "parity completion pending");
-                        retry_soon = true;
-                    }
-                }
-                tokio::task::yield_now().await;
             }
             // A delete or a repair can replace an entry behind the batch cursor
             // while its old version is in flight. Revisit it before going idle.
@@ -868,16 +893,86 @@ impl Node {
                 }
             } else {
                 self.0.parity_work.notified().await;
+                // Let a burst of first copies fill a wire page after an idle scan.
+                sleep(Duration::from_millis(25)).await;
             }
         }
+    }
+    async fn apply_parity_page(&self, batch: Vec<(i64, Record)>) -> Result<(bool, bool)> {
+        let mut retry_soon = false;
+        let mut waiting_offline = false;
+        let mut completed = Vec::new();
+        let roster = self.0.links.store.roster();
+        let live = self.live_members();
+        let placements: Vec<_> = batch
+            .iter()
+            .map(|(_, r)| self.holders_and_dependencies(r, &live, &roster))
+            .collect();
+        let results = self.copy_parity_batch(&batch, &placements).await;
+        for (((slot, r), (dest, deps)), result) in batch.into_iter().zip(placements).zip(results) {
+            match result {
+                Ok(stored) => {
+                    let complete = if r.deleted.is_some() {
+                        self.ideal_holders(&r).iter().all(|h| dest.contains(h))
+                    } else {
+                        self.check_placement(&dest, &r).is_ok()
+                    };
+                    if !complete {
+                        waiting_offline = true;
+                        continue;
+                    }
+                    if stored && !dest.contains(&self.id()) {
+                        let node = self.clone();
+                        if let Err(e) = self
+                            .parity_write(move |t| {
+                                if node.record_holders(&r) == dest {
+                                    t.discard(&r.row.id, r.deleted, false)?;
+                                }
+                                Ok(())
+                            })
+                            .await
+                        {
+                            tracing::debug!(%e, "parity discard pending");
+                            retry_soon = true;
+                        }
+                    } else {
+                        completed.push((slot, r.deleted, deps));
+                    }
+                }
+                Err(_) => retry_soon = true,
+            }
+        }
+        let mut completed = completed.into_iter();
+        while completed.len() > 0 {
+            let completed: Vec<_> = completed.by_ref().take(PARITY_COMMIT_ROWS).collect();
+            let node = self.clone();
+            let roster = roster.clone();
+            let live = live.clone();
+            if let Err(e) = self
+                .parity_write(move |t| {
+                    // Revalidate placement under the writer lock without ranking every row again.
+                    if !Arc::ptr_eq(&roster, &node.0.links.store.roster())
+                        || node.live_members() != live
+                    {
+                        return Err(retry_write("membership changed during parity"));
+                    }
+                    t.complete_parity(completed.into_iter())
+                })
+                .await
+            {
+                tracing::debug!(%e, "parity completion pending");
+                retry_soon = true;
+            }
+        }
+        Ok((retry_soon, waiting_offline))
     }
     async fn copy_parity_batch(
         &self,
         batch: &[(i64, Record)],
-        destinations: &[Vec<u64>],
+        placements: &[(Vec<u64>, Vec<u64>)],
     ) -> Vec<Result<bool>> {
         let mut peers = BTreeMap::<u64, Vec<usize>>::new();
-        for (index, dest) in destinations.iter().enumerate() {
+        for (index, (dest, _)) in placements.iter().enumerate() {
             for &peer in dest.iter().filter(|&&id| id != self.id()) {
                 peers.entry(peer).or_default().push(index);
             }
@@ -937,19 +1032,18 @@ impl Node {
         }
         results
     }
-    async fn merge_batch(
-        &self,
-        records: Vec<Record>,
-    ) -> Result<Vec<std::result::Result<CopyAck, String>>> {
+    async fn merge_batch(&self, records: Vec<Record>) -> Result<Vec<Result<CopyAck>>> {
         if records.len() > REPAIR_BATCH_SIZE {
             return Err(err("too many records in merge batch"));
         }
         let mut writes = Vec::with_capacity(records.len());
         let mut replies = Vec::with_capacity(records.len());
         let mut wake = false;
+        let roster = self.0.links.store.roster();
+        let live = self.live_members();
         for record in records {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            let (holders, dependencies) = self.holders_and_dependencies(&record);
+            let (holders, dependencies) = self.holders_and_dependencies(&record, &live, &roster);
             let parity = !holders.contains(&self.id());
             wake |= parity;
             writes.push(Write {
@@ -960,10 +1054,18 @@ impl Node {
             });
             replies.push(rx);
         }
-        self.0.writes.send(writes).await.map_err(err)?;
+        let mut writes = writes.into_iter();
+        while writes.len() > 0 {
+            let batch = writes.by_ref().take(PARITY_COMMIT_ROWS).collect();
+            self.0
+                .parity_writes
+                .send(Box::new(move |t| t.write_batch(batch)))
+                .await
+                .map_err(err)?;
+        }
         let mut acks = Vec::with_capacity(replies.len());
         for rx in replies {
-            acks.push(rx.await.map_err(err)?.map_err(|e| e.to_string()));
+            acks.push(rx.await.map_err(err)?);
         }
         if wake {
             self.0.parity_work.notify_one();
@@ -1036,10 +1138,7 @@ impl Node {
         // If we are receiving a copy while not currently in our own view of holders
         // (asymmetric failure detection during handoff/repair), queue parity so we
         // either confirm the peer is down or hand it back and discard once converged.
-        let (holders, dependencies) = self.holders_and_dependencies(&record);
-        let queue_parity = !holders.contains(&self.id());
-        self.write_copy(record, queue_parity, Some(dependencies))
-            .await
+        self.merge_batch(vec![record]).await?.pop().unwrap()
     }
     async fn visit_peer<F>(
         &self,
@@ -1763,7 +1862,13 @@ impl Node {
                 return Ok(());
             };
             slot = k;
-            for id in self.placement_on(&record.addr, &record.aliases, record.id(), peers.clone()) {
+            for id in self.placement_on(
+                &record.addr,
+                &record.aliases,
+                record.id(),
+                peers.clone(),
+                &self.0.links.store.roster(),
+            ) {
                 if let Ok(link) = self.0.links.get(id) {
                     link.copy_record::<()>("handoff", &record).await?;
                 }

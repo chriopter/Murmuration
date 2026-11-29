@@ -889,9 +889,13 @@ async fn one_row_insert_has_small_raft_entry() {
         .await
         .unwrap();
     eventually(|| {
-        c.nodes
-            .iter()
-            .all(|n| count(n, "SELECT count(*) FROM synchronized.large WHERE id=100001") == 1)
+        c.nodes.iter().all(|n| {
+            count(
+                n,
+                "SELECT count(*) FROM synchronized.sqlite_schema WHERE name='large'",
+            ) == 1
+                && count(n, "SELECT count(*) FROM synchronized.large WHERE id=100001") == 1
+        })
     })
     .await;
     let raft = rusqlite::Connection::open(c.cfg[0].node.data_dir.join("synchronized.db")).unwrap();
@@ -1855,7 +1859,7 @@ async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "50k writes on real disk"]
 async fn bench_stray_group_commit() {
-    let root = PathBuf::from("/home/christopher/.cache/murm-bench");
+    let root = std::env::temp_dir().join("murm-bench");
     std::fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
     let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
@@ -1897,20 +1901,69 @@ async fn bench_stray_group_commit() {
 const TWO_COPY_MAIL: &str = "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['from_node','to_node']\nmin_nodes=2";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "40k rows on four nodes, run in release mode"]
+#[ignore = "80k rows on four nodes, run in release mode"]
 async fn bench_stray_two_copies() {
-    const ROWS: usize = 40_000;
+    bench_two_copies(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "80k rows on four nodes, run in release mode"]
+async fn bench_stray_two_copies_mixed() {
+    bench_two_copies(true).await;
+}
+
+async fn bench_two_copies(mixed: bool) {
+    use std::time::Instant;
+    const ROWS: usize = 80_000;
     let c = Cluster::configured(4, TWO_COPY_MAIL).await;
-    let start = std::time::Instant::now();
+    let readers: Vec<_> = c.nodes.iter().map(|n| n.connection().unwrap()).collect();
+    let (samples, received) = std::sync::mpsc::channel::<(usize, Instant)>();
+    // Poll a sparse sample through independent WAL readers while intake runs.
+    let lag = tokio::task::spawn_blocking(move || {
+        let mut pending = Vec::new();
+        let mut max = Duration::ZERO;
+        loop {
+            match received.recv_timeout(Duration::from_millis(20)) {
+                Ok(sample) => pending.push(sample),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if pending.is_empty() => break,
+                _ => (),
+            }
+            pending.extend(received.try_iter());
+            pending.retain(|&(id, confirmed)| {
+                let copies = readers
+                    .iter()
+                    .filter(|conn| {
+                        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM stray.mail WHERE id=?)")
+                            .unwrap()
+                            .query_row([id.to_string()], |r| r.get::<_, bool>(0))
+                            .unwrap()
+                    })
+                    .count();
+                let age = confirmed.elapsed();
+                assert!(age < Duration::from_secs(15), "replica timeout for {id}");
+                if copies == 2 {
+                    max = max.max(age);
+                }
+                copies < 2
+            });
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        max
+    });
+    let start = Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
     for worker in 0..128 {
         let home = worker % 4;
         let node = c.nodes[home].clone();
+        let samples = samples.clone();
         tasks.spawn(async move {
+            let mut latencies = Vec::new();
+            let to = if mixed { (home + worker / 4) % 4 } else { home };
             let value = format!(
-                r#"{{"from_node":"peer-{home}","to_node":"peer-{home}","body":"test envelope"}}"#
+                r#"{{"from_node":"peer-{home}","to_node":"peer-{to}","body":"test envelope"}}"#
             );
             for i in (worker..ROWS).step_by(128) {
+                let sent = Instant::now();
                 node.put_stray(
                     "mail",
                     Row {
@@ -1921,27 +1974,40 @@ async fn bench_stray_two_copies() {
                 )
                 .await
                 .unwrap();
+                let confirmed = Instant::now();
+                latencies.push(confirmed - sent);
+                if i % 503 == 0 {
+                    samples.send((i, confirmed)).unwrap();
+                }
             }
+            latencies
         });
     }
+    drop(samples);
+    let mut latencies = Vec::with_capacity(ROWS);
     while let Some(result) = tasks.join_next().await {
-        result.unwrap();
+        latencies.extend(result.unwrap());
     }
     let confirmed = start.elapsed();
-    eventually(|| {
+    let copies = || {
         c.nodes
             .iter()
             .map(|n| count(n, "SELECT count(*) FROM stray.mail"))
             .sum::<usize>()
-            == ROWS * 2
-    })
-    .await;
+    };
+    let replicated_at_confirm = copies() - ROWS;
+    eventually(|| copies() == ROWS * 2).await;
     let elapsed = start.elapsed();
+    let max_lag = lag.await.unwrap();
+    latencies.sort_unstable();
     eprintln!(
-        "first-copy {:.0} rows/s, second-copy {:.0} rows/s overall, tail {:.3}s",
+        "{} first-copy {:.0} rows/s, confirm p99 {:.2} ms, second-copy {:.0} rows/s overall, tail {:.3}s, sampled max lag {:.3}s, {replicated_at_confirm}/{ROWS} already replicated at end of intake",
+        if mixed { "mixed" } else { "same-hub" },
         ROWS as f64 / confirmed.as_secs_f64(),
+        latencies[ROWS * 99 / 100 - 1].as_secs_f64() * 1000.0,
         ROWS as f64 / elapsed.as_secs_f64(),
-        (elapsed - confirmed).as_secs_f64()
+        (elapsed - confirmed).as_secs_f64(),
+        max_lag.as_secs_f64()
     );
     let mut copies = vec![0; ROWS];
     for node in &c.nodes {
@@ -1956,7 +2022,7 @@ async fn bench_stray_two_copies() {
     assert!(copies.iter().all(|&n| n == 2));
     c.finish().await;
     assert!(
-        elapsed - confirmed <= Duration::from_secs(2),
-        "parity tail exceeded two seconds"
+        (elapsed - confirmed).max(max_lag) < Duration::from_secs(2),
+        "parity lag exceeded two seconds"
     );
 }

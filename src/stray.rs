@@ -187,6 +187,16 @@ impl Target {
             events,
         })
     }
+    pub fn reader(&self, path: &std::path::Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(err)?;
+        Ok(Self {
+            db,
+            dir: self.dir.clone(),
+            tables: self.tables.clone(),
+            events: self.events.clone(),
+        })
+    }
     pub fn query_workspace(&self, db: &Connection, table: &str) -> Result<Relation> {
         let columns = Relation::column_definitions(&self.db, table)?;
         let relation = self
@@ -309,28 +319,60 @@ impl Target {
     }
     // Membership maintenance only queues affected rows. The parity worker owns
     // replication and discards a temporary holder only after delivery.
-    pub fn queue_repair(&mut self, full: bool, peers: &[u64]) -> Result<()> {
-        let tx = self.db.transaction().map_err(err)?;
-        if full {
-            tx.execute("INSERT OR IGNORE INTO spread SELECT slot FROM records", [])
-                .map_err(err)?;
-        } else {
-            for peer in peers {
-                tx.execute("INSERT OR IGNORE INTO spread SELECT slot FROM __murm_dependencies WHERE peer=?",[ *peer as i64 ]).map_err(err)?;
-            }
-        }
-        tx.commit().map_err(err)
-    }
-    fn dependencies(&self, id: &str, peers: &[u64]) -> Result<()> {
+    pub fn last_slot(&self) -> Result<i64> {
         self.db
-            .prepare_cached(
-                "DELETE FROM __murm_dependencies WHERE slot=(SELECT slot FROM records WHERE id=?)",
+            .query_row("SELECT coalesce(max(slot),0) FROM records", [], |r| {
+                r.get(0)
+            })
+            .map_err(err)
+    }
+    pub fn queue_repair(
+        &mut self,
+        peer: Option<u64>,
+        after: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Option<i64>> {
+        let tx = self.db.transaction().map_err(err)?;
+        let select = match peer {
+            Some(_) => {
+                "SELECT slot FROM __murm_dependencies WHERE peer=?1 AND slot>?2 AND slot<=?3 ORDER BY slot LIMIT ?4"
+            }
+            None => "SELECT slot FROM records WHERE slot>?2 AND slot<=?3 ORDER BY slot LIMIT ?4",
+        };
+        let slots = tx
+            .prepare_cached(select)
+            .map_err(err)?
+            .query_map(
+                params![peer.map(|id| id as i64), after, through, limit as i64],
+                |r| r.get::<_, i64>(0),
             )
             .map_err(err)?
-            .execute([id])
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        {
+            let mut add = tx
+                .prepare_cached("INSERT OR IGNORE INTO spread VALUES(?)")
+                .map_err(err)?;
+            for slot in &slots {
+                add.execute([slot]).map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(slots.last().copied())
+    }
+    fn dependencies(&self, slot: i64, peers: &[u64]) -> Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM __murm_dependencies WHERE slot=?")
+            .map_err(err)?
+            .execute([slot])
             .map_err(err)?;
         for peer in peers {
-            self.db.prepare_cached("INSERT OR IGNORE INTO __murm_dependencies SELECT ?,slot FROM records WHERE id=?").map_err(err)?.execute(params![*peer as i64,id]).map_err(err)?;
+            self.db
+                .prepare_cached("INSERT OR IGNORE INTO __murm_dependencies(peer,slot) VALUES(?,?)")
+                .map_err(err)?
+                .execute(params![*peer as i64, slot])
+                .map_err(err)?;
         }
         Ok(())
     }
@@ -339,17 +381,19 @@ impl Target {
             .query_row("SELECT EXISTS(SELECT 1 FROM spread)", [], |row| row.get(0))
             .map_err(err)
     }
-    pub fn complete_parity(&self, records: impl Iterator<Item = (Record, Vec<u64>)>) -> Result<()> {
+    pub fn complete_parity(
+        &self,
+        records: impl Iterator<Item = (i64, Option<i64>, Vec<u64>)>,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
-        for (r, peers) in records {
-            self.dependencies(&r.row.id, &peers)?;
-            self.finish_parity(&r)?;
+        for (slot, deleted, peers) in records {
+            // A newer tombstone at the same slot still needs to be copied.
+            let removed = self.db.prepare_cached("DELETE FROM spread WHERE slot=?1 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)").map_err(err)?.execute(params![slot, deleted]).map_err(err)?;
+            if removed != 0 {
+                self.dependencies(slot, &peers)?;
+            }
         }
         tx.commit().map_err(err)
-    }
-    fn finish_parity(&self, r: &Record) -> Result<()> {
-        self.db.prepare_cached("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)").map_err(err)?.execute(params![r.row.id, r.deleted]).map_err(err)?;
-        Ok(())
     }
     pub fn released(&self, id: &str) -> Result<bool> {
         self.db
@@ -361,26 +405,44 @@ impl Target {
     pub fn write_batch(&self, batch: Vec<Write>) {
         let _subscriptions = self.events.writing();
         let mut results = Vec::with_capacity(batch.len());
-        let commit = (|| -> Result<()> {
+        let mut try_commit = |isolate_rows: bool| -> Result<bool> {
+            results.clear();
             let mut tx = self.db.unchecked_transaction().map_err(err)?;
             for write in &batch {
                 let mut effects = MergeEffects::default();
                 let result = (|| {
-                    let save = tx.savepoint().map_err(err)?;
-                    let ack = self.merge(&write.record, write.parity, &mut effects)?;
-                    if let Some(peers) = &write.dependencies {
-                        self.dependencies(&write.record.row.id, peers)?;
+                    let save = isolate_rows
+                        .then(|| tx.savepoint())
+                        .transpose()
+                        .map_err(err)?;
+                    let ack = self.merge(write, &mut effects)?;
+                    if let Some(save) = save {
+                        save.commit().map_err(err)?;
                     }
-                    save.commit().map_err(err)?;
                     Ok((ack, effects))
                 })();
                 if self.db.is_autocommit() {
                     return Err(err("SQLite rolled back the stray batch"));
                 }
+                if !isolate_rows && result.is_err() {
+                    tx.rollback().map_err(err)?;
+                    return Ok(false);
+                }
                 results.push(result);
             }
-            tx.commit().map_err(err)
-        })();
+            tx.commit().map_err(err)?;
+            Ok(true)
+        };
+        // Row-only work can be replayed after rollback. A file merge can move
+        // its source, so give those batches per-row savepoints on the first pass.
+        let moves_files = batch.iter().any(|w| w.record.path.is_some());
+        let commit = try_commit(moves_files).and_then(|committed| {
+            if committed {
+                Ok(())
+            } else {
+                try_commit(true).map(|_| ())
+            }
+        });
         let mut results = results.into_iter();
         for write in batch {
             let result = match &commit {
@@ -401,7 +463,8 @@ impl Target {
             let _ = write.reply.send(result);
         }
     }
-    fn merge(&self, r: &Record, queue_parity: bool, effects: &mut MergeEffects) -> Result<CopyAck> {
+    fn merge(&self, write: &Write, effects: &mut MergeEffects) -> Result<CopyAck> {
+        let r = &write.record;
         if r.row.blob.is_some() {
             return Err(err("inline files are unsupported"));
         }
@@ -427,7 +490,7 @@ impl Target {
             .map_err(err)?;
         let named = named(&self.tables, &r.row.id);
         let inserted = old.is_none() && r.deleted.is_none();
-        if let Some((slot, addr, value, blob, deleted, digest)) = old {
+        let slot = if let Some((slot, addr, value, blob, deleted, digest)) = old {
             if self.aliases(slot)? != r.aliases {
                 return Err(err("row ID belongs to other keys"));
             }
@@ -445,7 +508,7 @@ impl Target {
                 if blob {
                     effects.unlink = Some(slot)
                 }
-            } else if queue_parity && deleted.is_some() {
+            } else if write.parity && deleted.is_some() {
                 return Err(err("row ID already deleted"));
             } else if deleted.is_none()
                 && (!match named {
@@ -456,6 +519,7 @@ impl Target {
             {
                 return Err(err("immutable row ID conflict"));
             }
+            slot
         } else {
             tx.prepare_cached(
                 "INSERT INTO records(id,addr,value,blob,deleted,written,digest) VALUES (?,?,?,?,?,?,?)").map_err(err)?.execute(
@@ -484,11 +548,15 @@ impl Target {
                 fs::rename(source, &path)?;
                 effects.inserted_blob = Some(tempfile::TempPath::try_from_path(path)?);
             }
+            slot
+        };
+        if let Some(peers) = &write.dependencies {
+            self.dependencies(slot, peers)?;
         }
-        if queue_parity {
-            tx.prepare_cached("INSERT OR IGNORE INTO spread SELECT slot FROM records WHERE id=?")
+        if write.parity {
+            tx.prepare_cached("INSERT OR IGNORE INTO spread VALUES(?)")
                 .map_err(err)?
-                .execute([&r.row.id])
+                .execute([slot])
                 .map_err(err)?;
         }
         if inserted
@@ -589,13 +657,15 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         reply,
     }]);
     rx.try_recv().unwrap().unwrap();
-    target.queue_repair(true, &[]).unwrap();
+    target.queue_repair(None, 0, i64::MAX, 1).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
-    target.finish_parity(&tomb).unwrap();
-    target.dependencies("id", &[42]).unwrap();
-    target.queue_repair(false, &[99]).unwrap();
+    let slot = target.last_slot().unwrap();
+    target
+        .complete_parity(std::iter::once((slot, tomb.deleted, vec![42])))
+        .unwrap();
+    target.queue_repair(Some(99), 0, i64::MAX, 1).unwrap();
     assert!(target.batch(0, 1, true).unwrap().is_empty());
-    target.queue_repair(false, &[42]).unwrap();
+    target.queue_repair(Some(42), 0, i64::MAX, 1).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     target.discard("id", tomb.deleted, false).unwrap();
     assert!(target.lookup("id").unwrap().is_none());
@@ -635,19 +705,24 @@ fn invalid_merge_rolls_back_only_its_own_row() {
 
 #[test]
 fn commit_failure_rejects_whole_batch_and_cleans_blob() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
-    target.db.execute_batch("CREATE TABLE deferred(slot REFERENCES records(slot) DEFERRABLE INITIALLY DEFERRED);
-        CREATE TRIGGER fail_commit AFTER INSERT ON spread BEGIN INSERT INTO deferred VALUES(-1); END").unwrap();
-    let (mut first, mut a) = test_write("first");
-    let (last, mut b) = test_write("last");
-    let source = dir.path().join("incoming");
-    fs::write(&source, b"blob").unwrap();
-    first.record.deleted = None;
-    first.record.path = Some(source);
-    target.write_batch(vec![first, last]);
-    assert!(a.try_recv().unwrap().is_err());
-    assert!(b.try_recv().unwrap().is_err());
-    assert!(target.batch(0, 10, false).unwrap().is_empty());
-    assert_eq!(fs::read_dir(&target.dir).unwrap().count(), 0);
+    for with_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target =
+            Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+        target.db.execute_batch("CREATE TABLE deferred(slot REFERENCES records(slot) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_commit AFTER INSERT ON spread BEGIN INSERT INTO deferred VALUES(-1); END").unwrap();
+        let (mut first, mut a) = test_write("first");
+        let (last, mut b) = test_write("last");
+        if with_file {
+            let source = dir.path().join("incoming");
+            fs::write(&source, b"blob").unwrap();
+            first.record.deleted = None;
+            first.record.path = Some(source);
+        }
+        target.write_batch(vec![first, last]);
+        assert!(a.try_recv().unwrap().is_err());
+        assert!(b.try_recv().unwrap().is_err());
+        assert!(target.batch(0, 10, false).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&target.dir).unwrap().count(), 0);
+    }
 }

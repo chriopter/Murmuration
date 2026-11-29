@@ -9,6 +9,7 @@ pub(crate) fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+#[derive(Clone)]
 pub(crate) struct Relation {
     pub table: String,
     pub tomb: String,
@@ -119,11 +120,12 @@ impl Relation {
     }
     pub fn value(&self, db: &Connection, id: &str, deleted: bool) -> Result<String> {
         let table = if deleted { &self.tomb } else { &self.table };
-        db.query_row(
-            &format!("SELECT {} FROM {table} WHERE id=?", self.payload()),
-            [id],
-            |r| r.get(0),
-        )
+        db.prepare_cached(&format!(
+            "SELECT {} FROM {table} WHERE id=?",
+            self.payload()
+        ))
+        .map_err(err)?
+        .query_row([id], |r| r.get(0))
         .map_err(err)
     }
     pub fn matches(&self, db: &Connection, id: &str, payload: &str) -> Result<bool> {

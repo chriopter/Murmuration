@@ -297,7 +297,15 @@ impl Node {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
             }
-            "merge_batch" => reply!(self.merge_batch(arg!()).await?),
+            "merge_batch" => {
+                let replies: Vec<_> = self
+                    .merge_batch(arg!())
+                    .await?
+                    .into_iter()
+                    .map(|ack| ack.map_err(|e| e.to_string()))
+                    .collect();
+                reply!(replies)
+            }
             "merge" => reply!(self.merge(arg!()).await?),
             "stray_address" => {
                 let id: String = arg!();
