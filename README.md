@@ -35,7 +35,11 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 One file per node; only `[node]` differs between nodes. The full file is [murmuration.example.toml](murmuration.example.toml).
 
-- 🖥️ **Node:** `id` unique name, `listen` address of the sync service, `data_dir` one SQLite file per type, `key` created on first start
+- 🖥️ **Node:** this server
+  - `id`: unique name in the mesh
+  - `listen`: address of the sync service
+  - `data_dir`: one SQLite file per table type
+  - `key`: own key, created on first start
 
   <details>
   <summary>Example</summary>
@@ -50,7 +54,9 @@ One file per node; only `[node]` differs between nodes. The full file is [murmur
 
   </details>
 
-- 🗳️ **Cluster:** `voters` how many of the closest nodes elect the leader, `seeds` nodes to contact at start
+- 🗳️ **Cluster:** the mesh
+  - `voters`: how many of the closest nodes elect the leader
+  - `seeds`: nodes to contact at start
 
   <details>
   <summary>Example</summary>
@@ -63,7 +69,8 @@ One file per node; only `[node]` differs between nodes. The full file is [murmur
 
   </details>
 
-- 👑 **Synchronized table:** `type = "synchronized"` for unique or changed rows
+- 👑 **Synchronized table:** unique or changed rows, e.g. accounts and profiles
+  - `type = "synchronized"`: every write goes through the leader
 
   <details>
   <summary>Example</summary>
@@ -78,7 +85,10 @@ One file per node; only `[node]` differs between nodes. The full file is [murmur
 
   </details>
 
-- 🕊️ **Roaming table:** `key` picks the mailbox nodes, `parity` extra copies (1 survives a lost node, or `"all"`), or `holders` for fixed nodes
+- 🕊️ **Roaming table:** records with their own id, e.g. messages and their files
+  - `key`: column that picks the mailbox nodes
+  - `parity`: extra copies; 1 survives a lost node, `"all"` puts one on every node
+  - `holders`: fixed nodes, instead of key and parity
 
   <details>
   <summary>Example</summary>
@@ -94,7 +104,8 @@ One file per node; only `[node]` differs between nodes. The full file is [murmur
 
   </details>
 
-- 🏠 **Local table:** `type = "local"`, also the default for tables not listed
+- 🏠 **Local table:** stays on this node
+  - `type = "local"`: also the default for tables not listed
 
   <details>
   <summary>Example</summary>
