@@ -19,12 +19,12 @@ spread = "all"                    # later, in the background, every node
 
 [tables.attachment]
 type   = "roaming"
-store_on = "receiver_home_node"
+store_on = "to_node"
 parity   = 1                      # survives one lost node; large files: two nodes only, never spread
 
 [tables.prekey]
 type = "roaming"
-store_on = "owner_home_node"      # DELETE ... RETURNING hands a key out once
+store_on = "owner_node"           # DELETE ... RETURNING hands a key out once
 
 [tables.announcement]
 type   = "roaming"
