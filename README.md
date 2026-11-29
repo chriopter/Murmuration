@@ -6,22 +6,22 @@ Every server runs a node. The nodes mesh through a built-in sync service and sha
 Each table says how its rows spread: changed through one leader, or written straight to a few nodes,
 so storage does not have to grow on every server. Reads stay local and plain SQL.
 
-- 👑 **Coordinated:** unique or changed rows, e.g. user names; one leader, automatic handover
-- 🧩 **Partitioned:** add-only rows, e.g. messages; kept on n+1 nodes, found from any
+- 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
+- 🕊️ **Roaming:** not synchronized; rows with their own id, only added and removed, e.g. an incoming message; written straight to its mailbox nodes or to all, found from any
 - 🏠 **Local:** stays on its node
 - 🔐 **Sync service:** mutual TLS, own key per node, no CA; `invite` → `join`
 - ⚙️ **One config file:** [murmuration.example.toml](murmuration.example.toml)
 
 ## Types
 
-<img src="docs/types-cards.svg" width="100%" alt="The three table types: coordinated writes via the leader, partitioned writes straight to the holders, local stays on the node">
+<img src="docs/table-kinds.svg" width="100%" alt="The three table types: synchronized writes via the leader, roaming writes straight to the holders, local stays on the node">
 
 <details>
 <summary>Terms</summary>
 
 - **Node:** one server in the mesh. Every node knows every other node.
-- **Leader:** the one node that orders coordinated writes. If it stops or is updated, the others elect a new one.
-- **Holder:** a node that keeps a copy of a partitioned row. Any node can compute the holders from the row's key.
+- **Leader:** the one node that orders synchronized writes. If it stops or is updated, the others elect a new one.
+- **Holder:** a node that keeps a copy of a roaming row. Any node can compute the holders from the row's key.
 
 </details>
 
@@ -47,14 +47,14 @@ voters = 5                        # nodes that elect the leader, the closest one
 seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
 
 [tables.account]
-type = "coordinated"              # unique rows: through the leader
+type = "synchronized"             # unique rows: through the leader
 
 [tables.profile]
-type = "coordinated"              # changed rows: through the leader
+type = "synchronized"             # changed rows: through the leader
 
 [tables.message]
-type   = "partitioned"
-key    = "recipient"              # column that picks the holders
+type   = "roaming"                # not synchronized: no leader, never changed
+key    = "recipient"              # column that picks the holders (the mailbox nodes)
 copies = 2                        # holders per row; 2 survives one lost node
 take   = true                     # each row is handed out only once
 files  = true                     # each row carries a file
@@ -87,7 +87,7 @@ type = "local"                    # stays on this node; default for tables not l
 <summary><b>Limits</b></summary>
 
 - **Size:** built for up to about 100 nodes; every node keeps a link to every other node.
-- **Coordinated writes:** all pass through one leader, as fast as a single server, not faster.
-- **Partitioned rows are never changed:** a row that changes belongs in a coordinated table.
+- **Synchronized writes:** all pass through one leader, as fast as a single server, not faster.
+- **Roaming rows are never changed:** a row that changes belongs in a synchronized table.
 
 </details>

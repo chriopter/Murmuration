@@ -9,14 +9,14 @@ voters = 5                        # nodes that elect the leader, the closest one
 seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
 
 [tables.account]
-type = "coordinated"              # unique rows: through the leader
+type = "synchronized"             # unique rows: through the leader
 
 [tables.profile]
-type = "coordinated"              # changed rows: through the leader
+type = "synchronized"             # changed rows: through the leader
 
 [tables.message]
-type   = "partitioned"
-key    = "recipient"              # column that picks the holders
+type   = "roaming"                # not synchronized: no leader, never changed
+key    = "recipient"              # column that picks the holders (the mailbox nodes)
 copies = 2                        # holders per row; 2 survives one lost node
 take   = true                     # each row is handed out only once
 files  = true                     # each row carries a file
