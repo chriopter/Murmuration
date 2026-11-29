@@ -7,7 +7,12 @@ use openraft::{
     type_config::alias::*,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tonic::transport::{Channel, Endpoint};
 pub(crate) mod wire {
     tonic::include_proto!("murmur");
@@ -33,35 +38,95 @@ impl Links {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Link(Option<Channel>);
+pub(crate) struct Link(Option<Channel>, Arc<Mutex<Retry>>);
+#[derive(Default)]
+struct Retry {
+    next: Option<Instant>,
+    delay: Duration,
+    warned: Option<Instant>,
+    leaving_until: Option<Instant>,
+}
 impl Link {
     pub fn new(p: &crate::Peer, identity: &crate::auth::Identity) -> Result<Self> {
         let addr = p.addr;
         let tls = tokio_rustls::TlsConnector::from(identity.client(&p.key)?);
+        let retry = Arc::new(Mutex::new(Retry::default()));
+        let state = retry.clone();
         let connector = tower::service_fn(move |_| {
             let tls = tls.clone();
+            let state = state.clone();
             async move {
-                let tcp = tokio::net::TcpStream::connect(addr)
-                    .await
-                    .inspect_err(|error| tracing::warn!(%addr,%error,"mesh connection failed"))?;
-                tcp.set_nodelay(true)?;
-                let io = tls.connect("murmur".try_into().unwrap(), tcp).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io))
+                if state
+                    .lock()
+                    .unwrap()
+                    .next
+                    .is_some_and(|t| t > Instant::now())
+                {
+                    return Err(std::io::Error::other("peer in reconnect backoff"));
+                }
+                let result = tokio::time::timeout(Duration::from_secs(2), async {
+                    let tcp = tokio::net::TcpStream::connect(addr).await?;
+                    tcp.set_nodelay(true)?;
+                    let io = tls.connect("murmur".try_into().unwrap(), tcp).await?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io))
+                })
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+                let mut state = state.lock().unwrap();
+                if let Err(error) = &result {
+                    let now = Instant::now();
+                    state.delay = (state.delay * 2)
+                        .clamp(Duration::from_millis(250), Duration::from_secs(30));
+                    state.next = Some(now + state.delay);
+                    if state
+                        .warned
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        tracing::warn!(%addr,%error,"mesh connection failed");
+                        state.warned = Some(now);
+                    }
+                } else {
+                    state.delay = Duration::ZERO;
+                    state.next = None;
+                }
+                result
             }
         });
-        Ok(Self(Some(
-            Endpoint::from_shared(format!("http://{addr}"))
-                .map_err(err)?
-                .connect_timeout(Duration::from_secs(2))
-                .timeout(Duration::from_secs(10))
-                .connect_with_connector_lazy(connector),
-        )))
+        Ok(Self(
+            Some(
+                Endpoint::from_shared(format!("http://{addr}"))
+                    .map_err(err)?
+                    .timeout(Duration::from_secs(10))
+                    .connect_with_connector_lazy(connector),
+            ),
+            retry,
+        ))
+    }
+    pub fn mark_leaving(&self) {
+        let mut state = self.1.lock().unwrap();
+        state.leaving_until = Some(Instant::now() + Duration::from_secs(30));
+        state.delay = Duration::from_secs(30);
+    }
+    pub fn mark_returning(&self) {
+        let mut state = self.1.lock().unwrap();
+        state.leaving_until = None;
+        state.next = None;
+        state.delay = Duration::ZERO;
     }
     pub async fn call<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         m: &str,
         v: &T,
     ) -> Result<R> {
+        if self
+            .1
+            .lock()
+            .unwrap()
+            .leaving_until
+            .is_some_and(|t| t > Instant::now())
+        {
+            return Err(err("peer leaving"));
+        }
         let packet = Packet {
             method: m.into(),
             data: serde_json::to_vec(v).map_err(err)?,
@@ -86,7 +151,7 @@ impl Link {
 impl RaftNetworkFactory<C> for Links {
     type Network = Link;
     async fn new_client(&mut self, id: u64, _: &BasicNode) -> Link {
-        self.get(id).unwrap_or(Link(None))
+        self.get(id).unwrap_or(Link(None, Default::default()))
     }
 }
 impl RaftNetworkV2<C> for Link {

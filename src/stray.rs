@@ -17,6 +17,8 @@ pub(crate) struct Record {
     pub addr: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
+    pub written: i64,
     pub row: Row,
     pub deleted: Option<i64>,
 }
@@ -30,9 +32,16 @@ impl Record {
                 value: String::new(),
                 blob: None,
             },
+            written: 0,
             deleted: Some(now()),
         }
     }
+}
+pub(crate) fn write_time() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
 }
 fn now() -> i64 {
     SystemTime::now()
@@ -53,6 +62,13 @@ impl Target {
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE);
             DROP TABLE IF EXISTS delivered;").map_err(err)?;
+        if db.prepare("SELECT written FROM records LIMIT 0").is_err() {
+            db.execute(
+                "ALTER TABLE records ADD COLUMN written INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(err)?;
+        }
         let dir = dir.join("blobs");
         fs::create_dir_all(&dir)?;
         // A crash between a SQLite commit and unlink can leave an unreferenced file.
@@ -97,13 +113,21 @@ impl Target {
             .transpose()
     }
     pub fn scan(&self, addr: Option<&str>, include_dead: bool, limit: i64) -> Result<Vec<Record>> {
-        let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted FROM records WHERE (?1 IS NULL OR addr=?1 OR id=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND (?2 OR deleted IS NULL) ORDER BY id LIMIT ?3").map_err(err)?;
+        let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE (?1 IS NULL OR addr=?1 OR id=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND (?2 OR deleted IS NULL) ORDER BY id LIMIT ?3").map_err(err)?;
         let mut rows = q.query(params![addr, include_dead, limit]).map_err(err)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(err)? {
             out.push(self.record(r)?);
         }
         Ok(out)
+    }
+    pub fn next_after(&self, slot: i64) -> Result<Option<(i64, Record)>> {
+        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM records WHERE slot>? ORDER BY slot LIMIT 1").map_err(err)?;
+        let mut rows = q.query([slot]).map_err(err)?;
+        rows.next()
+            .map_err(err)?
+            .map(|row| Ok((row.get(0).map_err(err)?, self.record(row)?)))
+            .transpose()
     }
     fn record(&self, r: &rusqlite::Row<'_>) -> Result<Record> {
         let slot: i64 = r.get(0).map_err(err)?;
@@ -120,11 +144,12 @@ impl Target {
                 value: r.get(3).map_err(err)?,
                 blob,
             },
+            written: r.get(6).map_err(err)?,
             deleted: r.get(5).map_err(err)?,
         })
     }
     pub fn pending(&self) -> Result<Vec<Record>> {
-        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted FROM spread JOIN records USING(slot) ORDER BY slot").map_err(err)?;
+        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written FROM spread JOIN records USING(slot) ORDER BY slot").map_err(err)?;
         let mut rows = q.query([]).map_err(err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(err)? {
@@ -136,15 +161,15 @@ impl Target {
         self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
         Ok(())
     }
-    pub fn candidate(&self, addr: &str) -> Result<Option<(String, String)>> {
-        self.db.query_row("SELECT addr,id FROM records WHERE (addr=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND deleted IS NULL ORDER BY id LIMIT 1",[addr],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)
+    pub fn candidate(&self, addr: &str) -> Result<Option<(i64, String, String)>> {
+        self.db.query_row("SELECT written,id,addr FROM records WHERE (addr=?1 OR slot IN (SELECT slot FROM aliases WHERE addr=?1)) AND deleted IS NULL ORDER BY written,id LIMIT 1",[addr],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
     }
     pub fn delete_returning(&mut self, addr: &str, id: Option<&str>) -> Result<Option<Row>> {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(err)?;
-        let selected=tx.query_row("SELECT slot,id,value,blob FROM records WHERE addr=?1 AND (?2 IS NULL OR id=?2) AND deleted IS NULL ORDER BY id LIMIT 1",params![addr,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
+        let selected=tx.query_row("SELECT slot,id,value,blob FROM records WHERE addr=?1 AND (?2 IS NULL OR id=?2) AND deleted IS NULL ORDER BY written,id LIMIT 1",params![addr,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional().map_err(err)?;
         let Some((slot, id, value, has_blob)) = selected else {
             return Ok(None);
         };
@@ -209,13 +234,14 @@ impl Target {
             }
         } else {
             tx.execute(
-                "INSERT INTO records(id,addr,value,blob,deleted) VALUES (?,?,?,?,?)",
+                "INSERT INTO records(id,addr,value,blob,deleted,written) VALUES (?,?,?,?,?,?)",
                 params![
                     r.row.id,
                     r.addr,
                     r.row.value,
                     r.row.blob.is_some(),
-                    r.deleted
+                    r.deleted,
+                    r.written
                 ],
             )
             .map_err(err)?;

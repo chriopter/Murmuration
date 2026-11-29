@@ -273,7 +273,9 @@ impl Node {
         self.placement(addr, &[])
     }
     fn placement(&self, addr: &str, aliases: &[String]) -> Vec<u64> {
-        let live = self.live();
+        self.placement_on(addr, aliases, self.live())
+    }
+    fn placement_on(&self, addr: &str, aliases: &[String], live: Vec<u64>) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
             return live.into_iter().take(2).collect();
         };
@@ -384,6 +386,7 @@ impl Node {
             addr,
             aliases: addresses,
             row,
+            written: crate::stray::write_time(),
             deleted: None,
         };
         let mut holders = self.record_holders(&record);
@@ -542,7 +545,7 @@ impl Node {
                 tracing::debug!(%e,"membership pending");
             }
             let live = self.live().into_iter().collect();
-            if live != repaired || last.elapsed() >= Duration::from_secs(30) {
+            if live != repaired || last.elapsed() >= Duration::from_secs(3) {
                 match self.repair().await {
                     Ok(()) => {
                         tracing::info!("stray repair complete");
@@ -665,6 +668,7 @@ impl Node {
             addr: addr.into(),
             aliases: Vec::new(),
             row,
+            written: crate::stray::write_time(),
             deleted: None,
         })
         .await
@@ -765,14 +769,14 @@ impl Node {
             self.0
                 .links
                 .get(peer)?
-                .call::<_, Option<(String, String)>>("candidate", &addr)
+                .call::<_, Option<(i64, String, String)>>("candidate", &addr)
                 .await
         }))
         .await;
         if candidates.iter().all(Result::is_err) {
             return Err(err("no reachable peer"));
         }
-        let Some((primary_addr, id)) = candidates
+        let Some((_, id, primary_addr)) = candidates
             .into_iter()
             .filter_map(|r| r.ok().flatten())
             .min()
@@ -882,7 +886,35 @@ impl Node {
             .await
             .map_err(err)?;
         }
+        let _ = timeout(Duration::from_secs(3), self.handoff()).await;
         self.stop().await
+    }
+    async fn handoff(&self) -> Result<()> {
+        let peers: Vec<_> = self
+            .live()
+            .into_iter()
+            .filter(|id| *id != self.id())
+            .collect();
+        join_all(
+            peers.iter().map(|id| async move {
+                self.0.links.get(*id)?.call::<_, ()>("leaving", &()).await
+            }),
+        )
+        .await;
+        let mut slot = 0;
+        loop {
+            let next = self.0.target.lock().unwrap().next_after(slot)?;
+            let Some((k, record)) = next else {
+                return Ok(());
+            };
+            slot = k;
+            for id in self.placement_on(&record.addr, &record.aliases, peers.clone()) {
+                if let Ok(link) = self.0.links.get(id) {
+                    let _ = link.call::<_, ()>("first_copy", &record).await;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
     }
     /// Stop without requesting a leadership transfer.
     pub async fn stop(&self) -> Result<()> {
@@ -985,6 +1017,9 @@ impl Mesh for Node {
             }
             let data = if p.method == "membership" {
                 let state = if member {
+                    if let Ok(link) = self.0.links.get(id) {
+                        link.mark_returning();
+                    }
                     Some(
                         store
                             .admission()
@@ -1019,7 +1054,7 @@ impl Mesh for Node {
         }
 
         let data = self
-            .dispatch(&p)
+            .dispatch(&p, crate::auth::node_id(&key))
             .await
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         Ok(Response::new(Packet {
@@ -1037,7 +1072,7 @@ impl Node {
             .map_err(err)?;
         Ok(self.0.links.store.roster()?.peers.contains_key(&id))
     }
-    async fn dispatch(&self, p: &Packet) -> Result<Vec<u8>> {
+    async fn dispatch(&self, p: &Packet, sender: u64) -> Result<Vec<u8>> {
         if *self.0.stop.borrow() {
             return Err(err("node stopped"));
         }
@@ -1053,6 +1088,11 @@ impl Node {
         }
         let raft = &self.0.raft;
         match p.method.as_str() {
+            "leaving" => {
+                self.0.links.get(sender)?.mark_leaving();
+                self.0.seen.lock().unwrap().remove(&sender);
+                reply!(())
+            }
             "ping" => reply!(
                 self.0
                     .distances

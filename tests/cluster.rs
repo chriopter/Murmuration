@@ -5,7 +5,9 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
+static CLUSTER_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Cluster {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
     nodes: Vec<Node>,
     cfg: Vec<Config>,
     dir: PathBuf,
@@ -15,6 +17,7 @@ impl Cluster {
         Self::configured(size, "").await
     }
     async fn configured(size: usize, tables: &str) -> Self {
+        let guard = CLUSTER_TEST.lock().await;
         let example = include_str!("../murmuration.example.toml");
         let config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -57,7 +60,12 @@ impl Cluster {
             })
             .await;
         }
-        Self { nodes, cfg, dir }
+        Self {
+            nodes,
+            cfg,
+            dir,
+            _guard: guard,
+        }
     }
     async fn finish(self) {
         for n in self.nodes {
@@ -415,6 +423,24 @@ async fn secondary_deletes_returning_without_a_raft_majority() {
             .await
             .unwrap()
             .is_none()
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_hands_off_single_copies_in_write_order() {
+    let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\n[tables.queue.parity]\npreferred_nodes=['peer-1']\nmin_nodes=1").await;
+    let home = &c.nodes[1];
+    home.put_stray("queue", row(9)).await.unwrap();
+    home.put_stray("queue", row(1)).await.unwrap();
+    home.leave().await.unwrap();
+    assert!(!c.nodes[0].live_members().contains(&home.id()));
+    assert_eq!(
+        c.nodes[0]
+            .delete_stray_returning("queue", "peer-1")
+            .await
+            .unwrap(),
+        Some(row(9))
     );
     c.finish().await;
 }

@@ -42,7 +42,7 @@ cargo install --git https://github.com/chriopter/Murmuration
 murmuration start           # first node, becomes leader
 murmuration invite          # any node: token for the next one
 murmuration join <token>    # new node joins and catches up
-murmuration leave           # before an update: hands over its work, even leadership
+murmuration leave           # before an update: hands over leadership and its copies, then stops
 murmuration remove <id>     # retire a node
 ```
 
@@ -103,7 +103,7 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 
 - **Add:** `murmuration invite` on any node, then `murmuration join <token>` on the new node. The leader signs the new key into the member list.
 - **Remove:** `murmuration remove <id>`.
-- **Update:** `murmuration leave` hands over leadership first, so writes continue.
+- **Update:** `murmuration leave` hands over leadership and its stray copies first, so writes continue.
 
 </details>
 
