@@ -890,3 +890,36 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
     );
     c.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_insert_has_small_raft_entry() {
+    let c = Cluster::start(3).await;
+    let node = &c.nodes[0];
+    node.execute_synced(
+        "CREATE TABLE large AS WITH RECURSIVE rows(id) AS
+         (VALUES(1) UNION ALL SELECT id+1 FROM rows WHERE id<100000) SELECT id FROM rows",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(node, "SELECT count(*) FROM synchronized.large"),
+        100000
+    );
+    node.execute_synced("INSERT INTO large VALUES(100001)", &[])
+        .await
+        .unwrap();
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM synchronized.large WHERE id=100001") == 1)
+    })
+    .await;
+    let raft = rusqlite::Connection::open(c.cfg[0].node.data_dir.join("synchronized.db")).unwrap();
+    let size: i64 = raft.query_row(
+        "SELECT length(entry) FROM raft_log WHERE idx=(SELECT CAST(value AS INTEGER) FROM raft_meta WHERE key='sql_index')",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert!(size < 4096, "one insert occupied {size} bytes");
+    c.finish().await;
+}
