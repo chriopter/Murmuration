@@ -429,7 +429,8 @@ async fn row_nodes_survive_parity_and_leave() {
         .unwrap();
     let copies = |i| count(&n[i], "SELECT count(*) FROM stray.mail");
     eventually(|| [copies(0), copies(1), copies(2), copies(3)] == [1, 0, 1, 0]).await;
-    let hints = [n[2].id()];
+    let id = n[2].id().to_string();
+    let hints = [id.as_str()];
     for hints in [&hints[..], &[]] {
         assert_eq!(
             n[3].get_stray_from("mail", &r.id, hints)
@@ -456,6 +457,102 @@ async fn row_nodes_survive_parity_and_leave() {
             Some(&r)
         );
     }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_then_reusing_a_name_preserves_the_old_home() {
+    let c = Cluster::configured(3, "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let leader = &c.nodes[0];
+    let reader = &c.nodes[1];
+    let mut cfg = c.cfg[0].clone();
+    cfg.node.id = "C".into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = c.dir.join("first-C");
+    let old = Node::join(cfg.clone(), &leader.invite().await.unwrap())
+        .await
+        .unwrap();
+    eventually(|| leader.live_members().contains(&old.id()) && old.leader().is_some()).await;
+    let original = row(1);
+    leader
+        .put_stray("mail", original.clone(), &["C"])
+        .await
+        .unwrap();
+    assert_eq!(count(&old, "SELECT count(*) FROM stray.mail"), 1);
+
+    leader.remove("C").await.unwrap();
+    eventually(|| !reader.members().iter().any(|m| m.id == old.id())).await;
+    old.leave().await.unwrap();
+    assert_eq!(
+        reader
+            .get_stray_from("mail", &original.id, &["C"])
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    let page = reader
+        .query_stray("mail", "", &[], "id", 10, &["C"])
+        .await
+        .unwrap();
+    assert!(page.complete);
+    assert_eq!(page.rows.as_slice(), std::slice::from_ref(&original));
+
+    cfg.node.data_dir = c.dir.join("second-C");
+    let new = Node::join(cfg, &leader.invite().await.unwrap())
+        .await
+        .unwrap();
+    assert_ne!(old.id(), new.id());
+    eventually(|| reader.live_members().contains(&new.id())).await;
+    let fresh = row(2);
+    reader
+        .put_stray("mail", fresh.clone(), &["C"])
+        .await
+        .unwrap();
+    let page = reader
+        .query_stray("mail", "", &[], "id", 10, &["C"])
+        .await
+        .unwrap();
+    assert!(page.complete);
+    assert_eq!(page.rows, [fresh]);
+    let old_id = old.id().to_string();
+    let page = reader
+        .query_stray("mail", "", &[], "id", 10, &[&old_id])
+        .await
+        .unwrap();
+    assert!(page.complete);
+    assert_eq!(page.rows, [original]);
+    new.stop().await.unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hinted_queries_only_scan_the_requested_members() {
+    let c = Cluster::configured(3, "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let reader = &c.nodes[0];
+    for (i, home) in ["peer-0", "peer-1", "peer-2"].iter().enumerate() {
+        reader.put_stray("mail", row(i), &[home]).await.unwrap();
+    }
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| !reader.live_members().contains(&c.nodes[2].id())).await;
+    let page = reader
+        .query_stray("mail", "", &[], "id", 10, &["peer-1"])
+        .await
+        .unwrap();
+    assert_eq!(page.rows, [row(1)]);
+    assert!(page.complete);
+    // The exact-ID fast path ordinarily finds this local row.
+    let page = reader
+        .query_stray("mail", "id=?", &[row(0).id.into()], "id", 1, &["peer-1"])
+        .await
+        .unwrap();
+    assert!(page.rows.is_empty());
+    assert!(page.complete);
+    let page = reader
+        .query_stray("mail", "", &[], "id", 10, &["peer-1", "peer-2"])
+        .await
+        .unwrap();
+    assert_eq!(page.rows, [row(1)]);
+    assert!(!page.complete);
     c.finish().await;
 }
 
@@ -689,7 +786,7 @@ async fn stray_read_combines_home_and_other_holders() {
             .unwrap();
     }
     let rows = c.nodes[1]
-        .query_stray("inbox", "", &[], "id", 10)
+        .query_stray("inbox", "", &[], "id", 10, &[])
         .await
         .unwrap()
         .rows;
@@ -857,8 +954,9 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         drop(broken);
         let _idle = std::os::unix::net::UnixStream::connect(socket).unwrap();
         for args in [vec!["remove", "cli"], vec!["leave"]] {
-            let output = command().args(args).output().unwrap();
+            let output = command().args(&args).output().unwrap();
             if !output.status.success() || output.stdout != b"ok\n" {
+                eprintln!("murmur {args:?} returned {output:?}");
                 return false;
             }
         }
@@ -1062,6 +1160,7 @@ parity.zones=2"#).await;
             &["peer-0", "peer-1", "peer-2"].map(|s| Value::Text(s.into())),
             "rank DESC",
             4,
+            &[],
         )
         .await
         .unwrap();
@@ -1089,7 +1188,7 @@ parity.zones=2"#).await;
     .unwrap();
     tx.commit().unwrap();
     let result = n[2]
-        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
+        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1, &[])
         .await
         .unwrap();
     assert!(result.complete);
@@ -1111,7 +1210,7 @@ parity.zones=2"#).await;
     n[1].stop().await.unwrap();
     eventually(|| n[2].live_members().len() == 2).await;
     let result = n[2]
-        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1)
+        .query_stray("inbox", "to_node = ?", &params, "rank DESC", 1, &[])
         .await
         .unwrap();
     assert!(!result.complete);
@@ -1295,6 +1394,7 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
                 &[murmur::Value::Text(r.id.clone())],
                 "id",
                 1,
+                &[],
             )
             .await
             .unwrap();
@@ -1344,6 +1444,7 @@ async fn preferred_copy_failure_does_not_hold_up_either_writer() {
                 ],
                 "id",
                 1,
+                &[],
             )
             .await
             .unwrap();
@@ -1645,6 +1746,7 @@ parity.nodes = 1"#,
             &["peer-1".to_string().into()],
             "id",
             1,
+            &[],
         )
         .await
         .unwrap();

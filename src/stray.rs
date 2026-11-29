@@ -20,7 +20,7 @@ pub(crate) struct Record {
     pub path: Option<PathBuf>,
     #[serde(skip)]
     pub digest: Option<Vec<u8>>,
-    // With explicit nodes, addr is the first qualified name and aliases are the rest.
+    // With explicit nodes, addr is the first qualified node ID and aliases are the rest.
     // Otherwise addr is the qualified row ID.
     pub has_nodes: bool,
     pub addr: String,
@@ -101,6 +101,7 @@ struct MergeEffects {
 }
 
 pub(crate) struct Target {
+    pub draining: bool,
     db: Connection,
     dir: PathBuf,
     tables: BTreeMap<String, Relation>,
@@ -181,16 +182,61 @@ impl Target {
             }
         }
         Ok(Self {
+            draining: false,
             db,
             dir,
             tables,
             events,
         })
     }
+    // Bind round-27 names against this node's saved membership before a restart
+    // refresh can replace it with a roster containing a new incarnation.
+    pub fn bind_legacy_nodes(&mut self, roster: &crate::synchronized::Roster) -> Result<()> {
+        let tx = self.db.transaction().map_err(err)?;
+        if tx
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .map_err(err)?
+            >= 1
+        {
+            return Ok(());
+        }
+        let addresses = tx
+            .prepare("SELECT addr FROM records WHERE has_nodes UNION SELECT addr FROM aliases")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        for address in addresses {
+            let (table, name) = address
+                .split_once('\0')
+                .ok_or_else(|| err("invalid placement address"))?;
+            // Unknown legacy preferences previously used hash placement. Keep them
+            // unbound even if that name joins the mesh later.
+            let binding = roster
+                .named_id(name)
+                .map_or_else(|| format!("unknown:{name}"), |id| id.to_string());
+            let qualified = format!("{table}\0\0{binding}");
+            tx.execute(
+                "UPDATE records SET addr=?1 WHERE has_nodes AND addr=?2",
+                params![qualified, address],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "UPDATE aliases SET addr=?1 WHERE addr=?2",
+                params![qualified, address],
+            )
+            .map_err(err)?;
+        }
+        tx.pragma_update(None, "user_version", 1).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
     pub fn reader(&self, path: &std::path::Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
         Ok(Self {
+            draining: false,
             db,
             dir: self.dir.clone(),
             tables: self.tables.clone(),
@@ -419,6 +465,15 @@ impl Target {
             .map_err(err)
     }
     pub fn write_batch(&self, batch: Vec<Write>) {
+        if self.draining {
+            for write in batch {
+                let _ = write.reply.send(Err(crate::not_connected(
+                    "member is handing off its copies",
+                )));
+            }
+            return;
+        }
+
         let _subscriptions = self.events.writing();
         let mut results = Vec::with_capacity(batch.len());
         let mut try_commit = |isolate_rows: bool| -> Result<bool> {
@@ -688,6 +743,17 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
 
     let mut source =
         Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let mut roster = crate::synchronized::Roster::default();
+    for id in [1, 2, 3] {
+        roster.register(crate::Peer {
+            id,
+            name: format!("peer-{id}"),
+            zone: String::new(),
+            key: vec![],
+            addr: "127.0.0.1:1".parse().unwrap(),
+        });
+    }
+    source.bind_legacy_nodes(&roster).unwrap();
     source.queue_repair(None, 0, i64::MAX, 2).unwrap();
     let records: Vec<_> = source
         .batch(0, 2, true)
@@ -713,8 +779,20 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
     assert_eq!(target.lookup(plain).unwrap().unwrap().node_aliases(), None);
     assert_eq!(
         target.node_addresses(routed).unwrap().unwrap(),
-        [first, alias]
+        ["mail\0\x002", "mail\0\x001"]
     );
+    // Persist the retirement chain through a roster round-trip. Reusing the
+    // original name changes future name lookups while both stored IDs follow it.
+    assert!(roster.retire(2, 1));
+    assert!(roster.retire(1, 3));
+    let old = roster.peers.remove(&2).unwrap();
+    roster.register(crate::Peer { id: 4, ..old });
+    let roster: crate::synchronized::Roster =
+        crate::codec::from_slice(&crate::codec::to_vec(&roster).unwrap()).unwrap();
+    assert_eq!(roster.resolve("peer-2"), Some(4));
+    for address in target.node_addresses(routed).unwrap().unwrap() {
+        assert_eq!(roster.resolve(address.split_once('\0').unwrap().1), Some(3));
+    }
     assert_eq!(
         target.batch(0, 2, false).unwrap(),
         source.batch(0, 2, false).unwrap()

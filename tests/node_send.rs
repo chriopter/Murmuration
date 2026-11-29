@@ -24,9 +24,9 @@ fn node_api_futures_are_send() {
             node.put_stray_reader(&table, row, &mut reader, &[]).await?;
             node.delete_stray(&table, &id).await?;
             node.delete_stray_on(&table, &id, &hints).await?;
-            node.get_stray_from(&table, &id, &hints).await?;
+            node.get_stray_from_ids(&table, &id, &hints).await?;
             node.open_stray_file_from(&table, &id, None).await?;
-            node.query_stray(&table, &id, &params, &id, 1).await?;
+            node.query_stray(&table, &id, &params, &id, 1, &[]).await?;
             node.execute_synced(&id, &params).await?;
             node.transaction_synced(vec![(id.clone(), params)]).await?;
             node.invite().await?;

@@ -274,6 +274,14 @@ impl Node {
         }
         let raft = &self.0.raft;
         match p.method.as_str() {
+            "retire" => {
+                let _guard = self.0.membership_lock.lock().await;
+                reply!(self.retire_member(sender).await?)
+            }
+            "drain" => {
+                self.wait_for_retirement(arg!()).await?;
+                reply!(self.handoff().await?)
+            }
             "leaving" => {
                 self.0.links.seen.lock().unwrap().leave(sender);
                 reply!(())

@@ -68,6 +68,7 @@ struct Inner {
     bootstrap: bool,
     sql_lock: tokio::sync::Mutex<()>,
     membership_lock: tokio::sync::Mutex<()>,
+    handoff_complete: tokio::sync::OnceCell<()>,
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
@@ -101,7 +102,7 @@ impl Node {
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
-        let (identity, store, target, reader) =
+        let (identity, store, mut target, reader) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
                 let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
@@ -109,7 +110,8 @@ impl Node {
                 let app = Connection::open(&app_path).map_err(err)?;
                 let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
                 let store = Store::init_at(app_path, meta, app)?;
-                let target = Target::open(dir.clone(), &tables, store.events().clone())?;
+                let mut target = Target::open(dir.clone(), &tables, store.events().clone())?;
+                target.bind_legacy_nodes(&store.roster())?;
                 Connection::open(dir.join("local.db"))
                     .map_err(err)?
                     .execute_batch(
@@ -175,7 +177,7 @@ impl Node {
                 (r, Some(index))
             } else {
                 let mut r = crate::synchronized::Roster::default();
-                r.peers.insert(peer.id, peer.clone());
+                r.register(peer.clone());
                 (r, None)
             };
             let store = store.clone();
@@ -227,6 +229,7 @@ impl Node {
         .await
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
+        target.draining = roster.is_retired(peer.id);
         let target = Arc::new(Mutex::new(target));
         let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
         let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
@@ -275,6 +278,7 @@ impl Node {
             bootstrap,
             sql_lock: Default::default(),
             membership_lock: Default::default(),
+            handoff_complete: Default::default(),
             links,
             raft,
             target,
@@ -434,7 +438,7 @@ impl Node {
         addr: &str,
         aliases: Option<&[String]>,
         id: &str,
-        live: Vec<u64>,
+        mut live: Vec<u64>,
         roster: &Roster,
     ) -> Vec<u64> {
         let Some((table, value)) = addr.split_once('\0') else {
@@ -443,6 +447,7 @@ impl Node {
         let crate::Table::Stray { parity, .. } = self.0.cfg.table(table) else {
             return Vec::new();
         };
+        live.retain(|p| !roster.is_retired(*p));
         let Some(rule) = parity else { return live };
         let peers = &roster.peers;
         let homes = aliases
@@ -454,8 +459,11 @@ impl Node {
                         .filter_map(|a| a.split_once('\0').map(|(_, v)| v)),
                 )
             })
-            .filter_map(|name| peers.values().find(|p| p.name == name).map(|p| p.id));
-        let required = rule.required_copies(peers.len(), aliases.map_or(0, |a| a.len() + 1));
+            .filter_map(|value| roster.resolve(value));
+        let required = rule.required_copies(
+            roster.placement_members(),
+            aliases.map_or(0, |a| a.len() + 1),
+        );
         let zones = rule.zones.map_or(1, |n| n.get());
         let zone = |id| peers.get(&id).map_or("", |p| p.zone.as_str());
         let mut covered = BTreeSet::new();
@@ -551,19 +559,21 @@ impl Node {
             return Err(err("expected stray table"));
         }
         row.id = format!("{table}\0{}", row.id);
-        let (addr, aliases) = match nodes.split_first() {
-            Some((first, rest)) => {
-                let mut aliases: Vec<_> = rest
-                    .iter()
-                    .filter(|n| *n != first)
-                    .map(|name| format!("{table}\0{name}"))
-                    .collect();
-                aliases.sort_unstable();
-                aliases.dedup();
-                (format!("{table}\0{first}"), aliases)
-            }
-            None => (row.id.clone(), Vec::new()),
-        };
+        let roster = self.0.links.store.roster();
+        let mut addresses = nodes.iter().map(|name| {
+            let id = roster
+                .binding_id(name)
+                .ok_or_else(|| not_found(format!("unknown placement node {name}")))?;
+            Ok(format!("{table}\0\0{id}"))
+        });
+        let addr = addresses
+            .next()
+            .transpose()?
+            .unwrap_or_else(|| row.id.clone());
+        let mut aliases = addresses.collect::<Result<Vec<_>>>()?;
+        aliases.retain(|a| a != &addr);
+        aliases.sort_unstable();
+        aliases.dedup();
         if row.blob.is_some() {
             return Err(err("use put_stray_reader for files"));
         }
@@ -616,7 +626,12 @@ impl Node {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
-        self.delete_with_hints(&format!("{table}\0{id}"), hint_nodes)
+        let roster = self.0.links.store.roster();
+        let hints: Vec<_> = hint_nodes
+            .iter()
+            .filter_map(|&id| roster.resolve_id(id))
+            .collect();
+        self.delete_with_hints(&format!("{table}\0{id}"), &hints)
             .await
     }
     /// Release this node's copy of an immutable stray ID, including future repairs.
@@ -704,7 +719,12 @@ impl Node {
             {
                 tracing::debug!(%e, "membership pending");
             }
-            let roster: Vec<_> = self.0.links.store.roster().peers.keys().copied().collect();
+            let roster = self.0.links.store.roster();
+            let roster: Vec<_> = roster
+                .peers
+                .keys()
+                .map(|&id| (id, roster.resolve_id(id)))
+                .collect();
             let live = self.live_members();
             let full = registered != roster || last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
             let mut changed = std::mem::take(&mut self.0.links.seen.lock().unwrap().changed);
@@ -1096,9 +1116,12 @@ impl Node {
                     if r.deleted.is_none() && rule.zones.is_some_and(|n| zones.len() < n.get()) {
                         return Err(err("not enough distinct zones for configured replication"));
                     }
-                    rule.required_copies(peers.len(), r.node_aliases().map_or(0, |a| a.len() + 1))
+                    rule.required_copies(
+                        roster.placement_members(),
+                        r.node_aliases().map_or(0, |a| a.len() + 1),
+                    )
                 } else {
-                    peers.len()
+                    roster.placement_members()
                 }
             }
             _ => return Err(err("expected qualified stray address")),
@@ -1161,7 +1184,8 @@ impl Node {
         link.note_success();
         Ok(())
     }
-    /// Filter the declared SQL columns on all reachable members.
+    /// Filter the declared SQL columns on the hinted names or decimal IDs (including heirs).
+    /// Empty hints scan all reachable members.
     pub async fn query_stray(
         &self,
         table: &str,
@@ -1169,14 +1193,29 @@ impl Node {
         params: &[crate::Value],
         order_by: &str,
         limit: usize,
+        hint_nodes: &[&str],
     ) -> Result<StrayQueryResult> {
         use crate::query::Query;
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
         }
+        let roster = self.0.links.store.roster();
         let live = self.live_members();
-        let mut complete = live.len() == self.0.links.store.roster().peers.len();
-        let mut peers = live.clone();
+        let (mut peers, mut complete) = if hint_nodes.is_empty() {
+            let complete = live.len() == roster.peers.len();
+            (live, complete)
+        } else {
+            let mut peers = BTreeSet::new();
+            let mut complete = true;
+            for hint in hint_nodes {
+                if let Some(id) = roster.resolve(hint).filter(|id| live.contains(id)) {
+                    peers.insert(id);
+                } else {
+                    complete = false;
+                }
+            }
+            (peers.into_iter().collect(), complete)
+        };
         let limit = i64::try_from(limit).map_err(err)?;
         let scan_limit = limit.max(crate::query::PAGE_LIMIT);
         let query = |take| Query {
@@ -1186,7 +1225,8 @@ impl Node {
             order: if order_by.is_empty() { "id" } else { order_by }.into(),
             take,
         };
-        if limit > 0
+        if hint_nodes.is_empty()
+            && limit > 0
             && let [crate::Value::Text(id)] = params
             && crate::query::exact_id(where_sql)
         {
@@ -1196,9 +1236,8 @@ impl Node {
                 complete,
             });
         }
-        let mut unavailable = BTreeSet::new();
         let mut take = limit;
-        loop {
+        'scan: loop {
             let tbl = table.to_owned();
             let (db, relation) = self
                 .with_target(move |t| {
@@ -1282,12 +1321,7 @@ impl Node {
             }
             if !failed.is_empty() {
                 complete = false;
-                unavailable.extend(failed);
-                peers = live
-                    .iter()
-                    .copied()
-                    .filter(|p| !unavailable.contains(p))
-                    .collect();
+                peers.retain(|p| !failed.contains(p));
                 if !peers.is_empty() {
                     continue;
                 }
@@ -1320,7 +1354,19 @@ impl Node {
                             let keys = ids.to_vec();
                             self.with_target(move |t| t.deleted_ids(&keys)).await?
                         } else {
-                            self.0.links.get(peer)?.call("deleted_ids", &ids).await?
+                            let reply =
+                                async { self.0.links.get(peer)?.call("deleted_ids", &ids).await }
+                                    .await;
+                            match reply {
+                                Ok(deleted) => deleted,
+                                Err(e) if is_transport_error(&e) => {
+                                    self.0.links.evict(peer);
+                                    complete = false;
+                                    peers.retain(|p| *p != peer);
+                                    continue 'scan;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         };
                         invalid.extend(deleted);
                     }
@@ -1393,7 +1439,14 @@ impl Node {
         let key = format!("{table}\0{id}");
         let live = self.live_members();
         let preferred = match node {
-            Some(peer) => vec![peer],
+            Some(peer) => self
+                .0
+                .links
+                .store
+                .roster()
+                .resolve_id(peer)
+                .into_iter()
+                .collect(),
             None if parity.is_some() => self.preferred_file_peers(&key).await?,
             None => vec![self.id()],
         };
@@ -1442,7 +1495,7 @@ impl Node {
             .flatten()
             .filter_map(|addr| {
                 let (_, name) = addr.split_once('\0')?;
-                roster.peers.values().find(|p| p.name == name).map(|p| p.id)
+                roster.resolve(name)
             })
             .collect();
         if !preferred.contains(&holder) {
@@ -1450,7 +1503,22 @@ impl Node {
         }
         Ok(preferred)
     }
+    /// Prefer the named members or decimal node IDs, following any recorded heirs.
     pub async fn get_stray_from(
+        &self,
+        table: &str,
+        id: &str,
+        hint_nodes: &[&str],
+    ) -> Result<Option<Row>> {
+        let roster = self.0.links.store.roster();
+        let hints: Vec<_> = hint_nodes
+            .iter()
+            .filter_map(|name| roster.binding_id(name))
+            .collect();
+        self.get_stray_from_ids(table, id, &hints).await
+    }
+
+    pub async fn get_stray_from_ids(
         &self,
         table: &str,
         id: &str,
@@ -1470,7 +1538,12 @@ impl Node {
         if let Some(hit) = self.lookup(self.id(), &key).await? {
             return row(hit);
         }
-        let (peers, truncated) = self.point_peers(&key, hint_nodes);
+        let roster = self.0.links.store.roster();
+        let hint_nodes: Vec<_> = hint_nodes
+            .iter()
+            .filter_map(|&id| roster.resolve_id(id))
+            .collect();
+        let (peers, truncated) = self.point_peers(&key, &hint_nodes);
         let mut unavailable = None;
         for hinted in [true, false] {
             let probes: Vec<_> = peers
@@ -1747,10 +1820,47 @@ impl Node {
             .await
             .map_err(timed_out)?;
         }
+        // Removal can retire and drain us before leave is called. Once revoked,
+        // we can no longer request retirement from the leader.
+        let retired = || self.0.links.store.roster().is_retired(self.id());
+        if !retired() {
+            let leader = self
+                .leader()
+                .ok_or_else(|| not_connected("no leader for handoff"))?;
+            match self.0.links.get(leader)?.call("retire", &()).await {
+                Ok(index) => self.wait_for_retirement(index).await?,
+                Err(_) if retired() => (), // A concurrent removal committed first.
+                Err(e) => return Err(e),
+            }
+        }
         self.handoff().await?;
         self.stop().await
     }
+    async fn wait_for_retirement(&self, index: u64) -> Result<()> {
+        self.0
+            .links
+            .store
+            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+            .await
+    }
     async fn handoff(&self) -> Result<()> {
+        if !self.0.links.store.roster().is_retired(self.id()) {
+            return Err(err("handoff requires a committed retirement"));
+        }
+        self.0
+            .handoff_complete
+            .get_or_try_init(|| self.drain())
+            .await?;
+        Ok(())
+    }
+    async fn drain(&self) -> Result<()> {
+        // Serialize the fence with foreground and parity commits. A stale writer
+        // cannot receive an acknowledgement for a row arriving after the scan.
+        self.with_target(|t| {
+            t.draining = true;
+            Ok(())
+        })
+        .await?;
         let peers: Vec<_> = self
             .live_members()
             .into_iter()
@@ -1773,16 +1883,22 @@ impl Node {
                 return Ok(());
             };
             slot = k;
-            for id in self.placement_on(
+            let holders = self.placement_on(
                 &record.addr,
                 record.node_aliases(),
                 record.id(),
                 peers.clone(),
                 &self.0.links.store.roster(),
-            ) {
-                if let Ok(link) = self.0.links.get(id) {
-                    link.copy_record::<()>("handoff", &record).await?;
-                }
+            );
+            if holders.is_empty() {
+                return Err(not_connected("no reachable holder for handoff"));
+            }
+            for id in holders {
+                self.0
+                    .links
+                    .get(id)?
+                    .copy_record::<()>("handoff", &record)
+                    .await?;
             }
             tokio::task::yield_now().await;
         }
@@ -2031,6 +2147,27 @@ impl Node {
         peer: crate::Peer,
         secret: Vec<u8>,
     ) -> Result<(crate::synchronized::Roster, u64)> {
+        let _guard = self.0.membership_lock.lock().await;
+        let roster = self.0.links.store.roster();
+        if !roster.valid_invite(&secret, crate::auth::now()) {
+            return Err(err("invalid invite"));
+        }
+        if let Some(old) = roster
+            .peers
+            .values()
+            .find(|p| p.name == peer.name && roster.is_retired(p.id))
+        {
+            // A graceful leave keeps its offline member visible until removal or replacement.
+            // Use the normal drain and Raft removal before granting the name to a new key.
+            if old.id != peer.id
+                && !roster
+                    .peers
+                    .values()
+                    .any(|p| p.id == peer.id || (p.id != old.id && p.addr == peer.addr))
+            {
+                self.remove_registered(old.id).await?;
+            }
+        }
         let signature = self.0.links.identity.sign(&peer)?;
         if !self
             .write(Command::Admit {
@@ -2052,12 +2189,42 @@ impl Node {
         let leader = self
             .leader()
             .ok_or_else(|| retry_write("leader election in progress"))?;
-        if leader != self.id() {
-            return self.0.links.get(leader)?.call("remove", &name).await;
+        if leader == self.id() {
+            self.remove_member(name).await?;
+        } else {
+            let index = self.0.links.get(leader)?.call("remove", &name).await?;
+            if name != self.0.peer.name {
+                self.0
+                    .links
+                    .store
+                    .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+                    .await?;
+            }
         }
-        self.remove_member(name).await
+        Ok(())
     }
-    async fn remove_member(&self, name: &str) -> Result<()> {
+    async fn retire_member(&self, id: u64) -> Result<u64> {
+        let roster = self.0.links.store.roster();
+        let heir = if roster.is_retired(id) {
+            roster.resolve_id(id)
+        } else {
+            self.members()
+                .into_iter()
+                .filter(|m| m.id != id && m.live && !roster.is_retired(m.id))
+                .min_by_key(|m| m.name.clone())
+                .map(|m| m.id)
+        }
+        .ok_or_else(|| not_connected("no successor"))?;
+        let response = self
+            .client_write_classified(Command::Retire { id, heir })
+            .await?;
+        if !response.data {
+            return Err(retry_write("membership changed during retirement"));
+        }
+        Ok(response.log_id.index)
+    }
+
+    async fn remove_member(&self, name: &str) -> Result<u64> {
         let _guard = self.0.membership_lock.lock().await;
         let peer = self
             .0
@@ -2069,8 +2236,21 @@ impl Node {
             .find(|p| p.name == name)
             .cloned()
             .ok_or_else(|| not_found("unknown member"))?;
-        if peer.id == self.id() {
+        self.remove_registered(peer.id).await
+    }
+
+    // Caller holds membership_lock across drain, revocation and any subsequent admission.
+    async fn remove_registered(&self, id: u64) -> Result<u64> {
+        if id == self.id() {
             return Err(err("transfer leadership before removing this node"));
+        }
+        let index = self.retire_member(id).await?;
+        // A reachable member can still own the only copy. Drain it before revocation.
+        let link = self.0.links.get(id)?;
+        match link.call::<_, ()>("ping", &()).await {
+            Ok(()) => link.call::<_, ()>("drain", &index).await?,
+            Err(e) if is_transport_error(&e) => (),
+            Err(e) => return Err(e),
         }
         let current = self
             .0
@@ -2079,11 +2259,11 @@ impl Node {
             .borrow_watched()
             .membership_config
             .clone();
-        if current.membership().voter_ids().any(|id| id == peer.id) {
+        if current.membership().voter_ids().any(|voter| voter == id) {
             let voters: BTreeSet<_> = current
                 .membership()
                 .voter_ids()
-                .filter(|id| *id != peer.id)
+                .filter(|voter| *voter != id)
                 .collect();
             self.0
                 .raft
@@ -2094,17 +2274,18 @@ impl Node {
         self.0
             .raft
             .change_membership(
-                openraft::impls::ChangeMembers::RemoveNodes(BTreeSet::from([peer.id])),
+                openraft::impls::ChangeMembers::RemoveNodes(BTreeSet::from([id])),
                 false,
             )
             .await
             .map_err(err)?;
-        if !self.write(Command::Remove(peer.id)).await? {
+        let removed = self.client_write_classified(Command::Remove(id)).await?;
+        if !removed.data {
             return Err(err("member already removed"));
         }
-        self.0.links.evict(peer.id);
-        self.0.links.reset_channel(peer.id);
-        Ok(())
+        self.0.links.evict(id);
+        self.0.links.reset_channel(id);
+        Ok(removed.log_id.index)
     }
 }
 

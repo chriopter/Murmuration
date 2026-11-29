@@ -33,6 +33,10 @@ pub enum Command {
         signature: Vec<u8>,
     },
     Remove(u64),
+    Retire {
+        id: u64,
+        heir: u64,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
@@ -45,6 +49,7 @@ impl std::fmt::Display for Command {
             Self::Sql { .. } => "synced SQL",
             Self::Admit { .. } => "admit",
             Self::Remove(_) => "remove",
+            Self::Retire { .. } => "retire",
             Self::Invite { .. } => "invite",
         })
     }
@@ -930,7 +935,8 @@ impl RaftStateMachine<C> for Store {
                         Normal(
                             cmd @ (Command::Invite { .. }
                             | Command::Admit { .. }
-                            | Command::Remove(_)),
+                            | Command::Remove(_)
+                            | Command::Retire { .. }),
                         ) => {
                             if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
                                 true
@@ -941,6 +947,7 @@ impl RaftStateMachine<C> for Store {
                                         r.invites.retain(|(_, expires)| *expires > issued);
                                         r.invites.insert((key, issued + 86400))
                                     }
+                                    Command::Retire { id: old, heir } => r.retire(old, heir),
                                     Command::Remove(id) => {
                                         r.peers.remove(&id).is_some_and(|peer| {
                                             r.removed.insert(peer.key);
@@ -971,8 +978,9 @@ impl RaftStateMachine<C> for Store {
                                             && r.valid_invite(&token, admitted)
                                         {
                                             r.invites.retain(|(k, _)| *k != token);
+                                            r.aliases.remove(&peer.id.to_string());
                                             r.removed.remove(&peer.key);
-                                            r.peers.insert(peer.id, peer);
+                                            r.register(peer);
                                             true
                                         } else {
                                             false
@@ -1093,8 +1101,67 @@ pub(crate) struct Roster {
     #[serde(default)]
     pub removed: std::collections::BTreeSet<Vec<u8>>,
     pub invites: std::collections::BTreeSet<(Vec<u8>, u64)>,
+    #[serde(default)]
+    // One routing table, replicated and snapshotted with the membership. Names
+    // and decimal IDs occupy disjoint key spaces, including numeric node names.
+    aliases: std::collections::BTreeMap<String, u64>,
 }
 impl Roster {
+    pub fn register(&mut self, peer: crate::Peer) {
+        self.aliases.insert(format!("name:{}", peer.name), peer.id);
+        self.peers.insert(peer.id, peer);
+    }
+
+    pub fn is_retired(&self, id: u64) -> bool {
+        self.aliases.contains_key(&id.to_string())
+    }
+
+    pub fn placement_members(&self) -> usize {
+        self.peers
+            .keys()
+            .filter(|&&id| !self.is_retired(id))
+            .count()
+    }
+
+    pub fn retire(&mut self, id: u64, heir: u64) -> bool {
+        let Some(peer) = self.peers.get(&id) else {
+            return false;
+        };
+        if id == heir || !self.peers.contains_key(&heir) || self.is_retired(heir) {
+            return false;
+        }
+        // Rosters saved before ID-based placement also need their old name binding.
+        self.aliases.insert(format!("name:{}", peer.name), id);
+        self.aliases.entry(id.to_string()).or_insert(heir);
+        true
+    }
+
+    pub fn resolve_id(&self, mut id: u64) -> Option<u64> {
+        while let Some(&heir) = self.aliases.get(&id.to_string()) {
+            id = heir;
+        }
+        self.peers.contains_key(&id).then_some(id)
+    }
+
+    pub fn named_id(&self, name: &str) -> Option<u64> {
+        self.aliases
+            .get(&format!("name:{name}"))
+            .copied()
+            .or_else(|| self.peers.values().find(|p| p.name == name).map(|p| p.id))
+    }
+
+    pub fn binding_id(&self, hint: &str) -> Option<u64> {
+        let id = match hint.strip_prefix('\0') {
+            Some(id) => id.parse().ok()?,
+            None => self.named_id(hint).or_else(|| hint.parse().ok())?,
+        };
+        (self.peers.contains_key(&id) || self.is_retired(id)).then_some(id)
+    }
+
+    pub fn resolve(&self, hint: &str) -> Option<u64> {
+        self.resolve_id(self.binding_id(hint)?)
+    }
+
     pub fn valid_invite(&self, key: &[u8], now: u64) -> bool {
         self.invites
             .iter()
