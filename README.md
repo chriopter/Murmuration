@@ -33,7 +33,10 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ## Configuration
 
-One file per node; only `[node]` differs between nodes. Every option once, in [murmuration.example.toml](murmuration.example.toml):
+One file per node; only `[node]` differs between nodes. The full file is [murmuration.example.toml](murmuration.example.toml).
+
+<details>
+<summary>🖥️ <b>Node:</b> name, address, key, data folder</summary>
 
 ```toml
 [node]
@@ -41,27 +44,53 @@ id       = "fsn-1"                # this node's name, unique in the mesh
 listen   = "0.0.0.0:7400"         # address of the sync service
 data_dir = "/var/lib/murmuration" # one SQLite file per table type
 key      = "node.key"             # this node's key, created on first start
+```
 
+</details>
+<details>
+<summary>🗳️ <b>Cluster:</b> who elects the leader, where to start</summary>
+
+```toml
 [cluster]
 voters = 5                        # nodes that elect the leader, the closest ones
 seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]  # first contact at start
+```
 
+</details>
+<details>
+<summary>👑 <b>Synchronized table:</b> unique or changed rows</summary>
+
+```toml
 [tables.account]
 type = "synchronized"             # unique rows: through the leader
 
 [tables.profile]
 type = "synchronized"             # changed rows: through the leader
+```
 
+</details>
+<details>
+<summary>🕊️ <b>Roaming table:</b> mailbox nodes by key, parity, or fixed nodes</summary>
+
+```toml
 [tables.message]
 type   = "roaming"                # not synchronized: no leader, never changed
 key    = "recipient"              # column that picks the holders (the mailbox nodes)
 parity = 1                        # extra copies, like RAID: 1 survives one lost node
 # parity  = "all"                 # instead: a copy on every node
 # holders = ["fsn-1", "hel-1"]    # instead of key and parity: fixed nodes
+```
 
+</details>
+<details>
+<summary>🏠 <b>Local table:</b> the default</summary>
+
+```toml
 [tables.stat]
 type = "local"                    # stays on this node; default for tables not listed
 ```
+
+</details>
 
 ## Under the hood
 
