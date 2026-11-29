@@ -33,6 +33,7 @@ struct Inner {
     cfg: Config,
     peer: crate::Peer,
     bootstrap: bool,
+    sql_lock: tokio::sync::Mutex<()>,
     membership_lock: tokio::sync::Mutex<()>,
     links: Links,
     raft: Group,
@@ -88,14 +89,7 @@ impl Node {
         migrate_database(dir, "partitioned.db", "stray.db")?;
         migrate_database(dir, "targeted.db", "stray.db")?;
         let c = Connection::open(dir.join("synchronized.db")).map_err(err)?;
-        let store = Store::init(
-            c,
-            cfg.tables
-                .iter()
-                .filter(|(_, table)| matches!(table, crate::Table::Synced {}))
-                .map(|(name, _)| name.clone())
-                .collect(),
-        )?;
+        let store = Store::init(c, Connection::open(dir.join("app.db")).map_err(err)?)?;
         let saved = store.roster()?;
         let restarting = !saved.peers.is_empty() && token.is_none();
         if restarting && saved.removed.contains(&peer.key) {
@@ -172,6 +166,7 @@ impl Node {
             cfg,
             peer,
             bootstrap,
+            sql_lock: Default::default(),
             membership_lock: Default::default(),
             links,
             raft,
@@ -182,7 +177,8 @@ impl Node {
             stop,
             tasks: Mutex::new(vec![]),
         }));
-        let service = MeshServer::new(n.clone());
+        // Snapshot and attachment requests can exceed tonic's default 4 MiB limit.
+        let service = MeshServer::new(n.clone()).max_decoding_message_size(u32::MAX as usize);
         let server = tokio::spawn(async move {
             if let Err(e) = tonic::transport::Server::builder()
                 .add_service(service)
@@ -233,18 +229,7 @@ impl Node {
         self.0.peer.id
     }
     pub fn connection(&self) -> Result<Connection> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        let mut db = attached(&self.0.cfg.node.data_dir)?;
-        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
-                if ctx.database_name == Some("synchronized") =>
-            {
-                Authorization::Deny
-            }
-            _ => Authorization::Allow,
-        }))
-        .map_err(err)?;
-        Ok(db)
+        attached(&self.0.cfg.node.data_dir)
     }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
@@ -816,45 +801,71 @@ impl Node {
         }
         Ok(row)
     }
-    async fn command(&self, cmd: Command) -> Result<bool> {
+    async fn write(&self, cmd: Command) -> Result<bool> {
+        Ok(self.0.raft.client_write(cmd).await.map_err(err)?.data)
+    }
+    pub async fn execute_synced(&self, sql: &str, params: &[&str]) -> Result<()> {
+        self.submit_sql(sql, params, None).await
+    }
+    /// Attach a file to the single unique key returned by the SQL write.
+    /// Read the bytes from <table>_attachments using row_key.
+    pub async fn execute_synced_with_file(
+        &self,
+        sql: &str,
+        params: &[&str],
+        table: &str,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.submit_sql(
+            sql,
+            params,
+            Some(crate::synchronized::Attachment {
+                table: table.into(),
+                key: key.into(),
+                bytes,
+            }),
+        )
+        .await
+    }
+    async fn submit_sql(
+        &self,
+        sql: &str,
+        params: &[&str],
+        file: Option<crate::synchronized::Attachment>,
+    ) -> Result<()> {
         let leader = self
             .leader()
             .ok_or_else(|| err("leader election in progress"))?;
+        let args: Vec<String> = params.iter().map(|s| s.to_string()).collect();
         if leader == self.id() {
-            self.write(cmd).await
+            self.write_sql(sql, &args, file.as_ref()).await
         } else {
-            self.0.links.get(leader)?.call("write", &cmd).await
+            self.0
+                .links
+                .get(leader)?
+                .call("write", &(sql, args, file))
+                .await
         }
     }
-    async fn write(&self, cmd: Command) -> Result<bool> {
-        if let Command::Sql(sql, args) = &cmd {
-            self.0.links.store.validate_sql(sql, args.len())?;
-        }
-        Ok(self.0.raft.client_write(cmd).await.map_err(err)?.data)
-    }
-    /// Execute a synced INSERT, UPDATE or DELETE with positional text parameters.
-    pub async fn execute_synced(&self, sql: &str, params: &[&str]) -> Result<()> {
-        let cmd = Command::Sql(sql.into(), params.iter().map(|v| (*v).into()).collect());
-        if self.command(cmd).await? {
+    async fn write_sql(
+        &self,
+        sql: &str,
+        args: &[String],
+        file: Option<&crate::synchronized::Attachment>,
+    ) -> Result<()> {
+        let _guard = self.0.sql_lock.lock().await;
+        self.0
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .map_err(err)?;
+        let cmd = self.0.links.store.prepare(sql, args, file)?;
+        if self.write(cmd).await? {
             Ok(())
         } else {
-            Err(err("synced table constraint violation"))
+            Err(err("synced database changed during write"))
         }
-    }
-    pub async fn insert_unique(&self, key: &str, value: &str) -> Result<bool> {
-        self.command(Command::Insert(key.into(), value.into(), None))
-            .await
-    }
-    pub async fn insert_unique_row(&self, row: Row) -> Result<bool> {
-        self.command(Command::Insert(row.id, row.value, row.blob))
-            .await
-    }
-    pub async fn update_synchronized_row(&self, row: Row) -> Result<bool> {
-        self.command(Command::UpdateRow(row)).await
-    }
-    pub async fn update_synchronized(&self, key: &str, value: &str) -> Result<bool> {
-        self.command(Command::Update(key.into(), value.into()))
-            .await
     }
     pub async fn leave(&self) -> Result<()> {
         if self.leader() == Some(self.id()) {
@@ -945,33 +956,27 @@ fn migrate_database(dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
 }
 
 fn attached(dir: &Path) -> Result<Connection> {
-    let mut c = Connection::open_in_memory().map_err(err)?;
-    for name in ["synchronized", "stray", "local"] {
-        let path = dir.join(format!("{name}.db"));
-        c.execute(
-            &format!("ATTACH DATABASE ? AS \"{name}\""),
-            [path.to_str().ok_or_else(|| err("non-UTF8 path"))?],
-        )
-        .map_err(err)?;
-    }
-    // Local SQL readers share the replicated database. Writes enter through execute_synced.
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    c.authorizer(Some(|ctx: AuthContext<'_>| {
-        if ctx.database_name == Some("synchronized")
-            && matches!(
-                ctx.action,
-                AuthAction::Insert { .. }
-                    | AuthAction::Update { .. }
-                    | AuthAction::Delete { .. }
-                    | AuthAction::AlterTable { .. }
+    let c = Connection::open_in_memory().map_err(err)?;
+    for (name, file) in [
+        ("synchronized", "app.db"),
+        ("stray", "stray.db"),
+        ("local", "local.db"),
+    ] {
+        let path = dir.join(file);
+        let path = path.to_str().ok_or_else(|| err("non-UTF8 path"))?;
+        let uri = if name == "synchronized" {
+            format!(
+                "file:{}?mode=ro",
+                path.replace('%', "%25")
+                    .replace('?', "%3F")
+                    .replace('#', "%23")
             )
-        {
-            Authorization::Deny
         } else {
-            Authorization::Allow
-        }
-    }))
-    .map_err(err)?;
+            path.to_owned()
+        };
+        c.execute(&format!("ATTACH DATABASE ? AS {name}"), [uri])
+            .map_err(err)?;
+    }
     Ok(c)
 }
 #[tonic::async_trait]
@@ -1123,17 +1128,12 @@ impl Node {
             }
             "invite" => reply!(self.issue_invite().await?),
             "write" => {
-                let cmd = arg!();
-                if !matches!(
-                    cmd,
-                    Command::Sql(..)
-                        | Command::Insert(..)
-                        | Command::Update(..)
-                        | Command::UpdateRow(_)
-                ) {
-                    return Err(err("invalid write"));
-                }
-                reply!(self.write(cmd).await?)
+                let (sql, args, file): (
+                    String,
+                    Vec<String>,
+                    Option<crate::synchronized::Attachment>,
+                ) = arg!();
+                reply!(self.write_sql(&sql, &args, file.as_ref()).await?)
             }
             "first_copy" => reply!(self.first_copy(&arg!())?),
             "insert_copy" => reply!(self.insert_copy(&arg!())?),

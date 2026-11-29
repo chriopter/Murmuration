@@ -265,23 +265,15 @@ async fn five_node_concurrent_delete_returning() {
 async fn five_node_unique_race_and_transfer() {
     let c = Cluster::start(5).await;
     let n = &c.nodes;
-    assert!(n[4].insert_unique_row(row(0)).await.unwrap());
-    let mut updated = row(1);
-    updated.id = row(0).id;
-    assert!(n[4].update_synchronized_row(updated).await.unwrap());
-    eventually(|| n.iter().all(|node| count(node, "SELECT count(*) FROM synchronized.records WHERE key='row-000' AND value='value 1' AND blob=x'0001ff'") == 1)).await;
-    let wins = join_all(n.iter().map(|node| node.insert_unique("name", "alice"))).await;
-    assert_eq!(wins.into_iter().filter(|r| *r.as_ref().unwrap()).count(), 1);
-    assert!(n[4].update_synchronized("name", "bob").await.unwrap());
-    eventually(|| {
-        n.iter().all(|node| {
-            count(
-                node,
-                "SELECT count(*) FROM synchronized.records WHERE key='name' AND value='bob'",
-            ) == 1
-        })
-    })
+    n[4].execute_synced("CREATE TABLE names(name TEXT UNIQUE)", &[])
+        .await
+        .unwrap();
+    let wins = join_all(
+        n.iter()
+            .map(|node| node.execute_synced("INSERT INTO names VALUES('alice')", &[])),
+    )
     .await;
+    assert_eq!(wins.iter().filter(|r| r.is_ok()).count(), 1);
     let old = n[0].leader().unwrap();
     n.iter()
         .find(|n| n.id() == old)
@@ -295,7 +287,9 @@ async fn five_node_unique_race_and_transfer() {
             .all(|p| p.leader().is_some_and(|l| l != old))
     })
     .await;
-    assert!(n[4].insert_unique("next", "bob").await.unwrap());
+    n[4].execute_synced("INSERT INTO names VALUES('bob')", &[])
+        .await
+        .unwrap();
     c.finish().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -363,7 +357,10 @@ async fn token_replay_and_revocation() {
                 .all(|n| n.live_members().contains(&guest.id()))
     })
     .await;
-    assert!(guest.insert_unique("member", "yes").await.unwrap());
+    guest
+        .execute_synced("CREATE TABLE members(name TEXT)", &[])
+        .await
+        .unwrap();
     c.nodes[1].remove("guest").await.unwrap();
     let _open_invite = leader.invite().await.unwrap();
     eventually(|| {
@@ -372,7 +369,12 @@ async fn token_replay_and_revocation() {
             .all(|n| !n.live_members().contains(&guest.id()))
     })
     .await;
-    assert!(guest.insert_unique("removed", "no").await.is_err());
+    assert!(
+        guest
+            .execute_synced("INSERT INTO members VALUES('removed')", &[])
+            .await
+            .is_err()
+    );
     guest.stop().await.unwrap();
     let error = Node::start(guest_cfg.clone())
         .await
@@ -726,22 +728,37 @@ async fn stray_read_combines_home_and_other_holders() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
-    let c = Cluster::configured(3, "[tables.profile]\ntype='synced'").await;
-    let insert = "INSERT INTO account(id,value) VALUES(?,?)";
+    let mut c = Cluster::configured(3, "[tables.profile]\ntype='synced'").await;
+    c.nodes[1]
+        .execute_synced(
+            "CREATE TABLE account(seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+            value TEXT CHECK(length(value)>0), token BLOB DEFAULT(randomblob(16)),
+            created TEXT DEFAULT CURRENT_TIMESTAMP);
+         CREATE INDEX account_value ON account(value);
+         CREATE TABLE profile(id TEXT PRIMARY KEY,value TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let insert = "INSERT INTO account(name,value) VALUES(?,?)";
     let (a, b) = tokio::join!(
         c.nodes[1].execute_synced(insert, &["alice", "one"]),
         c.nodes[2].execute_synced(insert, &["alice", "two"])
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert!(a.err().or(b.err()).unwrap().to_string().contains("UNIQUE"));
     c.nodes[1]
-        .execute_synced(
-            "INSERT INTO profile(id,value) VALUES(?,?)",
+        .execute_synced_with_file(
+            "INSERT INTO profile(id,value) VALUES(?,?) RETURNING id",
             &["alice", "profile"],
+            "profile",
+            "id",
+            vec![0, 255],
         )
         .await
         .unwrap();
     c.nodes[2]
-        .execute_synced("UPDATE account SET value=? WHERE id=?", &["new", "alice"])
+        .execute_synced("UPDATE account SET value=? WHERE name=?", &["new", "alice"])
         .await
         .unwrap();
     eventually(|| {
@@ -753,8 +770,57 @@ async fn synced_sql_from_followers_is_ordered_and_table_scoped() {
         })
     })
     .await;
+    c.nodes[2].stop().await.unwrap();
+    c.nodes[0]
+        .execute_synced("CREATE TABLE audit AS SELECT token FROM account", &[])
+        .await
+        .unwrap();
+    c.cfg[2].cluster.seeds = vec![c.cfg[0].node.listen.to_string()];
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM synchronized.sqlite_master WHERE name='audit'",
+        ) == 1
+    })
+    .await;
+    assert_eq!(
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM synchronized.audit JOIN synchronized.account USING(token)"
+        ),
+        1
+    );
+    let values: Vec<_> = c
+        .nodes
+        .iter()
+        .map(|node| {
+            node.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT seq,hex(token),created FROM synchronized.account",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        })
+        .collect();
+    assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM synchronized.profile_attachments WHERE file=x'00ff'"
+        ),
+        1
+    );
     c.nodes[1]
-        .execute_synced("DELETE FROM account WHERE id=?", &["alice"])
+        .execute_synced("DELETE FROM account WHERE name=?", &["alice"])
         .await
         .unwrap();
     eventually(|| {
