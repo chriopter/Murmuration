@@ -4,11 +4,12 @@
 
 Every server runs a node. The nodes mesh through a built-in sync service and share one database; each table says how its rows spread. Reads stay local and plain SQL.
 
-> **Example: a messenger with hubs in a few regions.**  
-> User names are handed out centrally, so each exists only once.  
-> A message goes straight to the hubs where its sender and recipient live, and its attachment follows it.  
-> No other hub stores them, which saves space, yet each keeps an extra copy, so a lost hub loses nothing.  
-> If the recipient connects to another hub while travelling, that hub still finds the message and fetches it.
+> **Example: a messenger with three hubs, in Europe, the US and Asia.**
+>
+> - Alice signs up in Europe as `alice`; the leader makes sure no hub hands out that name a second time.
+> - She sends Bob, who lives on the US hub, a photo. Message and photo go straight to the Europe and US hubs; Asia stores nothing.
+> - Two hubs hold them, so losing one loses nothing.
+> - Bob travels to Tokyo and connects to the Asia hub. It finds the message on the US hub and fetches it.
 
 - 👑 **Synchronized:** unique or changed rows, e.g. user names; one leader orders every write, automatic handover
 - 🕊️ **Roaming:** records with their own unique id, e.g. a message and its file; any node writes them straight to a few mailbox nodes or to all, no leader needed, and any node finds them
