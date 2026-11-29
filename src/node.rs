@@ -7,7 +7,7 @@ use crate::{
             mesh_server::{Mesh, MeshServer},
         },
     },
-    roaming::{Record, Row, Target},
+    stray::{Record, Row, Target},
     synchronized::{C, Command, Group, Store},
 };
 use futures_util::future::join_all;
@@ -37,6 +37,7 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Mutex<Target>,
+    parity_work: tokio::sync::Notify,
     seen: Mutex<BTreeMap<u64, (Instant, Duration)>>,
     distances: Mutex<BTreeMap<u64, BTreeMap<u64, Duration>>>,
     stop: watch::Sender<bool>,
@@ -83,8 +84,9 @@ impl Node {
             key,
         };
         migrate_database(dir, "coordinated.db", "synchronized.db")?;
-        migrate_database(dir, "partitioned.db", "roaming.db")?;
-        migrate_database(dir, "targeted.db", "roaming.db")?;
+        migrate_database(dir, "roaming.db", "stray.db")?;
+        migrate_database(dir, "partitioned.db", "stray.db")?;
+        migrate_database(dir, "targeted.db", "stray.db")?;
         let c = Connection::open(dir.join("synchronized.db")).map_err(err)?;
         let store = Store::init(
             c,
@@ -174,6 +176,7 @@ impl Node {
             links,
             raft,
             target: Mutex::new(target),
+            parity_work: Default::default(),
             seen: Mutex::new(seen),
             distances: Default::default(),
             stop,
@@ -196,11 +199,11 @@ impl Node {
         let bg = n.clone();
         let maintenance = tokio::spawn(async move { bg.maintain().await });
         let bg = n.clone();
-        let eventually = tokio::spawn(async move { bg.replicate_eventually().await });
+        let parity = tokio::spawn(async move { bg.apply_parity().await });
         n.0.tasks
             .lock()
             .unwrap()
-            .extend([server, heart, maintenance, eventually]);
+            .extend([server, heart, maintenance, parity]);
         if restarting && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
@@ -274,7 +277,7 @@ impl Node {
         let Some((table, value)) = addr.split_once('\0') else {
             return live.into_iter().take(2).collect();
         };
-        let crate::Table::Roaming { parity } = self.0.cfg.table(table) else {
+        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
             return live.into_iter().take(2).collect();
         };
         let Some(rule) = parity else { return live };
@@ -342,9 +345,9 @@ impl Node {
         }
         dest
     }
-    pub async fn put_roaming(&self, table: &str, mut row: Row) -> Result<()> {
-        let crate::Table::Roaming { parity } = self.0.cfg.table(table) else {
-            return Err(err("expected roaming table"));
+    pub async fn put_stray(&self, table: &str, mut row: Row) -> Result<()> {
+        let crate::Table::Stray { parity } = self.0.cfg.table(table) else {
+            return Err(err("expected stray table"));
         };
         let mut addresses = Vec::new();
         if let Some(entries) = parity.as_ref().and_then(|p| p.preferred_nodes.as_ref()) {
@@ -383,7 +386,20 @@ impl Node {
             row,
             deleted: None,
         };
-        self.put_record(&record).await
+        let mut holders = self.record_holders(&record);
+        if holders.contains(&self.id()) {
+            return self.first_copy(&record);
+        }
+        {
+            let seen = self.0.seen.lock().unwrap();
+            holders.sort_by_key(|id| seen.get(id).map_or(Duration::MAX, |(_, rtt)| *rtt));
+        }
+        let nearest = holders.first().ok_or_else(|| err("no valid holder"))?;
+        self.0
+            .links
+            .get(*nearest)?
+            .call("first_copy", &record)
+            .await
     }
     async fn put_record(&self, record: &Record) -> Result<()> {
         let dest = loop {
@@ -436,9 +452,9 @@ impl Node {
         }
         Ok(())
     }
-    pub async fn roaming_rows(&self, table: &str, key: &str) -> Result<Vec<Row>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Roaming { .. }) {
-            return Err(err("expected roaming table"));
+    pub async fn stray_rows(&self, table: &str, key: &str) -> Result<Vec<Row>> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
         }
         self.rows(&format!("{table}\0{key}"))
             .await?
@@ -446,18 +462,18 @@ impl Node {
             .map(unqualify_row)
             .collect()
     }
-    pub async fn delete_roaming_returning(&self, table: &str, key: &str) -> Result<Option<Row>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Roaming { .. }) {
-            return Err(err("expected roaming table"));
+    pub async fn delete_stray_returning(&self, table: &str, key: &str) -> Result<Option<Row>> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
         }
         self.delete_returning(&format!("{table}\0{key}"))
             .await?
             .map(unqualify_row)
             .transpose()
     }
-    pub async fn delete_roaming(&self, table: &str, id: &str) -> Result<()> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Roaming { .. }) {
-            return Err(err("expected roaming table"));
+    pub async fn delete_stray(&self, table: &str, id: &str) -> Result<()> {
+        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
+            return Err(err("expected stray table"));
         }
         self.delete(&format!("{table}\0{id}")).await
     }
@@ -529,22 +545,14 @@ impl Node {
             if live != repaired || last.elapsed() >= Duration::from_secs(30) {
                 match self.repair().await {
                     Ok(()) => {
-                        tracing::info!("roaming repair complete");
+                        tracing::info!("stray repair complete");
                         repaired = live;
                         last = Instant::now()
                     }
                     Err(e) => tracing::debug!(%e,"repair pending"),
                 }
             }
-            if let Err(e) = self.0.links.store.roster().and_then(|roster| {
-                let peers: Vec<_> = roster
-                    .peers
-                    .keys()
-                    .filter(|id| **id != self.id())
-                    .map(u64::to_string)
-                    .collect();
-                self.0.target.lock().unwrap().expire(&peers)
-            }) {
+            if let Err(e) = self.0.target.lock().unwrap().expire() {
                 tracing::error!(%e,"expire failed")
             }
             sleep(Duration::from_millis(350)).await;
@@ -553,47 +561,29 @@ impl Node {
     fn record_holders(&self, r: &Record) -> Vec<u64> {
         self.placement(&r.addr, &r.aliases)
     }
-    fn replicates_eventually(&self, addr: &str) -> bool {
-        addr.split_once('\0').is_some_and(|(table, _)| {
-            matches!(
-                self.0.cfg.table(table),
-                crate::Table::Roaming {
-                    parity: Some(crate::Parity {
-                        eventually_all: true,
-                        ..
-                    }),
-                }
-            )
-        })
-    }
-    async fn replicate_eventually(&self) {
-        loop {
-            sleep(Duration::from_secs(1)).await;
-            for peer in self.live().into_iter().filter(|p| *p != self.id()) {
-                if let Err(e) = self.replicate_batch(peer).await {
-                    tracing::debug!(%e,peer,"eventual replication pending");
-                }
-            }
-        }
-    }
-    async fn replicate_batch(&self, peer: u64) -> Result<()> {
-        let batch = self.0.target.lock().unwrap().pending(peer)?;
-        for (slot, r) in batch {
-            let holders = self.record_holders(&r);
-            if r.deleted.is_some() || !holders.contains(&peer) {
-                // Finish any interrupted holder write before replicating the row in the background.
-                if r.deleted.is_none() {
-                    self.replicate(&holders, &r).await?;
-                }
-                self.0.links.get(peer)?.call::<_, ()>("merge", &r).await?;
-            }
-            self.0
-                .target
-                .lock()
-                .unwrap()
-                .acknowledge(slot, peer, r.deleted)?;
-        }
+    fn first_copy(&self, record: &Record) -> Result<()> {
+        self.0.target.lock().unwrap().merge(record, true)?;
+        self.0.parity_work.notify_one();
         Ok(())
+    }
+    async fn apply_parity(&self) {
+        loop {
+            tokio::select! {
+                _ = self.0.parity_work.notified() => (),
+                _ = sleep(Duration::from_secs(1)) => (),
+            }
+            let pending = self.0.target.lock().unwrap().pending();
+            if let Ok(records) = pending {
+                for r in records {
+                    let dest = self.record_holders(&r);
+                    if self.copy_to(&dest, &r).await.is_ok()
+                        && self.check_placement(&dest, &r).is_ok()
+                    {
+                        let _ = self.0.target.lock().unwrap().finish_parity(&r);
+                    }
+                }
+            }
+        }
     }
     async fn repair(&self) -> Result<()> {
         let records = self.0.target.lock().unwrap().scan(None, true, -1)?;
@@ -604,10 +594,7 @@ impl Node {
                 failure = Some(e);
                 continue;
             }
-            if !self.replicates_eventually(&r.addr)
-                && !dest.contains(&self.id())
-                && self.record_holders(&r) == dest
-            {
+            if !dest.contains(&self.id()) && self.record_holders(&r) == dest {
                 self.0.target.lock().unwrap().discard(&r)?;
             }
         }
@@ -615,6 +602,9 @@ impl Node {
     }
     async fn replicate(&self, dest: &[u64], r: &Record) -> Result<()> {
         self.check_placement(dest, r)?;
+        self.copy_to(dest, r).await
+    }
+    async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<()> {
         for result in join_all(dest.iter().map(|id| async move {
             if *id == self.id() {
                 self.merge(r)
@@ -630,7 +620,7 @@ impl Node {
     }
     fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
-            Some(crate::Table::Roaming { parity }) => {
+            Some(crate::Table::Stray { parity }) => {
                 let peers = store_peers(&self.0.links)?;
                 if let Some(rule) = parity {
                     let zones: BTreeSet<_> = peers
@@ -664,12 +654,11 @@ impl Node {
     fn insert_copy(&self, r: &Record) -> Result<bool> {
         let mut target = self.0.target.lock().unwrap();
         let new = target.find_addr(&r.row.id)?.is_none();
-        target.merge(r, self.replicates_eventually(&r.addr))?;
+        target.merge(r, false)?;
         Ok(new)
     }
     fn merge(&self, r: &Record) -> Result<()> {
-        let eventually = self.replicates_eventually(&r.addr);
-        self.0.target.lock().unwrap().merge(r, eventually)
+        self.0.target.lock().unwrap().merge(r, false)
     }
     pub async fn put(&self, addr: &str, row: Row) -> Result<()> {
         self.put_record(&Record {
@@ -681,16 +670,51 @@ impl Node {
         .await
     }
     pub async fn rows(&self, addr: &str) -> Result<Vec<Row>> {
-        let replies = join_all(store_peers(&self.0.links)?.into_iter().map(|p| p.id).map(
-            |id| async move {
-                self.0
-                    .links
-                    .get(id)?
-                    .call::<_, Vec<(Row, Option<i64>)>>("rows", &addr)
-                    .await
-            },
-        ))
-        .await;
+        let peers = store_peers(&self.0.links)?;
+        let mut preferred = Vec::new();
+        if let Some((table, key)) = addr.split_once('\0')
+            && let crate::Table::Stray { parity: Some(rule) } = self.0.cfg.table(table)
+            && let Some(entries) = &rule.preferred_nodes
+        {
+            // Only a unique-id lookup can finish early. An address or alias can
+            // match additional rows still waiting for parity on another holder.
+            let fixed = entries
+                .iter()
+                .all(|entry| peers.iter().any(|p| &p.name == entry));
+            if fixed && !entries.iter().any(|entry| entry == key) {
+                preferred.extend(
+                    peers
+                        .iter()
+                        .filter(|p| entries.contains(&p.name))
+                        .map(|p| p.id),
+                );
+            } else if entries.as_slice() == ["id"] {
+                preferred.extend(peers.iter().filter(|p| p.name == key).map(|p| p.id));
+            }
+        }
+        let query = |id| async move {
+            self.0
+                .links
+                .get(id)?
+                .call::<_, Vec<(Row, Option<i64>)>>("rows", &addr)
+                .await
+        };
+        let mut replies = join_all(preferred.iter().copied().map(query)).await;
+        if replies.is_empty()
+            || !replies
+                .iter()
+                .all(|r| r.as_ref().is_ok_and(|rows| !rows.is_empty()))
+        {
+            replies.extend(
+                join_all(
+                    peers
+                        .iter()
+                        .filter(|p| !preferred.contains(&p.id))
+                        .map(|p| query(p.id)),
+                )
+                .await,
+            );
+        }
         let mut rows = BTreeMap::new();
         let mut reachable = false;
         for reply in replies.into_iter().flatten() {
@@ -890,7 +914,7 @@ fn migrate_database(dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
 
 fn attached(dir: &Path) -> Result<Connection> {
     let mut c = Connection::open_in_memory().map_err(err)?;
-    for name in ["synchronized", "roaming", "local"] {
+    for name in ["synchronized", "stray", "local"] {
         let path = dir.join(format!("{name}.db"));
         c.execute(
             &format!("ATTACH DATABASE ? AS \"{name}\""),
@@ -1071,6 +1095,7 @@ impl Node {
                 }
                 reply!(self.write(cmd).await?)
             }
+            "first_copy" => reply!(self.first_copy(&arg!())?),
             "insert_copy" => reply!(self.insert_copy(&arg!())?),
             "remove" => reply!(
                 self.remove_member(serde_json::from_slice::<&str>(&p.data).map_err(err)?)

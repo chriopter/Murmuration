@@ -2,7 +2,7 @@
 
 **Distributed SQLite for a small mesh of servers, with its own sync service, files included**
 
-Every server runs a node. The nodes mesh through a built-in sync service and share one database; each table says how its rows spread. Reads stay local and plain SQL.
+Every server runs a node. The nodes mesh through a built-in sync service and share one database; each table says how its rows spread. Reads are plain SQL; a stray read also asks the nodes that hold the row.
 
 > **Example: a messenger with three hubs, in Europe, the US and Asia.**
 >
@@ -114,5 +114,6 @@ One file per node; only `[node]` differs. Full example: [murmuration.example.tom
 - **Synced writes:** all pass through one leader, as fast as a single server, not faster.
 - **Stray rows are never changed:** a row that changes belongs in a synced table.
 - **Stray parity follows the write:** if a node dies in the moment before its new rows are copied, those rows are lost. Use synced where that is not acceptable.
+- **Placement is the app's call:** Murmuration places rows where the app says; moving them when users move is up to the app. Reads still find rows anywhere.
 
 </details>

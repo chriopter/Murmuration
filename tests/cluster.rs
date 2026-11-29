@@ -93,17 +93,17 @@ async fn parity_all_stores_immutable_rows_on_every_member() {
     let c = Cluster::configured(
         3,
         r#"[tables.notice]
-type = "roaming"
+type = "stray"
 [tables.zoned]
-type = "roaming"
+type = "stray"
 [tables.zoned.parity]
 min_zones = 2
 [tables.two]
-type = "roaming"
+type = "stray"
 [tables.two.parity]
 min_nodes = 2
 [tables.unplaceable]
-type = "roaming"
+type = "stray"
 [tables.unplaceable.parity]
 min_zones = 3"#,
     )
@@ -113,27 +113,27 @@ min_zones = 3"#,
     assert_eq!(zoned.len(), 2);
     assert!(zoned.contains(&c.nodes[2].id()));
     assert_eq!(n.holders("two\0id").len(), 2);
-    n.put_roaming("notice", row(0)).await.unwrap();
+    n.put_stray("notice", row(0)).await.unwrap();
     let mut changed = row(0);
     changed.value.push('!');
-    assert!(n.put_roaming("notice", changed).await.is_err());
-    for node in &c.nodes {
-        assert_eq!(
+    assert!(n.put_stray("notice", changed).await.is_err());
+    eventually(|| {
+        c.nodes.iter().all(|node| {
             count(
                 node,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL"
-            ),
-            1
-        );
-    }
+                "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
+            ) == 1
+        })
+    })
+    .await;
     assert_eq!(
-        n.roaming_rows("notice", &row(0).id).await.unwrap(),
+        n.stray_rows("notice", &row(0).id).await.unwrap(),
         vec![row(0)]
     );
     let id = row(0).id;
     let (a, b) = tokio::join!(
-        n.delete_roaming_returning("notice", &id),
-        c.nodes[1].delete_roaming_returning("notice", &id)
+        n.delete_stray_returning("notice", &id),
+        c.nodes[1].delete_stray_returning("notice", &id)
     );
     assert_eq!(
         [a.unwrap(), b.unwrap()]
@@ -143,36 +143,36 @@ min_zones = 3"#,
         vec![row(0)]
     );
 
-    n.put_roaming("notice", row(1)).await.unwrap();
-    n.delete_roaming("notice", &row(1).id).await.unwrap();
+    n.put_stray("notice", row(1)).await.unwrap();
+    n.delete_stray("notice", &row(1).id).await.unwrap();
     for holder in &c.nodes {
         assert_eq!(
             count(
                 holder,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL"
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL"
             ),
             2
         );
     }
-    n.put_roaming("zoned", row(2)).await.unwrap();
-    let zoned_copies: Vec<_> = c
-        .nodes
-        .iter()
-        .map(|node| {
-            count(
-                node,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
-            )
-        })
-        .collect();
-    assert_eq!(zoned_copies[2], 1);
-    assert_eq!(zoned_copies.iter().sum::<usize>(), 2);
-    assert!(
-        n.put_roaming("unplaceable", row(3))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("zones")
+    n.put_stray("zoned", row(2)).await.unwrap();
+    eventually(|| {
+        let zoned_copies: Vec<_> = c
+            .nodes
+            .iter()
+            .map(|node| {
+                count(
+                    node,
+                    "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
+                )
+            })
+            .collect();
+        zoned_copies[2] == 1 && zoned_copies.iter().sum::<usize>() == 2
+    })
+    .await;
+    n.put_stray("unplaceable", row(3)).await.unwrap();
+    assert_eq!(
+        n.stray_rows("unplaceable", &row(3).id).await.unwrap(),
+        [row(3)]
     );
     c.finish().await;
 }
@@ -204,11 +204,11 @@ async fn three_node_storage_and_repair() {
             .all(|(_, node)| {
                 count(
                     node,
-                    "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+                    "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
                 ) == 11
                     && count(
                         node,
-                        "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL",
+                        "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
                     ) == 1
             })
     })
@@ -217,7 +217,7 @@ async fn three_node_storage_and_repair() {
     c.nodes[dead] = Node::start(c.cfg[dead].clone()).await.unwrap();
     eventually(|| {
         c.nodes.iter().all(|node| {
-            count(node, "SELECT count(*) FROM roaming.records")
+            count(node, "SELECT count(*) FROM stray.records")
                 == if node.holders(addr).contains(&node.id()) {
                     12
                 } else {
@@ -308,7 +308,7 @@ async fn local_sql_and_tombstone_expiry() {
     assert_eq!(
         count(
             &c.nodes[0],
-            "SELECT count(*) FROM pragma_database_list WHERE name IN ('synchronized','roaming','local')"
+            "SELECT count(*) FROM pragma_database_list WHERE name IN ('synchronized','stray','local')"
         ),
         3
     );
@@ -319,7 +319,7 @@ async fn local_sql_and_tombstone_expiry() {
         n.connection()
             .unwrap()
             .execute(
-                "UPDATE roaming.records SET deleted=1 WHERE deleted IS NOT NULL",
+                "UPDATE stray.records SET deleted=1 WHERE deleted IS NOT NULL",
                 [],
             )
             .unwrap();
@@ -327,7 +327,7 @@ async fn local_sql_and_tombstone_expiry() {
     eventually(|| {
         c.nodes
             .iter()
-            .all(|n| count(n, "SELECT count(*) FROM roaming.records") == 0)
+            .all(|n| count(n, "SELECT count(*) FROM stray.records") == 0)
     })
     .await;
     drop(db);
@@ -387,30 +387,31 @@ async fn token_replay_and_revocation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secondary_deletes_returning_without_a_raft_majority() {
-    let c = Cluster::configured(3,"[tables.prekey]\ntype='roaming'\n[tables.prekey.parity]\npreferred_nodes=['owner_node']\nmin_nodes=2").await;
+    let c = Cluster::configured(3,"[tables.prekey]\ntype='stray'\n[tables.prekey.parity]\npreferred_nodes=['owner_node']\nmin_nodes=2").await;
     let n = &c.nodes;
     let r = Row {
         id: "k1".into(),
         value: r#"{"owner_node":"peer-0"}"#.into(),
         blob: None,
     };
-    n[0].put_roaming("prekey", r.clone()).await.unwrap();
+    n[0].put_stray("prekey", r.clone()).await.unwrap();
     let secondary = n[0].holders("prekey\0peer-0")[1];
     let holder = n.iter().find(|p| p.id() == secondary).unwrap();
+    eventually(|| count(holder, "SELECT count(*) FROM stray.records") == 1).await;
     for node in n.iter().filter(|p| p.id() != secondary) {
         node.stop().await.unwrap();
     }
     eventually(|| holder.live_members() == [secondary]).await;
     assert_eq!(
         holder
-            .delete_roaming_returning("prekey", "peer-0")
+            .delete_stray_returning("prekey", "peer-0")
             .await
             .unwrap(),
         Some(r)
     );
     assert!(
         holder
-            .delete_roaming_returning("prekey", "peer-0")
+            .delete_stray_returning("prekey", "peer-0")
             .await
             .unwrap()
             .is_none()
@@ -422,26 +423,26 @@ async fn secondary_deletes_returning_without_a_raft_majority() {
 async fn list_home_stores_at_both_homes_with_parity() {
     let c = Cluster::configured(
         3,
-        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['sender','recipient']",
+        "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['sender','recipient']",
     )
     .await;
     let n = &c.nodes[0];
     let recipient = "peer-2";
     let mut r = row(0);
     r.value = serde_json::json!({"sender":"peer-1","recipient":recipient}).to_string();
-    n.put_roaming("mail", r.clone()).await.unwrap();
-    for (i, node) in c.nodes.iter().enumerate() {
-        assert_eq!(
-            count(node, "SELECT count(*) FROM roaming.records"),
-            usize::from(i != 0)
-        );
-    }
+    n.put_stray("mail", r.clone()).await.unwrap();
+    eventually(|| {
+        c.nodes.iter().enumerate().all(|(i, node)| {
+            count(node, "SELECT count(*) FROM stray.records") == usize::from(i != 0)
+        })
+    })
+    .await;
     for key in ["peer-1", recipient] {
-        assert_eq!(n.roaming_rows("mail", key).await.unwrap(), [r.clone()]);
+        assert_eq!(n.stray_rows("mail", key).await.unwrap(), [r.clone()]);
     }
     let (sender_take, recipient_take) = tokio::join!(
-        n.delete_roaming_returning("mail", "peer-1"),
-        n.delete_roaming_returning("mail", recipient)
+        n.delete_stray_returning("mail", "peer-1"),
+        n.delete_stray_returning("mail", recipient)
     );
     let claimed: Vec<_> = [sender_take.unwrap(), recipient_take.unwrap()]
         .into_iter()
@@ -452,21 +453,21 @@ async fn list_home_stores_at_both_homes_with_parity() {
         assert_eq!(
             count(
                 node,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL"
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL"
             ),
             usize::from(i != 0)
         );
     }
     let mut same = row(1);
     same.value = r#"{"sender":"peer-1","recipient":"peer-1"}"#.into();
-    n.put_roaming("mail", same).await.unwrap();
+    n.put_stray("mail", same).await.unwrap();
     let copies: Vec<_> = c
         .nodes
         .iter()
         .map(|node| {
             count(
                 node,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+                "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
             )
         })
         .collect();
@@ -479,28 +480,25 @@ async fn list_home_stores_at_both_homes_with_parity() {
 async fn preferred_nodes_resolves_mixed_entries_and_rejects_ambiguous_columns() {
     let c = Cluster::configured(
         3,
-        "[tables.mixed]\ntype='roaming'\n[tables.mixed.parity]\npreferred_nodes=['peer-1','recipient']",
+        "[tables.mixed]\ntype='stray'\n[tables.mixed.parity]\npreferred_nodes=['peer-1','recipient']",
     )
     .await;
     let mut r = row(0);
     r.value = r#"{"recipient":"peer-2","peer-1":"peer-0"}"#.into();
-    let error = c.nodes[0]
-        .put_roaming("mixed", r.clone())
-        .await
-        .unwrap_err();
+    let error = c.nodes[0].put_stray("mixed", r.clone()).await.unwrap_err();
     assert!(
         error
             .to_string()
             .contains("ambiguous preferred_nodes entry peer-1")
     );
     r.value = r#"{"recipient":"peer-2"}"#.into();
-    c.nodes[0].put_roaming("mixed", r).await.unwrap();
-    for (i, node) in c.nodes.iter().enumerate() {
-        assert_eq!(
-            count(node, "SELECT count(*) FROM roaming.records"),
-            usize::from(i != 0)
-        );
-    }
+    c.nodes[0].put_stray("mixed", r).await.unwrap();
+    eventually(|| {
+        c.nodes.iter().enumerate().all(|(i, node)| {
+            count(node, "SELECT count(*) FROM stray.records") == usize::from(i != 0)
+        })
+    })
+    .await;
     c.finish().await;
 }
 
@@ -508,32 +506,29 @@ async fn preferred_nodes_resolves_mixed_entries_and_rejects_ambiguous_columns() 
 async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
     let c = Cluster::configured(
         3,
-        "[tables.broadcast]\ntype='roaming'\n[tables.broadcast.parity]\neventually_all=true",
+        "[tables.broadcast]\ntype='stray'\n[tables.broadcast.parity]\nshare=1.0",
     )
     .await;
     let n = &c.nodes[0];
     let r = row(0);
-    assert_eq!(n.holders("broadcast\0row-000").len(), 1);
-    n.put_roaming("broadcast", r.clone()).await.unwrap();
-    assert_eq!(
-        n.roaming_rows("broadcast", &r.id).await.unwrap(),
-        [r.clone()]
-    );
+    assert_eq!(n.holders("broadcast\0row-000").len(), 3);
+    n.put_stray("broadcast", r.clone()).await.unwrap();
+    assert_eq!(n.stray_rows("broadcast", &r.id).await.unwrap(), [r.clone()]);
     eventually(|| {
         c.nodes.iter().all(|p| {
             count(
                 p,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NULL",
+                "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
             ) == 1
         })
     })
     .await;
-    n.delete_roaming("broadcast", &r.id).await.unwrap();
+    n.delete_stray("broadcast", &r.id).await.unwrap();
     eventually(|| {
         c.nodes.iter().all(|p| {
             count(
                 p,
-                "SELECT count(*) FROM roaming.records WHERE deleted IS NOT NULL",
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
             ) == 1
         })
     })
@@ -545,24 +540,25 @@ async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
 async fn percentage_parity_refills_a_lost_spare() {
     let c = Cluster::configured(
         5,
-        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['hub']\nshare=0.6",
+        "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['hub']\nshare=0.6",
     )
     .await;
     let mut r = row(0);
     r.value = r#"{"hub":"peer-1"}"#.into();
-    c.nodes[4].put_roaming("mail", r.clone()).await.unwrap();
+    c.nodes[4].put_stray("mail", r.clone()).await.unwrap();
     let copies = || {
         c.nodes
             .iter()
-            .map(|node| count(node, "SELECT count(*) FROM roaming.records") == 1)
+            .map(|node| count(node, "SELECT count(*) FROM stray.records") == 1)
             .collect::<Vec<_>>()
     };
+    eventually(|| copies().into_iter().filter(|p| *p).count() == 3).await;
     let initial = copies();
     assert!(initial[1]);
     assert_eq!(initial.iter().filter(|&&present| present).count(), 3);
     let reader = initial.iter().position(|present| !*present).unwrap();
     assert_eq!(
-        c.nodes[reader].roaming_rows("mail", &r.id).await.unwrap(),
+        c.nodes[reader].stray_rows("mail", &r.id).await.unwrap(),
         [r.clone()]
     );
     let spare = (0..5).find(|&i| i != 1 && initial[i]).unwrap();
@@ -579,20 +575,17 @@ async fn percentage_parity_refills_a_lost_spare() {
 async fn repair_returns_a_row_to_its_restarted_home() {
     let mut c = Cluster::configured(
         3,
-        "[tables.mail]\ntype='roaming'\n[tables.mail.parity]\npreferred_nodes=['hub']\nmin_nodes=2",
+        "[tables.mail]\ntype='stray'\n[tables.mail.parity]\npreferred_nodes=['hub']\nmin_nodes=2",
     )
     .await;
     c.nodes[2].stop().await.unwrap();
     eventually(|| c.nodes[..2].iter().all(|n| n.live_members().len() == 2)).await;
     let mut r = row(0);
     r.value = r#"{"hub":"peer-2"}"#.into();
-    c.nodes[0].put_roaming("mail", r.clone()).await.unwrap();
-    let sql = "SELECT count(*) FROM roaming.records";
-    assert!(c.nodes[..2].iter().all(|n| count(n, sql) == 1));
-    assert_eq!(
-        c.nodes[1].roaming_rows("mail", "peer-2").await.unwrap(),
-        [r]
-    );
+    c.nodes[0].put_stray("mail", r.clone()).await.unwrap();
+    let sql = "SELECT count(*) FROM stray.records";
+    eventually(|| c.nodes[..2].iter().all(|n| count(n, sql) == 1)).await;
+    assert_eq!(c.nodes[1].stray_rows("mail", "peer-2").await.unwrap(), [r]);
     // A restart must also find the holders when only the seed address is current.
     c.cfg[2].cluster.seeds = vec![c.cfg[0].node.listen.to_string()];
     {
@@ -647,50 +640,34 @@ async fn repair_returns_a_row_to_its_restarted_home() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_roaming_insert_leaves_no_visible_copies() {
-    let c = Cluster::configured(
+async fn stray_write_and_mesh_read_precede_parity() {
+    let mut c = Cluster::configured(
         3,
-        "[tables.triplicate]\ntype='roaming'\n[tables.triplicate.parity]\nmin_nodes=3",
+        "[tables.triplicate]\ntype='stray'\n[tables.triplicate.parity]\nmin_nodes=3",
     )
     .await;
-    let writer = &c.nodes[0];
-    let r = row(9);
-    // Force the last holder's SQLite insert to fail after the preceding holders acknowledge.
-    let dest = writer.holders("triplicate\0row-009");
-    let last = c
-        .nodes
-        .iter()
-        .find(|n| Some(&n.id()) == dest.last())
-        .unwrap();
-    last.connection().unwrap().execute_batch("CREATE TRIGGER roaming.reject_insert BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'injected failure'); END").unwrap();
-    assert!(writer.put_roaming("triplicate", r).await.is_err());
-    assert!(c.nodes.iter().all(|n| count(
-        n,
-        "SELECT count(*) FROM roaming.records WHERE deleted IS NULL"
-    ) == 0));
-    last.connection()
-        .unwrap()
-        .execute_batch("DROP TRIGGER roaming.reject_insert")
-        .unwrap();
     c.nodes[2].stop().await.unwrap();
-    assert!(
-        writer
-            .put_roaming("triplicate", row(10))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("not enough holders")
-    );
-    assert!(c.nodes[..2].iter().all(|n| count(
-        n,
-        "SELECT count(*) FROM roaming.records WHERE id = 'triplicate'||char(0)||'row-010'"
-    ) == 0));
+    let reader = &c.nodes[1];
+    reader.connection().unwrap().execute_batch("CREATE TRIGGER stray.reject_insert BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'parity blocked'); END").unwrap();
+    let r = row(9);
+    c.nodes[0].put_stray("triplicate", r.clone()).await.unwrap();
+    let sql = "SELECT count(*) FROM stray.records";
+    assert_eq!(count(&c.nodes[0], sql), 1);
+    assert_eq!(count(reader, sql), 0);
+    assert_eq!(reader.stray_rows("triplicate", &r.id).await.unwrap(), [r]);
+    reader
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER stray.reject_insert")
+        .unwrap();
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| c.nodes.iter().all(|node| count(node, sql) == 1)).await;
     c.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn roaming_read_combines_home_and_other_holders() {
-    let c = Cluster::configured(3, "[tables.inbox]\ntype='roaming'").await;
+async fn stray_read_combines_home_and_other_holders() {
+    let c = Cluster::configured(3, "[tables.inbox]\ntype='stray'").await;
     let addr = "inbox\0peer-0";
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -707,13 +684,13 @@ async fn roaming_read_combines_home_and_other_holders() {
         let db = c.nodes[index].connection().unwrap();
         for (id, deleted) in entries {
             db.execute(
-                "INSERT INTO roaming.records(id,addr,value,blob,deleted) VALUES(?,?,'msg',0,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted WHERE excluded.deleted IS NOT NULL",
+                "INSERT INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'msg',0,?) ON CONFLICT(id) DO UPDATE SET deleted=excluded.deleted WHERE excluded.deleted IS NOT NULL",
                 rusqlite::params![format!("inbox\0{id}"), addr, deleted],
             )
             .unwrap();
         }
     }
-    let rows = c.nodes[1].roaming_rows("inbox", "peer-0").await.unwrap();
+    let rows = c.nodes[1].stray_rows("inbox", "peer-0").await.unwrap();
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         ["b", "c"]

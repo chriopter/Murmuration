@@ -13,23 +13,22 @@ seeds  = ["fsn-1.example.net:7400", "hel-1.example.net:7400"]
 type = "synced"                   # through the leader, on every node
 
 [tables.message]
-type = "roaming"                  # straight to a few nodes, no leader
+type = "stray"                  # first durable copy acknowledges the write
 
 [tables.message.parity]
 min_nodes       = 3                          # at least 3 copies
 min_zones       = 2                          # in at least 2 zones
 share           = 0.3                        # or 30% of all nodes, the larger wins
 preferred_nodes = ["from_node", "to_node"]   # columns holding node names
-eventually_all  = true                       # later every node, not counted
 
 [tables.attachment]
-type = "roaming"
+type = "stray"
 
 [tables.attachment.parity]
 preferred_nodes = ["fsn-1", "hel-1"]         # exactly these two
 
 [tables.announcement]
-type = "roaming"                  # no parity block: every node
+type = "stray"                  # no parity block: every node
 
 [tables.stat]
 type = "local"                    # this node only; the default

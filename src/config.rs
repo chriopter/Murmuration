@@ -34,8 +34,6 @@ pub struct Parity {
     pub min_zones: Option<std::num::NonZeroUsize>,
     pub share: Option<f64>,
     pub preferred_nodes: Option<Vec<String>>,
-    #[serde(default)]
-    pub eventually_all: bool,
 }
 impl Parity {
     pub fn required_copies(&self, members: usize, preferences: usize) -> usize {
@@ -48,7 +46,7 @@ impl Parity {
 pub enum Table {
     Local {},
     Synced {},
-    Roaming { parity: Option<Parity> },
+    Stray { parity: Option<Parity> },
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +62,19 @@ impl Config {
         if let Some(tables) = doc.get("tables").and_then(toml::Value::as_table) {
             for (name, rule) in tables {
                 let kind = rule.get("type").and_then(toml::Value::as_str);
+                if kind == Some("roaming") {
+                    return Err(err("type 'roaming' was renamed to 'stray'"));
+                }
+                if rule.get("eventually_all").is_some()
+                    || rule
+                        .get("parity")
+                        .and_then(|p| p.get("eventually_all"))
+                        .is_some()
+                {
+                    return Err(err(
+                        "replace eventually_all with share = 1.0 in the parity rule",
+                    ));
+                }
                 if kind == Some("synchronized") {
                     return Err(err("type 'synchronized' was renamed to 'synced'"));
                 }
@@ -72,8 +83,8 @@ impl Config {
                 }
                 for (old, new) in [
                     ("store_on", "preferred_nodes"),
-                    ("eventually", "eventually_all"),
-                    ("spread", "eventually_all"),
+                    ("eventually", "share = 1.0"),
+                    ("spread", "share = 1.0"),
                     ("home", "preferred_nodes"),
                     ("key", "preferred_nodes"),
                     ("holders", "preferred_nodes"),
@@ -118,7 +129,7 @@ impl Config {
             if name.trim().is_empty() {
                 return Err(err("empty table name"));
             }
-            if let Table::Roaming { parity: Some(p) } = rule {
+            if let Table::Stray { parity: Some(p) } = rule {
                 if p.share.is_some_and(|s| !(s > 0.0 && s <= 1.0)) {
                     return Err(err("share must be greater than zero and at most one"));
                 }
@@ -137,7 +148,7 @@ impl Config {
 fn loads_example() {
     let c = Config::from_toml(include_str!("../murmuration.example.toml")).unwrap();
     assert_eq!(c.node.zone, "eu");
-    let Table::Roaming { parity: Some(p) } = c.table("message") else {
+    let Table::Stray { parity: Some(p) } = c.table("message") else {
         panic!()
     };
     assert_eq!(p.required_copies(10, 2), 3);
@@ -153,16 +164,21 @@ fn share_alone_rounds_up_on_ten_members() {
 fn rejects_old_configuration_with_migration_hints() {
     let example = include_str!("../murmuration.example.toml");
     for (rule, hint) in [
+        ("type='roaming'", "stray"),
+        (
+            "type='stray'\n[tables.old.parity]\neventually_all=true",
+            "share = 1.0",
+        ),
         ("type='synchronized'", "synced"),
         ("type='synced'\n[tables.old.parity]", "not supported yet"),
-        ("type='roaming'\nparity='all'", "min_nodes"),
-        ("type='roaming'\nstore_on='id'", "preferred_nodes"),
-        ("type='roaming'\neventually='all'", "eventually_all"),
-        ("type='roaming'\nspread='all'", "eventually_all"),
-        ("type='roaming'\nhome='id'", "preferred_nodes"),
-        ("type='roaming'\nkey='id'", "preferred_nodes"),
-        ("type='roaming'\nholders=['id']", "preferred_nodes"),
-        ("type='roaming'\ncopies=2", "min_nodes"),
+        ("type='stray'\nparity='all'", "min_nodes"),
+        ("type='stray'\nstore_on='id'", "preferred_nodes"),
+        ("type='stray'\neventually='all'", "share = 1.0"),
+        ("type='stray'\nspread='all'", "share = 1.0"),
+        ("type='stray'\nhome='id'", "preferred_nodes"),
+        ("type='stray'\nkey='id'", "preferred_nodes"),
+        ("type='stray'\nholders=['id']", "preferred_nodes"),
+        ("type='stray'\ncopies=2", "min_nodes"),
     ] {
         let error = Config::from_toml(&format!("{example}\n[tables.old]\n{rule}")).unwrap_err();
         assert!(error.to_string().contains(hint), "{error}");
@@ -185,7 +201,7 @@ fn rejects_invalid_parity() {
     ] {
         assert!(
             Config::from_toml(&format!(
-                "{example}\n[tables.invalid]\ntype='roaming'\n[tables.invalid.parity]\n{field}"
+                "{example}\n[tables.invalid]\ntype='stray'\n[tables.invalid.parity]\n{field}"
             ))
             .is_err(),
             "{field}"

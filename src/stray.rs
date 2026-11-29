@@ -46,13 +46,13 @@ pub(crate) struct Target {
 }
 impl Target {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        let db = Connection::open(dir.join("roaming.db")).map_err(err)?;
+        let db = Connection::open(dir.join("stray.db")).map_err(err)?;
         db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER);CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS delivered(slot INTEGER REFERENCES spread(slot) ON DELETE CASCADE,peer TEXT,PRIMARY KEY(slot,peer));").map_err(err)?;
+            DROP TABLE IF EXISTS delivered;").map_err(err)?;
         let dir = dir.join("blobs");
         fs::create_dir_all(&dir)?;
         // A crash between a SQLite commit and unlink can leave an unreferenced file.
@@ -123,17 +123,17 @@ impl Target {
             deleted: r.get(5).map_err(err)?,
         })
     }
-    pub fn pending(&self, peer: u64) -> Result<Vec<(i64, Record)>> {
-        let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted FROM spread JOIN records USING(slot) WHERE NOT EXISTS (SELECT 1 FROM delivered d WHERE d.slot=spread.slot AND peer=?) ORDER BY slot LIMIT 16").map_err(err)?;
-        let mut rows = q.query([peer.to_string()]).map_err(err)?;
+    pub fn pending(&self) -> Result<Vec<Record>> {
+        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted FROM spread JOIN records USING(slot) ORDER BY slot").map_err(err)?;
+        let mut rows = q.query([]).map_err(err)?;
         let mut out = Vec::new();
-        while let Some(r) = rows.next().map_err(err)? {
-            out.push((r.get(0).map_err(err)?, self.record(r)?));
+        while let Some(row) = rows.next().map_err(err)? {
+            out.push(self.record(row)?);
         }
         Ok(out)
     }
-    pub fn acknowledge(&self, slot: i64, peer: u64, deleted: Option<i64>) -> Result<()> {
-        self.db.execute("INSERT OR IGNORE INTO delivered SELECT slot,? FROM spread JOIN records USING(slot) WHERE slot=? AND deleted IS ?",params![peer.to_string(),slot,deleted]).map_err(err)?;
+    pub fn finish_parity(&self, r: &Record) -> Result<()> {
+        self.db.execute("DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE id=? AND deleted IS ?)", params![r.row.id, r.deleted]).map_err(err)?;
         Ok(())
     }
     pub fn candidate(&self, addr: &str) -> Result<Option<(String, String)>> {
@@ -159,15 +159,13 @@ impl Target {
             params![now(), slot],
         )
         .map_err(err)?;
-        tx.execute("DELETE FROM delivered WHERE slot=?", [slot])
-            .map_err(err)?;
         tx.commit().map_err(err)?;
         if has_blob {
             fs::remove_file(path)?;
         }
         Ok(Some(Row { id, value, blob }))
     }
-    pub fn merge(&mut self, r: &Record, eventually: bool) -> Result<()> {
+    pub fn merge(&mut self, r: &Record, queue_parity: bool) -> Result<()> {
         let existing = self.find_addr(&r.row.id)?;
         if existing
             .as_ref()
@@ -198,10 +196,6 @@ impl Target {
                 return Err(err("row ID belongs to another address"));
             }
             if let Some(at) = r.deleted {
-                if deleted.is_none_or(|old| at > old) {
-                    tx.execute("DELETE FROM delivered WHERE slot=?", [slot])
-                        .map_err(err)?;
-                }
                 tx.execute("UPDATE records SET value='',blob=0,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
                 if blob {
                     unlink = Some(slot)
@@ -240,7 +234,7 @@ impl Target {
                 fs::File::open(&self.dir)?.sync_all()?;
             }
         }
-        if eventually {
+        if queue_parity {
             tx.execute(
                 "INSERT OR IGNORE INTO spread SELECT slot FROM records WHERE id=?",
                 [&r.row.id],
@@ -270,18 +264,11 @@ impl Target {
         }
         Ok(())
     }
-    pub fn expire(&mut self, peers: &[String]) -> Result<()> {
+    pub fn expire(&mut self) -> Result<()> {
         self.db
             .execute(
-                "DELETE FROM records WHERE deleted < ?1 AND
-                    (slot NOT IN (SELECT slot FROM spread) OR NOT EXISTS (
-                        SELECT value FROM json_each(?2)
-                        EXCEPT SELECT peer FROM delivered WHERE delivered.slot=records.slot
-                    ))",
-                params![
-                    now().saturating_sub(24 * 60 * 60),
-                    serde_json::to_string(peers).map_err(err)?
-                ],
+                "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)",
+                [now().saturating_sub(24 * 60 * 60)],
             )
             .map_err(err)?;
         Ok(())
