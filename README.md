@@ -37,6 +37,20 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 ## Examples
 
 <table>
+<tr><td>👤&nbsp;<b>User creation</b></td><td>Names must be unique, so the write goes through the leader; it answers at once if a name is taken.</td><td><pre>[tables.account]
+type = &quot;synchronized&quot;</pre></td></tr>
+<tr><td>✉️&nbsp;<b>Message delivery</b></td><td>Goes at once to the nodes where sender and recipient live, later to all. The recipient reads, confirms, then deletes it.</td><td><pre>[tables.message]
+type   = &quot;roaming&quot;
+key    = [&quot;sender&quot;, &quot;recipient&quot;]
+parity = 1
+spread = &quot;all&quot;</pre></td></tr>
+<tr><td>📎&nbsp;<b>Attachments</b></td><td>Follow their row. Large files stay on the recipient's two nodes and never spread, to save space.</td><td><pre>[tables.attachment]
+type   = &quot;roaming&quot;
+key    = &quot;recipient&quot;
+parity = 1</pre></td></tr>
+<tr><td>🔑&nbsp;<b>One-time keys</b></td><td>Live on their owner's nodes; <code>DELETE … RETURNING</code> gives each key to exactly one caller.</td><td><pre>[tables.prekey]
+type = &quot;roaming&quot;
+key  = &quot;device&quot;</pre></td></tr>
 </table>
 
 ## Configuration
