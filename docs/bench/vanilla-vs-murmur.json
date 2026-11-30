@@ -1,0 +1,54 @@
+{
+  "body_bytes": 1024,
+  "measurements": [
+    {
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain single",
+      "ops_per_s": 55297.494580683524,
+      "p50_us": 12.991,
+      "p99_us": 32.51,
+      "wal_bytes_per_row": 11384.32421875
+    },
+    {
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain batch 256",
+      "ops_per_s": 334343.71088541823,
+      "p50_us": 834.968,
+      "p99_us": 947.125,
+      "wal_bytes_per_row": 1531.923828125
+    },
+    {
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain get",
+      "ops_per_s": 799546.3511425647,
+      "p50_us": 0.837,
+      "p99_us": 2.992,
+      "wal_bytes_per_row": 0.0
+    },
+    {
+      "murmur_plain_ratio": 0.16604773788019028,
+      "operation": "Murmur single",
+      "ops_per_s": 9182.02388556458,
+      "p50_us": 58.956,
+      "p99_us": 412.863,
+      "wal_bytes_per_row": 33674.16796875
+    },
+    {
+      "murmur_plain_ratio": 0.23434598649080368,
+      "operation": "Murmur 64",
+      "ops_per_s": 78352.10675443939,
+      "p50_us": 713.643,
+      "p99_us": 6010.101000000001,
+      "wal_bytes_per_row": 2966.279296875
+    },
+    {
+      "murmur_plain_ratio": 0.09362872235217111,
+      "operation": "Murmur get",
+      "ops_per_s": 74860.5033188187,
+      "p50_us": 12.673,
+      "p99_us": 20.126,
+      "wal_bytes_per_row": 0.0
+    }
+  ],
+  "rows_per_phase": 4096
+}
