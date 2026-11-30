@@ -2119,3 +2119,29 @@ async fn bench_two_copies(mixed: bool) {
         "parity lag exceeded two seconds"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_waits_out_an_election() {
+    let mut c = Cluster::start(3).await;
+    let token = c.nodes[0].invite().await.unwrap();
+    // The inviting leader restarts just before the join: refused, then no leader known until an election is over.
+    c.nodes.remove(0).stop().await.unwrap();
+    let mut cfg = c.cfg[2].clone();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.node.listen = socket.local_addr().unwrap();
+    drop(socket);
+    cfg.node.data_dir = c.dir.join("3");
+    cfg.node.id = "peer-3".into();
+    let join = tokio::spawn(async move { Node::join(cfg, &token).await });
+    sleep(Duration::from_secs(2)).await;
+    let first = c.cfg[0].clone();
+    c.nodes.insert(0, Node::start(first).await.unwrap());
+    let joined = timeout(Duration::from_secs(60), join)
+        .await
+        .expect("join hangs")
+        .unwrap()
+        .unwrap();
+    eventually(|| joined.leader().is_some() && joined.live_members().len() == 4).await;
+    c.nodes.push(joined);
+    c.finish().await;
+}

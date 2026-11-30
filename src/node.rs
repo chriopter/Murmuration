@@ -170,9 +170,21 @@ impl Node {
                 if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
                     return Err(err("invite belongs to an unknown leader"));
                 }
-                let (r, index) = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?
-                    .call("join", &(peer.clone(), identity.sign(&peer)?))
-                    .await?;
+                let link = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?;
+                let request = (peer.clone(), identity.sign(&peer)?);
+                // An election in progress (no leader known, or the inviter unreachable a moment): try again for a
+                // while instead of failing the join, which an operator would then retry by hand.
+                let mut tries = 0;
+                let (r, index) = loop {
+                    match link.call("join", &request).await {
+                        Err(e) if tries < JOIN_TRIES && join_retryable(&e) => {
+                            tries += 1;
+                            tracing::warn!(error=%e, "join not taken yet; trying again");
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                        result => break result?,
+                    }
+                };
                 tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
                 (r, Some(index))
             } else {
@@ -2018,6 +2030,16 @@ fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRe
     )
 }
 const REMOVED: &str = "removed from the mesh; join again with a new token";
+/// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
+const JOIN_TRIES: u32 = 60;
+
+fn join_retryable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        NotConnected | TimedOut | ConnectionRefused | ConnectionReset
+    ) || e.to_string().contains("has to forward request")
+}
 
 // Seeds are alternate endpoints, not trust anchors. Authenticate each against
 // an admitted key before accepting its committed membership information.
