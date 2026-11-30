@@ -23,17 +23,17 @@ STYLE = """<style>
 .rn{font:700 17px ui-monospace,Menlo,Consolas,monospace;fill:#1d1824} .d{font-size:14px;fill:#4a4258} .t{font-size:12px;fill:#6a6178}
 .synt{font-size:13.5px;font-weight:700;fill:#8a5cc4} .strt{font-size:13.5px;font-weight:700;fill:#c58a2c}
 .sep{stroke:#d8d2e2;stroke-width:1} .grid{stroke:#ece8f1;stroke-width:1} .axis{stroke:#c9c2d6;stroke-width:1.4}
-.code{fill:#f6f8fa;stroke:#d0d7de} .cfg{font:12.5px ui-monospace,Menlo,Consolas,monospace} .tk{fill:#8a5cc4} .ky{fill:#1d1824} .strv,.numv{fill:#0a5fb4} .cm{fill:#8a8494;font-style:italic}
+.code{fill:#f6f8fa;stroke:#d0d7de} .cfg{font:12.5px ui-monospace,Menlo,Consolas,monospace;fill:#1d1824} .tk{fill:#8a5cc4} .ky{fill:#1d1824} .strv,.numv{fill:#0a5fb4} .cm{fill:#8a8494;font-style:italic}
 .str{fill:#c58a2c} .strl{fill:none;stroke:#c58a2c;stroke-width:3;stroke-linejoin:round} .lin{fill:none;stroke:#8a8494;stroke-width:1.5;stroke-dasharray:5 5}
 .sq{fill:#c9c2d6} .dot{fill:#c58a2c;stroke:#ffffff;stroke-width:2} .big{font-size:19px;font-weight:700;fill:#1d1824} .v{font-size:12px;font-weight:700;fill:#1d1824}
 @media (prefers-color-scheme: dark) {
-.bg{fill:#0d1117;stroke:#30363d} .h,.rn,.ky,.big,.v{fill:#ece6f3} .d{fill:#bdb3cc} .t{fill:#a89eb8} .sep{stroke:#30363d} .grid{stroke:#1c2129} .axis{stroke:#3d3550}
+.bg{fill:#0d1117;stroke:#30363d} .h,.rn,.ky,.cfg,.big,.v{fill:#ece6f3} .d{fill:#bdb3cc} .t{fill:#a89eb8} .sep{stroke:#30363d} .grid{stroke:#1c2129} .axis{stroke:#3d3550}
 .synt,.tk{fill:#c79bf0} .strt{fill:#e3a84c} .code{fill:#161b22;stroke:#30363d} .strv,.numv{fill:#79c0ff} .cm{fill:#8b949e}
 .str{fill:#e3a84c} .strl{stroke:#e3a84c} .lin{stroke:#8b949e} .sq{fill:#4a4258} .dot{fill:#e3a84c;stroke:#0d1117} }
 </style>"""
 
 W = 878
-LX, CX, CW, KX, KW = 22, 262, 330, 616, 246  # label, chart, config columns
+LX, KW, CX, CW = 22, 270, 330, 532  # left third: label with its config below; right two thirds: chart
 
 
 def k(n):
@@ -42,9 +42,9 @@ def k(n):
 
 def config(y, lines):
     h = 14 + 18 * len(lines)
-    o = [f'<rect class="code" x="{KX}" y="{y}" width="{KW}" height="{h}" rx="6"/>']
+    o = [f'<rect class="code" x="{LX}" y="{y}" width="{KW}" height="{h}" rx="6"/>']
     for i, line in enumerate(lines):
-        o.append(f'<text class="cfg" x="{KX+12}" y="{y+22+18*i}">{line}</text>')
+        o.append(f'<text class="cfg" x="{LX+12}" y="{y+22+18*i}">{line}</text>')
     return o
 
 
@@ -60,11 +60,11 @@ def scaling(y0):
     o = label(y0 + 30, "message", "stray + parity", "strt",
               ["2 copies in 2 zones. The write", "is local and copies follow,", "so every node adds the same:",
                "close to the dashed line"])
-    o += config(y0 + 14, ['<tspan class="tk">[tables.message]</tspan>',
+    o += config(y0 + 122, ['<tspan class="tk">[tables.message]</tspan>',
                           '<tspan class="ky">type</tspan> = <tspan class="strv">"stray"</tspan>',
                           '<tspan class="ky">parity.nodes</tspan> = <tspan class="numv">2</tspan>',
                           '<tspan class="ky">parity.zones</tspan> = <tspan class="numv">2</tspan>'])
-    L, R, T, B = CX + 36, CX + CW - 8, y0 + 18, y0 + 190
+    L, R, T, B = CX + 36, CX + CW - 8, y0 + 20, y0 + 222
     nmax, ymax = 16, 40000
     X = lambda n: L + (n - 1) / (nmax - 1) * (R - L)
     Y = lambda v: B - v / ymax * (B - T)
@@ -83,7 +83,7 @@ def scaling(y0):
         o.append(f'<circle class="dot" cx="{X(n):.1f}" cy="{Y(v):.1f}" r="5"/>')
     n, v = SCALING[-1]
     o.append(f'<text class="v" x="{L+8}" y="{T+12}">{k(v)}/s on {n} nodes</text>')
-    return o, 236
+    return o, 270
 
 
 def sqlite(y0):
@@ -91,7 +91,7 @@ def sqlite(y0):
     rows = {m["operation"]: m for m in data["plain"] + data["no_parity"]}
     o = label(y0 + 30, "news", "stray, one node", "strt",
               ["no copies: a write is one", "SQLite INSERT, so it runs", "close to plain SQLite"])
-    o += config(y0 + 14, ['<tspan class="tk">[tables.news]</tspan>',
+    o += config(y0 + 104, ['<tspan class="tk">[tables.news]</tspan>',
                           '<tspan class="ky">type</tspan> = <tspan class="strv">"stray"</tspan>',
                           '<tspan class="cm"># one node, no parity</tspan>'])
     vmax = max(rows[p]["ops_per_s"] for _, p, _ in PAIRS)
@@ -108,18 +108,18 @@ def sqlite(y0):
             o.append(f'<rect class="{c}" x="{CX}" y="{by}" width="{w:.1f}" height="11" rx="3"/>')
             o.append(f'<text class="t" x="{CX+w+6:.1f}" y="{by+10}" style="font-size:11px">{k(val)}/s</text>')
         o.append(f'<text class="big" x="{CX+CW-8}" y="{y+36}" text-anchor="end">{mv/pv:.0%}</text>')
-    return o, 196
+    return o, 198
 
 
 def synced(y0):
     o = label(y0 + 30, "account", "synced", "synt",
               ["agreed by a majority via", "the leader"])
-    o += config(y0 + 14, ['<tspan class="tk">[tables.account]</tspan>',
+    o += config(y0 + 86, ['<tspan class="tk">[tables.account]</tspan>',
                           '<tspan class="ky">type</tspan> = <tspan class="strv">"synced"</tspan>'])
-    o.append(f'<text class="d" x="{CX}" y="{y0+30}">One leader orders every write, so more nodes</text>')
-    o.append(f'<text class="d" x="{CX}" y="{y0+48}">do not make it faster. For rare unique writes;</text>')
-    o.append(f'<text class="d" x="{CX}" y="{y0+66}">reads are local on every node.</text>')
-    return o, 88
+    o.append(f'<text class="d" x="{CX}" y="{y0+62}">One leader orders every write, so more nodes</text>')
+    o.append(f'<text class="d" x="{CX}" y="{y0+80}">do not make it faster. For rare unique writes;</text>')
+    o.append(f'<text class="d" x="{CX}" y="{y0+98}">reads are local on every node.</text>')
+    return o, 152
 
 
 if __name__ == "__main__":

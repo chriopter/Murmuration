@@ -58,7 +58,7 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ### Performance
 
-<img src="docs/performance.svg?v=da841eb6" width="878" alt="stray with parity (2 copies, 2 zones): rows per second grow with nodes, 2.4k on 1 node to 30k on 16 (Hetzner). stray on one node without parity against plain SQLite: read by id 92 %, writes one by one 86 %, 64 at once 73 %. synced: agreed via the leader, more nodes do not make these writes faster.">
+<img src="docs/performance.svg?v=c6310351" width="878" alt="stray with parity (2 copies, 2 zones): rows per second grow with nodes, 2.4k on 1 node to 30k on 16 (Hetzner). stray on one node without parity against plain SQLite: read by id 92 %, writes one by one 86 %, 64 at once 73 %. synced: agreed via the leader, more nodes do not make these writes faster.">
 
 Only **stray** grows with nodes: a write lands on one node and its copies follow in the background, so each node adds about the same throughput and the write never waits for a copy. **Synced** writes all pass the leader, so more nodes do not make them faster. Measured with the Yo hub, each message a stray row with 2 copies in 2 zones, constant load per node, 0 errors in every point. Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`; "64 at once" is 64 callers against one group-commit writer. Data and generator: [docs/bench](docs/bench); rerun with `cargo test --release --test vanilla_vs_murmur -- --ignored --nocapture`.
 

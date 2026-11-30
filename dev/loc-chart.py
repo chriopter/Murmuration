@@ -6,7 +6,7 @@ shows: a line of lines per commit without tests, and one bar of today's code by 
 
 Each commit on main (first parents) counts its tree: lines of
 source per part (Library in src/, CLI in src/bin/), blanks and comments included, binary files skipped. Test code counts apart
-as Tests: files in test directories or named as tests, and in Rust files everything from `#[cfg(test)]` on. Only
+as Tests: files in test directories or named as tests, and in Rust files the top-level test items. Only
 committed main history counts, never the working tree.
 """
 from datetime import datetime, timedelta, timezone
@@ -46,9 +46,21 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args])
 
 
+def test_lines(lines):
+    """Lines of a rustfmt-formatted file's top-level test items: from a `#[cfg(test)]`, `#[test]` or `#[tokio::test`
+    in the first column to the item's end, the next line that starts with `}` or ends with `;` in the first column."""
+    n, inside = 0, False
+    for line in lines:
+        inside = inside or line.startswith((b"#[cfg(test)]", b"#[test]", b"#[tokio::test"))
+        n += inside
+        if inside and (line.startswith(b"}") or (line[:1].isalpha() and line.rstrip().endswith((b";", b"}")))):
+            inside = False
+    return n
+
+
 def counts_at(commit):
-    """Lines per part in the tree of one commit. A Rust file's lines from its `#[cfg(test)]` on are tests, as
-    are files in test directories."""
+    """Lines per part in the tree of one commit. A Rust file's top-level test items are tests, as are files in test
+    directories."""
     totals = dict.fromkeys(KINDS, 0)
     names = [n.decode("utf-8", "surrogateescape") for n in git("ls-tree", "-r", "-z", "--name-only", commit).split(b"\0") if n]
     wanted = [n for n in names if Path(n).suffix.lower() in EXTENSIONS or Path(n).suffix.lower() in OTHER]
@@ -68,9 +80,9 @@ def counts_at(commit):
         lines = body.split(b"\n")
         kind = part(name)
         if kind != "Tests" and name.endswith(".rs"):
-            cut = next((i for i, line in enumerate(lines) if line.strip() == b"#[cfg(test)]"), len(lines))
-            totals[kind] += cut
-            totals["Tests"] += len(lines) - cut
+            tests = test_lines(lines)
+            totals[kind] += len(lines) - tests
+            totals["Tests"] += tests
         else:
             totals[kind] += len(lines)
     return totals
