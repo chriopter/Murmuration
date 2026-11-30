@@ -1,6 +1,8 @@
 use crate::{Result, err, not_connected, status_err, synchronized::C};
+use futures_util::{Stream, StreamExt};
 use openraft::{
     BasicNode, OptionalSend,
+    base::{BoxFuture, BoxStream},
     errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::*,
@@ -111,7 +113,13 @@ impl Links {
 #[derive(Clone, Default)]
 pub(crate) struct Link {
     #[cfg(test)]
+    pub append_timeouts: Arc<AtomicU64>,
+    #[cfg(test)]
     pub append_delay_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub copy_delay_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub copy_pages: Arc<AtomicU64>,
     channel: Option<Channel>,
     id: u64,
     seen: SeenMap,
@@ -199,11 +207,20 @@ impl Link {
         });
         let mut client = self.client()?;
         self.note_rpc_start();
-        let reply = client
-            .upload(tokio_stream::wrappers::ReceiverStream::new(rx))
-            .await
-            .map_err(|s| self.handle_status(s))?
-            .into_inner();
+        let progress = tokio::sync::Notify::new();
+        let progress = Arc::new(progress);
+        let sent = progress.clone();
+        let stream =
+            tokio_stream::wrappers::ReceiverStream::new(rx).inspect(move |_| sent.notify_one());
+        let upload = client.upload(stream);
+        tokio::pin!(upload);
+        let reply = loop {
+            tokio::select! {
+                result = &mut upload => break result.map_err(|s| self.handle_status(s))?.into_inner(),
+                _ = progress.notified() => (),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => return Err(crate::timed_out("file upload stalled")),
+            }
+        };
         self.note_success();
         crate::codec::from_slice(&reply.data)
     }
@@ -213,22 +230,35 @@ impl Link {
         m: &str,
         v: &T,
     ) -> Result<R> {
+        #[cfg(test)]
+        if matches!(m, "merge_batch" | "offer" | "send_missing") {
+            if matches!(m, "merge_batch" | "offer") {
+                self.copy_pages.fetch_add(1, Ordering::Relaxed);
+            }
+            let ms = self.copy_delay_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
         let packet = Packet {
             method: m.into(),
             data: crate::codec::to_vec(v)?,
         };
         let mut client = self.client()?;
         let mut req = tonic::Request::new(packet);
-        match m {
-            "append" => req.set_timeout(Duration::from_secs(2)),
-            // These calls wait for a batch of streamed files, just as upload does.
-            "offer" | "send_missing" => (),
-            _ => req.set_timeout(Duration::from_secs(10)),
-        }
+        let deadline = Duration::from_secs(match m {
+            "append" => 2,
+            "offer" => 30,
+            "send_missing" => 20,
+            _ => 10,
+        });
+        req.set_timeout(deadline);
         self.note_rpc_start();
-        let reply = client
-            .call(req)
+        let reply = tokio::time::timeout(deadline, client.call(req))
             .await
+            .map_err(|_| {
+                self.handle_status(tonic::Status::deadline_exceeded("peer did not reply"))
+            })?
             .map_err(|s| self.handle_status(s))?
             .into_inner();
         self.note_success();
@@ -266,6 +296,87 @@ impl RaftNetworkV2<C> for Link {
         }
         let r: StreamAppendResult<C> = self.raft("append", &r).await?;
         Ok(r.map_err(Into::into))
+    }
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<
+        's,
+        std::result::Result<
+            BoxStream<'s, std::result::Result<AppendResult<C>, RPCError<C>>>,
+            RPCError<C>,
+        >,
+    >
+    where
+        S: Stream<Item = AppendEntriesRequest<C>> + OptionalSend + Unpin + 'static,
+    {
+        Box::pin(async move {
+            let unreachable = |e: std::io::Error| RPCError::Unreachable(Unreachable::new(&e));
+            let mut client = self.client().map_err(unreachable)?;
+            let (sent, sent_count) = tokio::sync::watch::channel(0u64);
+            let packets = input.map(|r| Packet {
+                method: String::new(),
+                data: crate::codec::to_vec(&r).expect("serializable Raft entry"),
+            });
+            #[cfg(test)]
+            let packets = {
+                let delay = self.append_delay_ms.clone();
+                packets
+                    .map(move |packet| {
+                        let ms = delay.load(Ordering::Relaxed);
+                        async move {
+                            if ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                            }
+                            packet
+                        }
+                    })
+                    .buffered(64)
+            };
+            self.note_rpc_start();
+            let packets = packets
+                .flat_map(append_frames)
+                .inspect(move |_| sent.send_modify(|n| *n += 1));
+            let setup = option.soft_ttl().max(Duration::from_secs(3));
+            let response = tokio::time::timeout(setup, client.append(packets))
+                .await
+                .map_err(|e| unreachable(crate::timed_out(e)))?
+                .map_err(|s| unreachable(self.handle_status(s)))?;
+            let link = &*self;
+            let replies = futures_util::stream::try_unfold(
+                (response.into_inner(), sent_count, 0),
+                move |(mut stream, mut sent_count, received)| async move {
+                    let Some(packet) = next_append_reply(
+                        &mut stream,
+                        &mut sent_count,
+                        received,
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|e| {
+                        #[cfg(test)]
+                        link.append_timeouts.fetch_add(1, Ordering::Relaxed);
+                        unreachable(e)
+                    })?
+                    else {
+                        return Ok(None);
+                    };
+                    let packet = packet.map_err(|s| unreachable(link.handle_status(s)))?;
+                    link.note_success();
+                    let result = if packet.method == "progress" {
+                        None
+                    } else {
+                        let ack: StreamAppendResult<C> =
+                            crate::codec::from_slice(&packet.data).map_err(unreachable)?;
+                        Some(ack.map_err(Into::into))
+                    };
+                    Ok(Some((result, (stream, sent_count, received + 1))))
+                },
+            );
+            let replies = replies.filter_map(|reply| std::future::ready(reply.transpose()));
+            Ok(Box::pin(replies) as BoxStream<'s, _>)
+        })
     }
     async fn vote(
         &mut self,
@@ -333,6 +444,84 @@ impl RaftNetworkV2<C> for Link {
             c = cancel => Err(StreamingError::Closed(c)),
         }
     }
+}
+
+const APPEND_FRAME: usize = 256 << 10;
+
+fn append_frames(packet: Packet) -> impl Stream<Item = Packet> {
+    futures_util::stream::unfold((packet.data, 0), |(data, offset)| async move {
+        if offset == data.len() {
+            return None;
+        }
+        let end = (offset + APPEND_FRAME).min(data.len());
+        if offset == 0 && end == data.len() {
+            return Some((
+                Packet {
+                    method: String::new(),
+                    data,
+                },
+                (Vec::new(), 0),
+            ));
+        }
+        let method = if end < data.len() { "part" } else { "" };
+        let frame = Packet {
+            method: method.into(),
+            data: data[offset..end].to_vec(),
+        };
+        Some((frame, (data, end)))
+    })
+}
+
+async fn next_append_reply<S: Stream + Unpin>(
+    replies: &mut S,
+    sent: &mut tokio::sync::watch::Receiver<u64>,
+    received: u64,
+    timeout: Duration,
+) -> Result<Option<S::Item>> {
+    loop {
+        if *sent.borrow_and_update() > received {
+            return tokio::time::timeout(timeout, replies.next())
+                .await
+                .map_err(|_| crate::timed_out("append reply stalled"));
+        }
+        tokio::select! {
+            packet = replies.next() => return Ok(packet),
+            changed = sent.changed() => if changed.is_err() { return Ok(replies.next().await); },
+        }
+    }
+}
+
+#[tokio::test]
+async fn append_watchdog_allows_idle_and_progress_but_bounds_unanswered_work() {
+    let (tx, mut count) = tokio::sync::watch::channel(0);
+    let (reply, rx) = tokio::sync::mpsc::channel(1);
+    let mut stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let budget = Duration::from_millis(100);
+    let sender = tokio::spawn(async move {
+        tokio::time::sleep(2 * budget).await;
+        tx.send_replace(5);
+        for n in 0..4 {
+            tokio::time::sleep(budget / 2).await;
+            reply.send(n).await.unwrap();
+        }
+        std::future::pending::<()>().await
+    });
+    for i in 0..4 {
+        assert_eq!(
+            next_append_reply(&mut stream, &mut count, i, budget)
+                .await
+                .unwrap(),
+            Some(i)
+        );
+    }
+    assert_eq!(
+        next_append_reply(&mut stream, &mut count, 4, budget)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    sender.abort();
 }
 
 pub(crate) fn file_chunks(

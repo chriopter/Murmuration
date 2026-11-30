@@ -8,7 +8,7 @@ enum SqliteValue {
     Integer(i64),
     Real(f64),
     Text(String),
-    Blob(Vec<u8>),
+    Blob(#[serde(with = "crate::codec::bytes")] Vec<u8>),
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Bound(#[serde(with = "SqliteValue")] pub Value);

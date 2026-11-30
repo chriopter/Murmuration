@@ -38,6 +38,79 @@ impl Node {
 }
 #[tonic::async_trait]
 impl Mesh for Node {
+    type AppendStream = PacketStream;
+    async fn append(
+        &self,
+        req: Request<tonic::Streaming<Packet>>,
+    ) -> std::result::Result<Response<PacketStream>, Status> {
+        let sender = self.require_member(&req)?;
+        let node = self.clone();
+        // Frames arrive in log order. The leader can send the next batch while its
+        // predecessor's durable acknowledgement is still crossing the network.
+        let replies = futures_util::stream::try_unfold(
+            (req.into_inner(), Vec::new()),
+            move |(mut input, mut bytes)| {
+                let node = node.clone();
+                async move {
+                    let Some(packet) = input.message().await? else {
+                        return if bytes.is_empty() {
+                            Ok(None)
+                        } else {
+                            Err(invalid("truncated append"))
+                        };
+                    };
+                    if *node.0.stop.borrow() {
+                        return Err(Status::unavailable("node stopped"));
+                    }
+                    if !node.0.links.store.roster().peers.contains_key(&sender) {
+                        return Err(Status::permission_denied("inactive member"));
+                    }
+                    node.note_inbound_peer(sender);
+                    #[cfg(test)]
+                    node.append_transfer_delay(sender, packet.data.len()).await;
+                    // Framing must not bypass the original gRPC message-size limit.
+                    if bytes.len().saturating_add(packet.data.len()) > u32::MAX as usize {
+                        return Err(Status::resource_exhausted("append exceeds message limit"));
+                    }
+                    if packet.method == "part" {
+                        bytes.extend_from_slice(&packet.data);
+                        return Ok(Some((
+                            Packet {
+                                method: "progress".into(),
+                                data: Vec::new(),
+                            },
+                            (input, bytes),
+                        )));
+                    }
+                    if !packet.method.is_empty() {
+                        return Err(invalid("unknown append frame"));
+                    }
+                    let data = if bytes.is_empty() {
+                        packet.data
+                    } else {
+                        bytes.extend_from_slice(&packet.data);
+                        bytes
+                    };
+                    let req = crate::codec::from_slice(&data).map_err(invalid)?;
+                    let ack: StreamAppendResult<C> = node
+                        .0
+                        .raft
+                        .append_entries(req)
+                        .await
+                        .map_err(failed)?
+                        .map_err(Into::into);
+                    Ok(Some((
+                        Packet {
+                            method: String::new(),
+                            data: crate::codec::to_vec(&ack).map_err(failed)?,
+                        },
+                        (input, Vec::new()),
+                    )))
+                }
+            },
+        );
+        Ok(Response::new(Box::pin(replies)))
+    }
     async fn upload(
         &self,
         req: Request<tonic::Streaming<Packet>>,
@@ -255,6 +328,21 @@ impl Mesh for Node {
     }
 }
 impl Node {
+    // Model the transfer time of a large frame on a window-limited WAN link.
+    #[cfg(test)]
+    async fn append_transfer_delay(&self, sender: u64, bytes: usize) {
+        let ms = self
+            .0
+            .links
+            .get(sender)
+            .unwrap()
+            .append_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let windows = bytes / (64 * 1024);
+        if ms > 0 && windows > 0 {
+            sleep(Duration::from_millis(ms * windows as u64)).await;
+        }
+    }
     pub(super) async fn confirm_member(&self, id: u64) -> Result<bool> {
         self.0
             .raft
@@ -307,24 +395,35 @@ impl Node {
             "first_copy" => reply!(self.first_copy(arg!()).await?),
             "handoff" => reply!(self.handoff_copy(arg!()).await?),
             "write" => reply!(self.write_sql(arg!()).await?),
+            "copy_status" => {
+                let (id, deleted): (String, Option<i64>) = arg!();
+                reply!(
+                    self.with_target(move |t| t.copy_status(&id, deleted))
+                        .await?
+                )
+            }
             "remove" => {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
             }
             "offer" => {
                 let keys: Vec<(String, Option<i64>)> = arg!();
-                if keys.len() > REPAIR_BATCH_SIZE {
+                if keys.len() > PARITY_PAGE {
                     return Err(err("too many repair offers"));
                 }
-                let _guard = self.0.repair_offers.lock().await;
+
+                // Disjoint pages can fetch concurrently, including on a single WAN link.
+                // An overlapping offer retries after the first has stored its rows.
+                let guard = RepairOffer::claim(&self.0.repair_offers, &keys);
+                let claimed = guard.ids.clone();
                 let (mut acks, missing) = self
                     .with_target(move |t| {
                         let mut acks = Vec::new();
                         let mut missing = Vec::new();
                         for (id, deleted) in keys {
                             let ack = t.copy_status(&id, deleted)?;
-                            if ack.is_none() {
-                                missing.push((id, deleted));
+                            if ack.is_none() && claimed.contains(&id) {
+                                missing.push((acks.len(), (id, deleted)));
                             }
                             acks.push(ack);
                         }
@@ -332,24 +431,32 @@ impl Node {
                     })
                     .await?;
                 if !missing.is_empty() {
-                    let sent: Vec<CopyAck> = self
+                    let (indices, missing): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
+                    // The fetch response carries the missing payloads. Acknowledge
+                    // the offer only after the receiver has committed them locally.
+                    let rows: Vec<Record> = self
                         .0
                         .links
                         .get(sender)?
                         .call("send_missing", &missing)
                         .await?;
-                    if sent.len() != missing.len() {
+                    if rows.len() != missing.len()
+                        || rows
+                            .iter()
+                            .zip(&missing)
+                            .any(|(r, (id, deleted))| r.row.id != *id || r.deleted < *deleted)
+                    {
                         return Err(err("incomplete repair"));
                     }
-                    for (slot, ack) in acks.iter_mut().filter(|a| a.is_none()).zip(sent) {
-                        *slot = Some(ack);
+                    for (index, ack) in indices.into_iter().zip(self.merge_batch(rows).await?) {
+                        acks[index] = ack.ok();
                     }
                 }
-                reply!(acks.into_iter().flatten().collect::<Vec<_>>())
+                reply!(acks)
             }
             "send_missing" => {
                 let ids: Vec<(String, Option<i64>)> = arg!();
-                if ids.len() > REPAIR_BATCH_SIZE {
+                if ids.len() > PARITY_PAGE {
                     return Err(err("too many repair requests"));
                 }
                 let rows = self
@@ -357,29 +464,16 @@ impl Node {
                         ids.iter()
                             .map(|(id, deleted)| {
                                 t.lookup(id)?
-                                    .filter(|r| r.deleted >= *deleted)
+                                    .filter(|r| r.path.is_none() && r.deleted >= *deleted)
                                     .ok_or_else(|| not_found("copy changed during repair"))
                             })
                             .collect::<Result<Vec<_>>>()
                     })
                     .await?;
-                let dest = [sender];
-                let batch: Vec<_> = rows.iter().map(|r| (r, dest.as_slice())).collect();
-                let acks = self
-                    .copy_batch(&batch)
-                    .await
-                    .into_iter()
-                    .map(|r| {
-                        r.map(|stored| {
-                            if stored {
-                                CopyAck::Stored
-                            } else {
-                                CopyAck::Released
-                            }
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                reply!(acks)
+                self.0
+                    .copy_count
+                    .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                reply!(rows)
             }
             "merge_batch" => {
                 let replies: Vec<_> = self
@@ -406,4 +500,38 @@ impl Node {
             _ => Err(err("unknown method")),
         }
     }
+}
+
+struct RepairOffer<'a> {
+    active: &'a Mutex<BTreeSet<String>>,
+    ids: BTreeSet<String>,
+}
+impl<'a> RepairOffer<'a> {
+    fn claim(active: &'a Mutex<BTreeSet<String>>, keys: &[(String, Option<i64>)]) -> Self {
+        let mut guard = active.lock().unwrap();
+        let ids = keys
+            .iter()
+            .filter(|(id, _)| guard.insert(id.clone()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        Self { active, ids }
+    }
+}
+impl Drop for RepairOffer<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.active.lock().unwrap();
+        for id in &self.ids {
+            guard.remove(id);
+        }
+    }
+}
+
+#[test]
+fn overlapping_repair_claim_leaves_disjoint_ids_available() {
+    let active = Mutex::default();
+    let first = RepairOffer::claim(&active, &[("a".into(), None)]);
+    let second = RepairOffer::claim(&active, &[("a".into(), None), ("b".into(), None)]);
+    assert_eq!(second.ids, BTreeSet::from(["b".into()]));
+    drop(first);
+    assert_eq!(*active.lock().unwrap(), BTreeSet::from(["b".into()]));
 }

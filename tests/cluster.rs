@@ -17,9 +17,15 @@ impl Cluster {
         Self::configured(size, "").await
     }
     async fn configured(size: usize, tables: &str) -> Self {
+        Self::configured_with_grace(size, tables, None).await
+    }
+    async fn configured_with_grace(size: usize, tables: &str, grace: Option<u32>) -> Self {
         let guard = CLUSTER_TEST.lock().await;
         let example = include_str!("../murmur.example.toml");
-        let config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
+        let mut config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
+        if let Some(seconds) = grace {
+            config.cluster.repair_grace_secs = seconds;
+        }
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!(
@@ -592,7 +598,9 @@ async fn eventual_replication_reaches_all_three_nodes_with_row_and_tombstone() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn percentage_parity_refills_a_lost_spare() {
-    let c = Cluster::configured(5, "[tables.mail]\ntype='stray'\nparity.share=0.6").await;
+    let c =
+        Cluster::configured_with_grace(5, "[tables.mail]\ntype='stray'\nparity.share=0.6", Some(1))
+            .await;
     let mut r = row(0);
     r.value = r#"{"hub":"peer-1"}"#.into();
     c.nodes[4]
@@ -694,6 +702,430 @@ async fn repair_returns_a_row_to_its_restarted_home() {
             && c.nodes[..2].iter().map(|n| count(n, sql)).sum::<usize>() == 1
     })
     .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_writer_resumes_an_undelivered_fresh_row() {
+    const CHILD_DIR: &str = "MURM_TEST_KILLED_WRITER";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let mut cfg = Config::from_toml(&format!(
+            "{}\n{TWO_COPY_MAIL}",
+            include_str!("../murmur.example.toml")
+        ))
+        .unwrap();
+        cfg.node.id = "peer-1".into();
+        cfg.node.zone = "eu".into();
+        cfg.cluster.voters = 3;
+        cfg.node.data_dir = PathBuf::from(dir);
+        cfg.node.listen = std::env::var("MURM_TEST_WRITER_LISTEN")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let marker = cfg.node.data_dir.join("acknowledged");
+        let node = Node::start(cfg).await.unwrap();
+        eventually(|| node.live_members().len() == 3).await;
+        node.put_stray("mail", row(91), &["peer-1", "peer-2"])
+            .await
+            .unwrap();
+        eventually(|| node.outbound_copy_count() > 0).await;
+        std::fs::write(marker, []).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+    let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let receiver = c.nodes[2].connection().unwrap();
+    receiver.execute_batch("CREATE TRIGGER stray.hold BEFORE INSERT ON mail WHEN NEW.id='row-091' BEGIN SELECT RAISE(ABORT,'retry'); END").unwrap();
+    c.nodes[1].stop().await.unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_writer_resumes_an_undelivered_fresh_row"])
+        .env(CHILD_DIR, &c.cfg[1].node.data_dir)
+        .env("MURM_TEST_WRITER_LISTEN", c.cfg[1].node.listen.to_string())
+        .spawn()
+        .unwrap();
+    eventually(|| {
+        assert!(child.try_wait().unwrap().is_none());
+        c.cfg[1].node.data_dir.join("acknowledged").exists()
+    })
+    .await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    assert_eq!(
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM stray.spread WHERE lane=1"
+        ),
+        1
+    );
+    receiver.execute_batch("DROP TRIGGER stray.hold").unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM stray.mail WHERE id='row-091'",
+        ) == 1
+            && count(&c.nodes[1], "SELECT count(*) FROM stray.spread") == 0
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrelated_disconnect_does_not_repeat_a_finished_copy() {
+    let c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let source = &c.nodes[0];
+    let receiver = c.nodes[1].connection().unwrap();
+    receiver
+        .execute_batch("BEGIN; UPDATE stray.mail SET id=id WHERE 0")
+        .unwrap();
+    let before = source.outbound_copy_count();
+    source
+        .put_stray("mail", row(1), &["peer-0", "peer-1"])
+        .await
+        .unwrap();
+    eventually(|| source.outbound_copy_count() > before).await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| source.live_members().len() == 2).await;
+    receiver.execute_batch("COMMIT").unwrap();
+    eventually(|| count(source, "SELECT count(*) FROM stray.spread") == 0).await;
+    assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.mail"), 1);
+    assert_eq!(source.outbound_copy_count() - before, 1);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_offline_home_drains_parked_tombstone() {
+    let c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let source = &c.nodes[0];
+    source
+        .put_stray("mail", row(1), &["peer-0", "peer-2"])
+        .await
+        .unwrap();
+    eventually(|| count(&c.nodes[2], "SELECT count(*) FROM stray.mail") == 1).await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| source.live_members().len() == 2).await;
+    source.delete_stray("mail", &row(1).id).await.unwrap();
+    eventually(|| count(source, "SELECT count(*) FROM stray.spread WHERE lane=2") == 1).await;
+    source.remove("peer-2").await.unwrap();
+    eventually(|| {
+        count(source, "SELECT count(*) FROM stray.spread") == 0
+            && count(
+                &c.nodes[1],
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+            ) == 1
+    })
+    .await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_row_reaches_a_healthy_peer_while_another_fresh_copy_is_blocked() {
+    let c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let source = &c.nodes[1];
+    let blocker = c.nodes[2].connection().unwrap();
+    blocker
+        .execute_batch("BEGIN; UPDATE stray.mail SET id=id WHERE 0")
+        .unwrap();
+    let before = source.outbound_copy_count();
+    source
+        .put_stray("mail", row(1), &["peer-1", "peer-2"])
+        .await
+        .unwrap();
+    eventually(|| source.outbound_copy_count() > before).await;
+    let mut delivered = c.nodes[0].subscribe("mail");
+    source
+        .put_stray("mail", row(2), &["peer-1", "peer-0"])
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(1), delivered.recv())
+        .await
+        .expect("healthy peer waited for blocked peer")
+        .unwrap();
+    blocker.execute_batch("COMMIT").unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_passes_a_hung_peers_full_window() {
+    let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    c.nodes[1].stop().await.unwrap();
+    seed_queued_copies(&c, 0, 20_000);
+    let blocker = c.nodes[2].connection().unwrap();
+    blocker
+        .execute_batch("BEGIN; UPDATE stray.mail SET value=value WHERE 0")
+        .unwrap();
+    let mut delivered = c.nodes[0].subscribe("mail");
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while delivered.recv().await.unwrap().id != "healthy-repair" {}
+    })
+    .await
+    .expect("repair to healthy peer waited for hung peer");
+    timeout(Duration::from_secs(1),async {while count(&c.nodes[1], "SELECT count(*) FROM stray.spread JOIN stray.records USING(slot) WHERE instr(id,'healthy-repair')>0")!=0 {sleep(Duration::from_millis(10)).await;}}).await.expect("ack to healthy peer waited for unrelated repair");
+    blocker.execute_batch("COMMIT").unwrap();
+    c.finish().await;
+}
+
+// Seed the same durable queue a restarted node would find, without timing
+// 20,000 foreground writes as part of the isolation experiment.
+fn seed_queued_copies(c: &Cluster, lane: i64, count: usize) {
+    let mut db = rusqlite::Connection::open(c.cfg[1].node.data_dir.join("stray.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    let home = format!("mail\0\0{}", c.nodes[1].id());
+    for i in 0..=count {
+        let (id, peer) = if i == count {
+            ("healthy-repair".to_owned(), 0)
+        } else {
+            (format!("blocked-{i}"), 2)
+        };
+        tx.prepare_cached("INSERT INTO mail(id,value) VALUES(?,'value')")
+            .unwrap()
+            .execute([&id])
+            .unwrap();
+        tx.prepare_cached(
+            "INSERT INTO records(id,addr,value,blob,written,has_nodes) VALUES(?,?,'',0,1,1)",
+        )
+        .unwrap()
+        .execute(rusqlite::params![format!("mail\0{id}"), home])
+        .unwrap();
+        let slot = tx.last_insert_rowid();
+        tx.prepare_cached("INSERT INTO aliases VALUES(?,?)")
+            .unwrap()
+            .execute(rusqlite::params![
+                slot,
+                format!("mail\0\0{}", c.nodes[peer].id())
+            ])
+            .unwrap();
+        tx.prepare_cached("INSERT INTO spread(slot,lane,known_holders) VALUES(?,?,?)")
+            .unwrap()
+            .execute(rusqlite::params![slot, lane, (lane == 0).then_some("[]")])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_fresh_backlog_leaves_cpu_and_healthy_peer_available() {
+    let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    c.nodes[1].stop().await.unwrap();
+    seed_queued_copies(&c, 1, 20_000);
+    let blocker = c.nodes[2].connection().unwrap();
+    blocker
+        .execute_batch("BEGIN; UPDATE stray.mail SET value=value WHERE 0")
+        .unwrap();
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    let source = &c.nodes[1];
+    eventually(|| source.outbound_copy_count() >= 512).await;
+    let mut healthy = c.nodes[0].subscribe("mail");
+    let mut samples = Vec::new();
+    for i in 0..100 {
+        let start = std::time::Instant::now();
+        let id = format!("latency-{i}");
+        let homes: &[&str] = if i % 10 == 0 {
+            &["peer-1", "peer-2", "peer-0"]
+        } else {
+            &["peer-1", "peer-0"]
+        };
+        let mut r = row(i);
+        r.id = id.clone();
+        source.put_stray("mail", r, homes).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while healthy.recv().await.unwrap().id != id {}
+        })
+        .await
+        .expect("healthy copy blocked");
+        samples.push(start.elapsed());
+    }
+    samples.sort_unstable();
+    assert!(
+        samples[98] < Duration::from_secs(1),
+        "p99 {:?}",
+        samples[98]
+    );
+    // Include every node and its SQLite threads in the CPU budget.
+    let ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        stat.rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(|v| v.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let hz = String::from_utf8(
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse::<f64>()
+    .unwrap();
+    let start = std::time::Instant::now();
+    let before = ticks();
+    sleep(Duration::from_secs(3)).await;
+    let cores = (ticks() - before) as f64 / hz / start.elapsed().as_secs_f64();
+    println!(
+        "20k blocked: healthy p99 {:?}, max {:?}, quiet CPU {cores:.3} cores",
+        samples[98], samples[99]
+    );
+    assert!(cores < 0.75, "blocked backlog used {cores:.2} cores");
+    assert_eq!(
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM stray.mail WHERE id LIKE 'blocked-%'"
+        ),
+        0
+    );
+    blocker.execute_batch("COMMIT").unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_resumes_pending_parity_and_new_rows_bypass_repair() {
+    const BACKLOG: usize = 2048;
+    // This fixture needs the settled rows on substitutes before restarting the source.
+    let mut c = Cluster::configured_with_grace(3, TWO_COPY_MAIL, Some(1)).await;
+    let write = |node: Node, prefix: &'static str, i, homes: [&'static str; 2]| async move {
+        let mut r = row(i);
+        r.id = format!("{prefix}-{i}");
+        node.put_stray("mail", r, &homes).await.unwrap();
+    };
+    for i in 0..256 {
+        write(c.nodes[1].clone(), "settled", i, ["peer-1", "peer-0"]).await;
+    }
+    eventually(|| {
+        count(&c.nodes[0], "SELECT count(*) FROM stray.mail") == 256
+            && count(&c.nodes[1], "SELECT count(*) FROM stray.spread") == 0
+    })
+    .await;
+    // Keep real first copies pending across the restart, in front of the new row.
+    let receiver = c.nodes[2].connection().unwrap();
+    receiver
+        .execute_batch(
+            "CREATE TRIGGER stray.reject_backlog BEFORE INSERT ON mail
+        WHEN NEW.id LIKE 'backlog-%' BEGIN SELECT RAISE(ABORT,'not ready'); END",
+        )
+        .unwrap();
+    for page in (0..BACKLOG).step_by(64) {
+        join_all(
+            (page..page + 64)
+                .map(|i| write(c.nodes[1].clone(), "backlog", i, ["peer-1", "peer-2"])),
+        )
+        .await;
+    }
+    c.nodes[1].stop().await.unwrap();
+    eventually(|| c.nodes[0].live_members().len() == 2).await;
+    eventually(|| {
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM stray.mail WHERE id LIKE 'settled-%'",
+        ) == 256
+            && c.nodes[2].live_members().len() == 2
+            && count(&c.nodes[0], "SELECT count(*) FROM stray.spread") == 0
+    })
+    .await;
+    // Tombstones must wait for the offline original holder even after copying to its spare.
+    for i in 0..16 {
+        write(c.nodes[0].clone(), "offline", i, ["peer-0", "peer-1"]).await;
+        c.nodes[0]
+            .delete_stray("mail", &format!("offline-{i}"))
+            .await
+            .unwrap();
+    }
+    eventually(|| {
+        count(
+            &c.nodes[0],
+            "SELECT count(*) FROM stray.spread WHERE lane=2",
+        ) == 16
+            && count(
+                &c.nodes[0],
+                "SELECT count(*) FROM stray.spread WHERE lane<>2",
+            ) == 0
+    })
+    .await;
+    let before = c.nodes[0].outbound_copy_count();
+    for i in 0..8 {
+        write(c.nodes[0].clone(), "awake", i, ["peer-0", "peer-2"]).await;
+        eventually(|| {
+            count(
+                &c.nodes[0],
+                "SELECT count(*) FROM stray.spread WHERE lane<>2",
+            ) == 0
+        })
+        .await;
+    }
+    assert_eq!(
+        c.nodes[0].outbound_copy_count() - before,
+        8,
+        "parked rows sent again"
+    );
+
+    let via = c.nodes[1].connection().unwrap();
+    via.execute_batch(
+        "CREATE TABLE stray.requeued(id);
+        CREATE TRIGGER stray.count_requeues AFTER INSERT ON spread
+        WHEN EXISTS(SELECT 1 FROM records WHERE slot=NEW.slot AND instr(id,'settled-')>0)
+        BEGIN INSERT INTO requeued VALUES(NEW.slot); END",
+    )
+    .unwrap();
+    receiver
+        .execute_batch(
+            "DROP TRIGGER stray.reject_backlog; BEGIN; UPDATE stray.mail SET id=id WHERE 0",
+        )
+        .unwrap();
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    eventually(|| c.nodes[1].outbound_copy_count() > 0).await;
+    let mut delivered = c.nodes[0].subscribe("mail");
+    timeout(Duration::from_secs(1), async {
+        write(c.nodes[1].clone(), "fresh", 0, ["peer-1", "peer-0"]).await;
+        while delivered.recv().await.unwrap().id != "fresh-0" {}
+    })
+    .await
+    .expect("fresh row waited behind a blocked repair page");
+    let healthy = c.nodes[0].connection().unwrap();
+    healthy.execute_batch("CREATE TRIGGER stray.transient BEFORE INSERT ON mail WHEN NEW.id='retry-0' BEGIN SELECT RAISE(ABORT,'temporary'); END").unwrap();
+    write(c.nodes[1].clone(), "retry", 0, ["peer-1", "peer-0"]).await;
+    // Leave time for a failed delivery before clearing the receiver error.
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM stray.spread JOIN stray.records USING(slot) WHERE lane=1 AND instr(id,'retry-0')>0"
+        ),
+        1
+    );
+    healthy
+        .execute_batch("DROP TRIGGER stray.transient")
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while delivered.recv().await.unwrap().id != "retry-0" {}
+    })
+    .await
+    .expect("transient error stranded fresh work behind a blocked peer");
+    assert!(count(&c.nodes[1], "SELECT count(*) FROM stray.spread") >= BACKLOG);
+    receiver.execute_batch("COMMIT").unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[2],
+            "SELECT count(*) FROM stray.mail WHERE id LIKE 'backlog-%'",
+        ) == BACKLOG
+            && count(&c.nodes[0], "SELECT count(*) FROM stray.spread") == 0
+            && count(&c.nodes[1], "SELECT count(*) FROM stray.spread") == 0
+    })
+    .await;
+    assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.requeued"), 0);
+    assert_eq!(
+        count(
+            &c.nodes[1],
+            "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL AND instr(id,'offline-')>0"
+        ),
+        16
+    );
     c.finish().await;
 }
 
@@ -2443,5 +2875,139 @@ async fn singleton_rows_survive_restart_and_repair_on_first_join() {
     })
     .await;
     assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.mail"), 2);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grace_defers_old_copies_but_delivers_new_rows_and_deletes_and_repairs_a_second_loss() {
+    let c = Cluster::configured(5, "[tables.mail]\ntype='stray'\nparity.nodes=3").await;
+    let homes = ["peer-0", "peer-1", "peer-2"];
+    for i in 0..2 {
+        c.nodes[0].put_stray("mail", row(i), &homes).await.unwrap();
+    }
+    eventually(|| {
+        c.nodes[..3].iter().all(|n| {
+            count(n, "SELECT count(*) FROM stray.records") == 2
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[0].live_members().len() == 4).await;
+    c.nodes[0].put_stray("mail", row(2), &homes).await.unwrap();
+    c.nodes[0].delete_stray("mail", &row(1).id).await.unwrap();
+    let spare_count = |predicate: &str| {
+        c.nodes[3..]
+            .iter()
+            .map(|n| {
+                count(
+                    n,
+                    &format!("SELECT count(*) FROM stray.records WHERE {predicate}"),
+                )
+            })
+            .sum::<usize>()
+    };
+    eventually(|| {
+        spare_count("instr(id,'row-002')>0") == 1 && spare_count("deleted IS NOT NULL") == 1
+    })
+    .await;
+    assert_eq!(spare_count("instr(id,'row-000')>0"), 0);
+    c.nodes[1].stop().await.unwrap();
+    eventually(|| spare_count("instr(id,'row-000')>0") == 2).await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grace_return_delivers_missed_row_without_resending_settled_rows() {
+    let mut c = Cluster::configured(4, "[tables.mail]\ntype='stray'\nparity.nodes=3").await;
+    let homes = ["peer-0", "peer-1", "peer-2"];
+    c.nodes[0].put_stray("mail", row(0), &homes).await.unwrap();
+    eventually(|| {
+        c.nodes[..3].iter().all(|n| {
+            count(n, "SELECT count(*) FROM stray.records") == 1
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    c.nodes[0].put_stray("mail", row(3), &homes).await.unwrap();
+    c.nodes[0].delete_stray("mail", &row(3).id).await.unwrap();
+    eventually(|| {
+        c.nodes[..3].iter().all(|n| {
+            count(
+                n,
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+            ) == 1
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    // Record every attempted repair enqueue for either already-settled row,
+    // including work that could drain between two observations of the backlog.
+    for n in &c.nodes {
+        n.connection().unwrap().execute_batch("CREATE TABLE stray.grace_audit(slot INTEGER);
+            CREATE TRIGGER stray.observe_grace AFTER INSERT ON spread
+            WHEN EXISTS(SELECT 1 FROM records WHERE slot=NEW.slot AND (instr(id,'row-000')>0 OR instr(id,'row-003')>0))
+            BEGIN INSERT INTO grace_audit VALUES(NEW.slot); END;").unwrap();
+    }
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[0].live_members().len() == 3).await;
+    c.nodes[0].put_stray("mail", row(1), &homes).await.unwrap();
+    eventually(|| {
+        count(
+            &c.nodes[3],
+            "SELECT count(*) FROM stray.records WHERE instr(id,'row-001')>0",
+        ) == 1
+    })
+    .await;
+    assert_eq!(count(&c.nodes[3], "SELECT count(*) FROM stray.records"), 1);
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| {
+        count(&c.nodes[2], "SELECT count(*) FROM stray.records") == 3
+            && count(&c.nodes[3], "SELECT count(*) FROM stray.records") == 0
+    })
+    .await;
+    for n in &c.nodes {
+        assert_eq!(count(n, "SELECT count(*) FROM stray.grace_audit"), 0);
+    }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grace_deadline_survives_observer_restart_and_removal_bypasses_it() {
+    let mut c =
+        Cluster::configured_with_grace(4, "[tables.mail]\ntype='stray'\nparity.nodes=2", Some(5))
+            .await;
+    let present = "SELECT count(*) FROM stray.records";
+    c.nodes[1]
+        .put_stray("mail", row(0), &["peer-1", "peer-2"])
+        .await
+        .unwrap();
+    eventually(|| {
+        [1, 2].iter().all(|i| {
+            count(&c.nodes[*i], present) == 1
+                && count(&c.nodes[*i], "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[1].live_members().len() == 3).await;
+    // Allow the maintenance tick to finish; a new observation after restart would
+    // use 120s, longer than the test's bounded wait for expiry.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(count(&c.nodes[0], present) + count(&c.nodes[3], present), 0);
+    c.nodes[1].stop().await.unwrap();
+    c.cfg[1].cluster.repair_grace_secs = 120;
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    eventually(|| count(&c.nodes[0], present) + count(&c.nodes[3], present) == 1).await;
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| {
+        c.nodes[1].live_members().len() == 4
+            && count(&c.nodes[0], present) + count(&c.nodes[3], present) == 0
+    })
+    .await;
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[1].live_members().len() == 3).await;
+    c.nodes[0].remove("peer-2").await.unwrap();
+    eventually(|| count(&c.nodes[0], present) + count(&c.nodes[3], present) == 1).await;
     c.finish().await;
 }

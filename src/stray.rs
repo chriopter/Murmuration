@@ -35,6 +35,14 @@ pub(crate) struct Record {
     pub deleted: Option<i64>,
 }
 impl Record {
+    // Upper bound incl. postcard lengths, timestamps and option tags.
+    pub fn wire_budget(&self) -> usize {
+        96 + self.row.id.len()
+            + self.row.value.len()
+            + self.addr.len()
+            + self.row.blob.as_ref().map_or(0, Vec::len)
+            + self.aliases.iter().map(|a| a.len() + 10).sum::<usize>()
+    }
     pub fn node_aliases(&self) -> Option<&[String]> {
         self.has_nodes.then_some(self.aliases.as_slice())
     }
@@ -99,12 +107,13 @@ pub(crate) struct Write {
     pub record: Record,
     pub columns: Option<crate::relation::Columns>,
     pub parity: bool,
-    pub dependencies: Option<Vec<u64>>,
+    pub dependencies: Option<(Vec<u64>, Vec<u64>)>,
     pub reply: tokio::sync::oneshot::Sender<Result<CopyAck>>,
 }
 
 #[derive(Default)]
 struct MergeEffects {
+    queued: Option<(i64, Lane)>,
     event: Option<RowEvent>,
     inserted_blob: Option<tempfile::TempPath>,
     unlink: Option<i64>,
@@ -112,11 +121,30 @@ struct MergeEffects {
 
 // Prior holders for a required repair, and replacement dependencies when they changed.
 pub(crate) type RepairDelta<'a> =
-    dyn Fn(&str, Option<&[String]>, &str) -> (Option<Vec<u64>>, Option<Vec<u64>>) + 'a;
+    dyn Fn(i64, &str, Option<&[String]>, &str) -> (Option<Vec<u64>>, Option<Vec<u64>>) + 'a;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Repair = 0,
+    Fresh = 1,
+    Parked = 2,
+}
+
+pub(crate) struct ParityCompletion {
+    pub slot: i64,
+    pub deleted: Option<i64>,
+    pub known: Option<Vec<u64>>,
+    pub dependencies: Vec<u64>,
+    pub missing: Vec<u64>,
+    pub next: Option<Lane>,
+}
 
 pub(crate) struct Target {
     pub draining: bool,
     pub single_member: bool,
+    last_group: Option<std::time::Instant>,
+    // Lowest committed queue slot touched since the lane last woke.
+    pub dirty: std::sync::Arc<[std::sync::atomic::AtomicI64; 2]>,
     pub tables: std::sync::Arc<BTreeMap<String, Relation>>,
     db: Connection,
     dir: PathBuf,
@@ -136,6 +164,7 @@ impl Target {
         db.execute_batch("PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA wal_autocheckpoint=0;
+            PRAGMA journal_size_limit=67108864;
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB,has_nodes INTEGER NOT NULL DEFAULT 0);
             DROP INDEX IF EXISTS by_addr;
@@ -145,7 +174,11 @@ impl Target {
             DROP INDEX IF EXISTS alias_addr;
             CREATE TABLE IF NOT EXISTS __murm_dependencies(peer INTEGER,slot INTEGER REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS dependency_slot ON __murm_dependencies(slot);
+            CREATE TABLE IF NOT EXISTS __murm_home_due(peer INTEGER NOT NULL,slot INTEGER NOT NULL REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS home_due_slot ON __murm_home_due(slot);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE,known_holders TEXT);
+            CREATE TABLE IF NOT EXISTS __murm_repair_view(id INTEGER PRIMARY KEY, view BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
             ").map_err(err)?;
@@ -159,6 +192,17 @@ impl Target {
             tx.execute_batch("ALTER TABLE spread ADD COLUMN known_holders TEXT")
                 .map_err(err)?;
         }
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('spread') WHERE name='lane'")
+            .map_err(err)?
+            .exists([])
+            .map_err(err)?
+        {
+            tx.execute_batch("ALTER TABLE spread ADD COLUMN lane INTEGER NOT NULL DEFAULT 0")
+                .map_err(err)?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS spread_lane ON spread(lane,slot)")
+            .map_err(err)?;
         let has_nodes: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='has_nodes')",
@@ -233,6 +277,8 @@ impl Target {
         }
         Ok(Self {
             single_member: false,
+            last_group: None,
+            dirty: std::sync::Arc::new([i64::MAX.into(), i64::MAX.into()]),
             draining: false,
             db,
             dir,
@@ -290,6 +336,8 @@ impl Target {
             .map_err(err)?;
         Ok(Self {
             single_member: false,
+            last_group: None,
+            dirty: self.dirty.clone(),
             draining: false,
             db,
             dir: self.dir.clone(),
@@ -433,20 +481,82 @@ impl Target {
         &self,
         after_slot: i64,
         limit: usize,
-        pending: bool,
+        lane: Option<Lane>,
     ) -> Result<Vec<(i64, Record)>> {
-        let sql = if pending {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
+        self.batch_page(after_slot, limit, lane)
+            .map(|(rows, _)| rows)
+    }
+    pub fn batch_page(
+        &self,
+        after_slot: i64,
+        limit: usize,
+        lane: Option<Lane>,
+    ) -> Result<(Vec<(i64, Record)>, bool)> {
+        let sql = if lane.is_some() {
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread CROSS JOIN records USING(slot) WHERE lane=?3 AND spread.slot>?1 ORDER BY spread.slot LIMIT ?2"
         } else {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL FROM records WHERE slot>? ORDER BY slot LIMIT ?"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL FROM records WHERE slot>?1 AND ?3 IS NULL ORDER BY slot LIMIT ?2"
         };
         let mut q = self.db.prepare_cached(sql).map_err(err)?;
-        let mut rows = q.query(params![after_slot, limit as i64]).map_err(err)?;
+        let mut rows = q
+            .query(params![after_slot, limit as i64, lane.map(|l| l as i64)])
+            .map_err(err)?;
         let mut out = Vec::new();
+        let mut bytes = 0;
         while let Some(row) = rows.next().map_err(err)? {
-            out.push((row.get(0).map_err(err)?, self.record(row)?));
+            let record = self.record(row)?;
+            let size = record.wire_budget();
+            if !out.is_empty() && bytes + size > 1 << 20 {
+                return Ok((out, true));
+            }
+            bytes += size;
+            out.push((row.get(0).map_err(err)?, record));
         }
-        Ok(out)
+        let more = out.len() == limit;
+        Ok((out, more))
+    }
+    pub fn repair_view(&self) -> Result<Option<Vec<u8>>> {
+        self.db
+            .query_row("SELECT view FROM __murm_repair_view WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)
+    }
+    pub fn pending_sweep(&self) -> Result<Option<Vec<u8>>> {
+        self.db
+            .query_row("SELECT plan FROM __murm_sweep WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(err)
+    }
+    pub fn start_sweep(&self, bytes: &[u8]) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO __murm_sweep VALUES(1,?,0,0)",
+                [bytes],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+    pub fn sweep_cursor(&self) -> Result<(usize, i64)> {
+        self.db
+            .query_row("SELECT scan,slot FROM __murm_sweep WHERE id=1", [], |r| {
+                Ok((r.get::<_, u32>(0)? as usize, r.get(1)?))
+            })
+            .map_err(err)
+    }
+    pub fn advance_scan(&self) -> Result<()> {
+        self.db
+            .execute("UPDATE __murm_sweep SET scan=scan+1,slot=0", [])
+            .map_err(err)?;
+        Ok(())
+    }
+    pub fn save_repair_view(&self, bytes: &[u8]) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.execute("REPLACE INTO __murm_repair_view VALUES(1,?)", [bytes])
+            .map_err(err)?;
+        tx.execute("DELETE FROM __murm_sweep", []).map_err(err)?;
+        tx.commit().map_err(err)
     }
     fn record(&self, r: &rusqlite::Row<'_>) -> Result<Record> {
         let slot: i64 = r.get(0).map_err(err)?;
@@ -458,7 +568,7 @@ impl Target {
         let deleted: Option<i64> = r.get(5).map_err(err)?;
         let known: Option<String> = r.get(8).map_err(err)?;
         let value = match named(&self.tables, &id) {
-            _ if deleted.is_some() || known.is_some() => String::new(),
+            _ if deleted.is_some() => String::new(),
             Some((_, key, table)) => table.value(&self.db, key, false)?,
             None => r.get(3).map_err(err)?,
         };
@@ -513,6 +623,7 @@ impl Target {
         through: i64,
         limit: usize,
         delta: Option<&RepairDelta<'_>>,
+        audit: bool,
     ) -> Result<Option<i64>> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         let select = match peer {
@@ -533,35 +644,79 @@ impl Target {
             .map_err(err)?;
         for slot in &slots {
             if let Some(delta) = delta {
+                // A parked row may have been written under an intermediate live
+                // view, even if the before/after placements are identical.
+                tx.prepare_cached(
+                    "UPDATE spread SET lane=0,known_holders='[]' WHERE slot=? AND lane=2",
+                )
+                .map_err(err)?
+                .execute([slot])
+                .map_err(err)?;
                 let (id, addr, has_nodes): (String, String, bool) = tx
                     .prepare_cached("SELECT id,addr,has_nodes FROM records WHERE slot=?")
                     .map_err(err)?
                     .query_row([slot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(err)?;
                 let aliases = has_nodes.then(|| self.aliases(*slot)).transpose()?;
-                let (known, deps) = delta(
+                let (mut known, deps) = delta(
+                    *slot,
                     &addr,
                     aliases.as_deref(),
                     id.split_once('\0').map_or(id.as_str(), |(_, id)| id),
                 );
+                if audit {
+                    let saved = tx
+                        .prepare_cached("SELECT peer FROM __murm_dependencies WHERE slot=?")
+                        .map_err(err)?
+                        .query_map([slot], |r| r.get::<_, i64>(0).map(|id| id as u64))
+                        .map_err(err)?
+                        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+                        .map_err(err)?;
+                    if known.as_ref().is_some_and(|expected| {
+                        expected
+                            .iter()
+                            .copied()
+                            .collect::<std::collections::BTreeSet<_>>()
+                            == saved
+                            && deps
+                                .as_ref()
+                                .is_some_and(|deps| deps.iter().all(|p| saved.contains(p)))
+                    }) {
+                        continue;
+                    }
+                    known = Some(Vec::new());
+                }
                 if let Some(deps) = deps {
                     self.dependencies(*slot, &deps)?;
                 }
                 if let Some(known) = known {
                     // Overlapping deltas must check all holders. A pending full repair (NULL) wins.
                     tx.prepare_cached("INSERT INTO spread(slot,known_holders) VALUES(?1,?2)
-                        ON CONFLICT(slot) DO UPDATE SET known_holders='[]' WHERE known_holders IS NOT NULL")
+                        ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=2 THEN 0 ELSE lane END, known_holders=CASE WHEN known_holders IS NOT NULL THEN '[]' END")
                         .map_err(err)?.execute(params![slot, serde_json::to_string(&known).map_err(err)?]).map_err(err)?;
                 }
             } else {
-                tx.prepare_cached("INSERT OR REPLACE INTO spread(slot) VALUES(?)")
-                    .map_err(err)?
-                    .execute([slot])
-                    .map_err(err)?;
+                tx.prepare_cached(
+                    "INSERT INTO spread(slot,known_holders) VALUES(?,'[]')
+                    ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=2 THEN 0 ELSE lane END,
+                    known_holders=CASE WHEN lane<>1 THEN '[]' END",
+                )
+                .map_err(err)?
+                .execute([slot])
+                .map_err(err)?;
             }
         }
+        let last = slots.last().copied();
+        if let Some(slot) = last {
+            tx.execute("UPDATE __murm_sweep SET slot=?", [slot])
+                .map_err(err)?;
+        }
         tx.commit().map_err(err)?;
-        Ok(slots.last().copied())
+        if let Some(&first) = slots.first() {
+            self.dirty[Lane::Repair as usize]
+                .fetch_min(first, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(last)
     }
     fn dependencies(&self, slot: i64, peers: &[u64]) -> Result<()> {
         self.db
@@ -578,8 +733,67 @@ impl Target {
         }
         Ok(())
     }
+    fn remember_homes(&self, slot: i64, missing: &[u64]) -> Result<()> {
+        for &peer in missing {
+            self.db
+                .prepare_cached("INSERT OR IGNORE INTO __murm_home_due(peer,slot) VALUES(?,?)")
+                .map_err(err)?
+                .execute(params![peer as i64, slot])
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    // Level-triggered, including after restart: a return notification is only
+    // a hint. Seek once per waiting peer, not once per offline record. Transfer
+    // a bounded page to durable repair before consuming its home obligations.
+    pub fn wake_homes(&self, ready: impl Fn(u64) -> bool, limit: usize) -> Result<usize> {
+        let mut peer: Option<i64> = self
+            .db
+            .prepare_cached("SELECT min(peer) FROM __murm_home_due")
+            .map_err(err)?
+            .query_row([], |r| r.get(0))
+            .map_err(err)?;
+        while let Some(id) = peer {
+            if ready(id as u64) {
+                let tx = self.db.unchecked_transaction().map_err(err)?;
+                let slots = tx
+                    .prepare_cached(
+                        "SELECT slot FROM __murm_home_due WHERE peer=? ORDER BY slot LIMIT ?",
+                    )
+                    .map_err(err)?
+                    .query_map(params![id, limit as i64], |r| r.get::<_, i64>(0))
+                    .map_err(err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(err)?;
+                for slot in &slots {
+                    tx.prepare_cached("INSERT INTO spread(slot,lane,known_holders) VALUES(?,0,'[]')
+                        ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN lane=1 THEN 1 ELSE 0 END, known_holders=CASE WHEN lane<>1 THEN '[]' END")
+                        .map_err(err)?.execute([slot]).map_err(err)?;
+                    tx.prepare_cached("DELETE FROM __murm_home_due WHERE peer=? AND slot=?")
+                        .map_err(err)?
+                        .execute(params![id, slot])
+                        .map_err(err)?;
+                }
+                tx.commit().map_err(err)?;
+                if let Some(first) = slots.first() {
+                    self.dirty[Lane::Repair as usize]
+                        .fetch_min(*first, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(slots.len());
+            }
+            peer = self
+                .db
+                .prepare_cached("SELECT min(peer) FROM __murm_home_due WHERE peer>?")
+                .map_err(err)?
+                .query_row([id], |r| r.get(0))
+                .map_err(err)?;
+        }
+        Ok(0)
+    }
     pub fn clear_copy_work(&self) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.execute("DELETE FROM __murm_home_due", []).map_err(err)?;
         tx.prepare_cached("DELETE FROM spread")
             .map_err(err)?
             .execute([])
@@ -590,39 +804,73 @@ impl Target {
             .map_err(err)?;
         tx.commit().map_err(err)
     }
-    pub fn has_pending(&self) -> Result<bool> {
-        self.db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM spread)")
-            .map_err(err)?
-            .query_row([], |row| row.get(0))
-            .map_err(err)
+    pub fn pending_slots(&self, slots: &[i64], lane: Lane) -> Result<Vec<(i64, Record)>> {
+        let mut q=self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread JOIN records USING(slot) WHERE spread.slot=? AND lane=?").map_err(err)?;
+        let mut rows = Vec::new();
+        for &slot in slots {
+            let mut found = q.query(params![slot, lane as i64]).map_err(err)?;
+            if let Some(row) = found.next().map_err(err)? {
+                rows.push((slot, self.record(row)?));
+            }
+        }
+        Ok(rows)
     }
     pub fn complete_parity(
         &self,
-        records: impl Iterator<Item = (i64, Option<i64>, Option<Vec<u64>>, Vec<u64>)>,
+        lane: Lane,
+        records: impl Iterator<Item = ParityCompletion>,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
-        for (slot, deleted, known, peers) in records {
+        let mut stale = false;
+        for ParityCompletion {
+            slot,
+            deleted,
+            known,
+            dependencies,
+            missing,
+            next,
+        } in records
+        {
             let known = known
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(err)?;
             // A newer tombstone or a full sweep queued during delivery still needs its turn.
-            let removed = self
-                .db
-                .prepare_cached(
-                    "DELETE FROM spread WHERE slot=?1 AND known_holders IS ?3
-                 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)",
-                )
+            let sql = if next.is_some() {
+                "UPDATE spread SET lane=?5,known_holders='[]' WHERE slot=?1 AND known_holders IS ?3 AND lane=?4
+                 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)"
+            } else {
+                "DELETE FROM spread WHERE slot=?1 AND known_holders IS ?3 AND lane=?4 AND ?5 IS NULL
+                 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)"
+            };
+            let changed = tx
+                .prepare_cached(sql)
                 .map_err(err)?
-                .execute(params![slot, deleted, known])
+                .execute(params![
+                    slot,
+                    deleted,
+                    known,
+                    lane as i64,
+                    next.map(|l| l as i64)
+                ])
                 .map_err(err)?;
-            if removed != 0 {
-                self.dependencies(slot, &peers)?;
+            if changed != 0 {
+                self.dependencies(slot, &dependencies)?;
+                tx.prepare_cached("DELETE FROM __murm_home_due WHERE slot=?")
+                    .map_err(err)?
+                    .execute([slot])
+                    .map_err(err)?;
+                self.remember_homes(slot, &missing)?;
+            } else {
+                stale = true;
             }
         }
-        tx.commit().map_err(err)
+        tx.commit().map_err(err)?;
+        if stale {
+            return Err(err("parity work changed during copy"));
+        }
+        Ok(())
     }
     pub fn copy_status(&self, id: &str, deleted: Option<i64>) -> Result<Option<CopyAck>> {
         let stored = self
@@ -650,7 +898,14 @@ impl Target {
         self.write_available(batch, || None)
     }
 
-    pub fn write_available(&self, mut batch: Vec<Write>, mut next: impl FnMut() -> Option<Write>) {
+    pub fn foreground_batch(&mut self, batch: Vec<Write>, next: impl FnMut() -> Option<Write>) {
+        if batch.len() > 1 {
+            self.last_group = Some(std::time::Instant::now());
+        }
+        self.write_available(batch, next);
+    }
+
+    fn write_available(&self, mut batch: Vec<Write>, mut next: impl FnMut() -> Option<Write>) {
         if self.draining {
             for write in batch {
                 let _ = write.reply.send(Err(crate::not_connected(
@@ -739,21 +994,28 @@ impl Target {
         for write in batch {
             let result = match &commit {
                 Err(e) => Err(err(e)),
-                Ok(()) => results.next().unwrap().and_then(|(ack, effects)| {
-                    if let Some(mut path) = effects.inserted_blob {
-                        path.disable_cleanup(true);
-                    }
-                    if let Some(event) = effects.event {
-                        self.events.send(event);
-                    }
-                    if let Some(slot) = effects.unlink {
-                        fs::remove_file(self.dir.join(slot.to_string()))?;
-                    }
-                    Ok(ack)
-                }),
+                Ok(()) => results
+                    .next()
+                    .unwrap()
+                    .and_then(|(ack, effects)| self.publish_merge(ack, effects)),
             };
             let _ = write.reply.send(result);
         }
+    }
+    fn publish_merge(&self, ack: CopyAck, effects: MergeEffects) -> Result<CopyAck> {
+        if let Some((slot, lane)) = effects.queued {
+            self.dirty[lane as usize].fetch_min(slot, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(mut path) = effects.inserted_blob {
+            path.disable_cleanup(true);
+        }
+        if let Some(event) = effects.event {
+            self.events.send(event);
+        }
+        if let Some(slot) = effects.unlink {
+            fs::remove_file(self.dir.join(slot.to_string()))?;
+        }
+        Ok(ack)
     }
     fn compact_relation<'a, 'b>(
         &'a self,
@@ -803,6 +1065,9 @@ impl Target {
     // Never wait for another SQLite writer on a runtime worker. The queued
     // writer retries with the usual busy timeout if it finds a checkpoint.
     pub fn try_single(&self, r: &Record) -> Result<bool> {
+        if self.group_busy() {
+            return Ok(false);
+        }
         let Some((table, key, relation)) = self.compact_relation(r) else {
             return Ok(false);
         };
@@ -810,19 +1075,8 @@ impl Target {
             return Ok(false);
         }
         let _subscriptions = self.events.writing();
-        self.db
-            .busy_timeout(std::time::Duration::ZERO)
-            .map_err(err)?;
-        let tx = self.db.unchecked_transaction();
-        self.db
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(err)?;
-        let tx = match tx {
-            Ok(tx) => tx,
-            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
-                return Ok(false);
-            }
-            Err(e) => return Err(err(e)),
+        let Some(tx) = self.try_transaction()? else {
+            return Ok(false);
         };
         if !matches!(self.insert_compact(r, key, relation, false, None), Ok(true)) {
             return Ok(false);
@@ -833,6 +1087,37 @@ impl Target {
             self.events.send(event);
         }
         Ok(true)
+    }
+    fn try_transaction(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
+        self.db
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(err)?;
+        let tx = self.db.unchecked_transaction();
+        self.db
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(err)?;
+        match tx {
+            Ok(tx) => Ok(Some(tx)),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(None),
+            Err(e) => Err(err(e)),
+        }
+    }
+    pub fn try_first(&self, write: &Write) -> Result<Option<CopyAck>> {
+        if self.draining || self.group_busy() {
+            return Ok(None);
+        }
+        let _subscriptions = self.events.writing();
+        let Some(tx) = self.try_transaction()? else {
+            return Ok(None);
+        };
+        let mut effects = MergeEffects::default();
+        let ack = self.merge(write, &mut effects, None)?;
+        tx.commit().map_err(err)?;
+        self.publish_merge(ack, effects).map(Some)
+    }
+    fn group_busy(&self) -> bool {
+        self.last_group
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2))
     }
 
     fn merge(
@@ -920,6 +1205,7 @@ impl Target {
             effects.event = self.insert_event(table, key, relation)?;
             return Ok(CopyAck::Stored);
         }
+        let existing = old.is_some();
         let inserted = old.is_none() && r.deleted.is_none();
         let slot = if let Some((slot, addr, value, blob, deleted, digest, has_nodes)) = old {
             if self.aliases(slot)? != r.aliases {
@@ -969,6 +1255,14 @@ impl Target {
             if let Some((_, key, relation)) = named {
                 if r.deleted.is_some() {
                     relation.mark_deleted(tx, key)?;
+                } else if let Some(columns) = &write.columns {
+                    relation.insert_columns(
+                        tx,
+                        key,
+                        columns,
+                        false,
+                        crate::relation::InsertMode::Ordinary,
+                    )?;
                 } else {
                     relation.insert(tx, key, &r.row.value, false)?;
                 }
@@ -987,15 +1281,24 @@ impl Target {
             slot
         };
         if !self.single_member
-            && let Some(peers) = &write.dependencies
+            && let Some((peers, missing)) = &write.dependencies
         {
             self.dependencies(slot, peers)?;
+            self.remember_homes(slot, missing)?;
         }
         if write.parity && !self.single_member {
-            tx.prepare_cached("INSERT OR REPLACE INTO spread(slot) VALUES(?)")
-                .map_err(err)?
-                .execute([slot])
-                .map_err(err)?;
+            let lane = if write.dependencies.is_none() {
+                Lane::Fresh
+            } else {
+                Lane::Repair
+            };
+            tx.prepare_cached("INSERT INTO spread(slot,lane) VALUES(?,?)
+                ON CONFLICT(slot) DO UPDATE SET lane=CASE WHEN spread.lane=1 THEN 1 ELSE excluded.lane END,known_holders=NULL")
+                .map_err(err)?.execute(params![slot,lane as i64]).map_err(err)?;
+            // New slots increase monotonically. Only requeues can precede a reader's tail.
+            if existing {
+                effects.queued = Some((slot, lane));
+            }
         }
         if inserted && let Some((table, key, relation)) = named {
             effects.event = self.insert_event(table, key, relation)?;
@@ -1019,8 +1322,40 @@ impl Target {
         }))
     }
     pub fn discard(&mut self, id: &str, deleted: Option<i64>, release: bool) -> Result<()> {
+        self.discard_version(id, deleted, release, None)
+    }
+    pub fn discard_after_copy(&mut self, slot: i64, lane: Lane, record: &Record) -> Result<()> {
+        let known = record
+            .known_holders
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(err)?;
+        self.discard_version(
+            &record.row.id,
+            record.deleted,
+            false,
+            Some((slot, lane, known)),
+        )
+    }
+    fn discard_version(
+        &mut self,
+        id: &str,
+        deleted: Option<i64>,
+        release: bool,
+        expected: Option<(i64, Lane, Option<String>)>,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
+        if let Some((slot,lane,known)) = expected
+            && !tx.prepare_cached("SELECT 1 FROM spread JOIN records USING(slot) WHERE slot=? AND lane=? AND known_holders IS ? AND id=? AND deleted IS ?").map_err(err)?.exists(params![slot,lane as i64,known,id,deleted]).map_err(err)? {
+            return Err(err("copy version changed before discard"));
+        }
         if release {
+            if tx.prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NULL AND
+                (EXISTS(SELECT 1 FROM spread WHERE slot=records.slot) OR EXISTS(SELECT 1 FROM __murm_home_due WHERE slot=records.slot))")
+                .map_err(err)?.exists([id]).map_err(err)?{
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,"home delivery pending"));
+            }
             tx.prepare_cached("INSERT OR IGNORE INTO __murm_released VALUES(?)")
                 .map_err(err)?
                 .execute([id])
@@ -1054,7 +1389,7 @@ impl Target {
         let tx = self.db.transaction().map_err(err)?;
         let cutoff = now().saturating_sub(24 * 60 * 60);
         {
-            let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)").map_err(err)?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due)").map_err(err)?;
             for id in stmt
                 .query_map([cutoff], |r| r.get::<_, String>(0))
                 .map_err(err)?
@@ -1065,7 +1400,7 @@ impl Target {
             }
         }
         tx.prepare_cached(
-            "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)",
+            "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due)",
         )
         .map_err(err)?
         .execute([cutoff])
@@ -1127,9 +1462,11 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
         });
     }
     source.bind_legacy_nodes(&roster).unwrap();
-    source.queue_repair(None, 0, i64::MAX, 2, None).unwrap();
+    source
+        .queue_repair(None, 0, i64::MAX, 2, None, false)
+        .unwrap();
     let records: Vec<_> = source
-        .batch(0, 2, true)
+        .batch(0, 2, Some(Lane::Repair))
         .unwrap()
         .into_iter()
         .map(|(_, r)| r)
@@ -1168,8 +1505,141 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
         assert_eq!(roster.resolve(address.split_once('\0').unwrap().1), Some(3));
     }
     assert_eq!(
-        target.batch(0, 2, false).unwrap(),
-        source.batch(0, 2, false).unwrap()
+        target.batch(0, 2, None).unwrap(),
+        source.batch(0, 2, None).unwrap()
+    );
+}
+
+#[test]
+fn inline_first_copy_yields_a_busy_writer_without_consuming_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let lock = Connection::open(dir.path().join("stray.db")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (write, mut rx) = test_write("busy");
+    let now = std::time::Instant::now();
+    assert!(t.try_first(&write).unwrap().is_none());
+    assert!(now.elapsed() < std::time::Duration::from_millis(500));
+    lock.execute_batch("COMMIT").unwrap();
+    t.write_batch(vec![write]);
+    rx.try_recv().unwrap().unwrap().require_stored().unwrap();
+}
+
+#[test]
+fn fresh_and_offer_pages_stop_at_byte_budget_but_include_one_large_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    for (i, bytes) in [600000, 600000, 1200000].into_iter().enumerate() {
+        let (mut write, mut rx) = test_write(&i.to_string());
+        write.record.deleted = None;
+        write.record.row.value = "x".repeat(bytes);
+        t.write_batch(vec![write]);
+        rx.try_recv().unwrap().unwrap();
+    }
+    for lane in [Lane::Fresh, Lane::Repair] {
+        let mut cursor = 0;
+        for size in [600000, 600000, 1200000] {
+            let page = t.batch(cursor, 512, Some(lane)).unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].1.row.value.len(), size);
+            cursor = page[0].0;
+        }
+        t.db.execute_batch("UPDATE spread SET known_holders='[]',lane=0")
+            .unwrap();
+    }
+}
+
+#[test]
+fn killed_sweeps_resume_at_committed_slots_and_preserve_fresh_work() {
+    const CHILD: &str = "MURM_TEST_SWEEP_CHILD";
+    let open = |path: &std::path::Path| {
+        Target::open(path.into(), &Default::default(), Default::default()).unwrap()
+    };
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let mut t = open(&dir);
+        let (_, cursor) = t.sweep_cursor().unwrap();
+        t.queue_repair(None, cursor, i64::MAX, 1, None, false)
+            .unwrap();
+        std::fs::write(dir.join("committed"), []).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = open(dir.path());
+    for id in ["a", "b", "c", "fresh"] {
+        let (write, mut rx) = test_write(id);
+        t.write_batch(vec![write]);
+        rx.try_recv().unwrap().unwrap();
+    }
+    t.save_repair_view(b"old").unwrap();
+    for (before, after) in [("old", "hourly"), ("hourly", "heir"), ("heir", "return")] {
+        t.db.execute_batch("UPDATE spread SET lane=2 WHERE slot<=3")
+            .unwrap();
+        t.start_sweep(after.as_bytes()).unwrap();
+        for slot in 1..=2 {
+            drop(t);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "stray::killed_sweeps_resume_at_committed_slots_and_preserve_fresh_work",
+                ])
+                .env(CHILD, dir.path())
+                .spawn()
+                .unwrap();
+            let marker = dir.path().join("committed");
+            let start = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(child.try_wait().unwrap().is_none());
+                assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            std::fs::remove_file(marker).unwrap();
+            t = open(dir.path());
+            assert_eq!(t.sweep_cursor().unwrap(), (0, slot));
+            assert_eq!(t.pending_sweep().unwrap().unwrap(), after.as_bytes());
+            assert_eq!(t.repair_view().unwrap().unwrap(), before.as_bytes());
+            assert_eq!(
+                t.batch(0, 10, Some(Lane::Repair)).unwrap().len(),
+                slot as usize
+            );
+            assert_eq!(t.batch(0, 10, Some(Lane::Fresh)).unwrap().len(), 1);
+        }
+        t.queue_repair(None, 2, i64::MAX, 10, None, false).unwrap();
+        t.advance_scan().unwrap();
+        t.save_repair_view(after.as_bytes()).unwrap();
+        assert!(t.pending_sweep().unwrap().is_none());
+        assert_eq!(t.batch(0, 10, Some(Lane::Repair)).unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn hourly_sweep_wakes_parked_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut target =
+        Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let (write, mut reply) = test_write("parked");
+    target.write_batch(vec![write]);
+    reply.try_recv().unwrap().unwrap();
+    target
+        .db
+        .execute_batch("UPDATE spread SET lane=2,known_holders='[42]'")
+        .unwrap();
+    target
+        .queue_repair(None, 0, i64::MAX, 1, None, false)
+        .unwrap();
+    let page = target.batch(0, 1, Some(Lane::Repair)).unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(
+        page[0]
+            .1
+            .known_holders
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
     );
 }
 
@@ -1188,16 +1658,32 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         reply,
     }]);
     rx.try_recv().unwrap().unwrap();
-    target.queue_repair(None, 0, i64::MAX, 1, None).unwrap();
-    assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
+    target
+        .queue_repair(None, 0, i64::MAX, 1, None, false)
+        .unwrap();
+    assert_eq!(target.batch(0, 1, Some(Lane::Fresh)).unwrap().len(), 1);
     let slot = target.last_slot().unwrap();
     target
-        .complete_parity(std::iter::once((slot, tomb.deleted, None, vec![42])))
+        .complete_parity(
+            Lane::Fresh,
+            std::iter::once(ParityCompletion {
+                slot,
+                deleted: tomb.deleted,
+                known: None,
+                dependencies: vec![42],
+                missing: vec![],
+                next: None,
+            }),
+        )
         .unwrap();
-    target.queue_repair(Some(99), 0, i64::MAX, 1, None).unwrap();
-    assert!(target.batch(0, 1, true).unwrap().is_empty());
-    target.queue_repair(Some(42), 0, i64::MAX, 1, None).unwrap();
-    assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
+    target
+        .queue_repair(Some(99), 0, i64::MAX, 1, None, false)
+        .unwrap();
+    assert!(target.batch(0, 1, Some(Lane::Repair)).unwrap().is_empty());
+    target
+        .queue_repair(Some(42), 0, i64::MAX, 1, None, false)
+        .unwrap();
+    assert_eq!(target.batch(0, 1, Some(Lane::Repair)).unwrap().len(), 1);
     // An arriving replica can acknowledge a late live copy, but must keep its tombstone.
     let mut late = tomb.clone();
     late.deleted = None;
@@ -1211,6 +1697,9 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         reply,
     }]);
     rx.try_recv().unwrap().unwrap().require_stored().unwrap();
+    assert_eq!(target.lookup("id").unwrap(), Some(tomb.clone()));
+    // Late handoff ACK for the previous lane must not delete the new work.
+    assert!(target.discard_after_copy(slot, Lane::Fresh, &tomb).is_err());
     assert_eq!(target.lookup("id").unwrap(), Some(tomb.clone()));
     target.discard("id", tomb.deleted, false).unwrap();
     assert!(target.lookup("id").unwrap().is_none());
@@ -1299,7 +1788,7 @@ fn invalid_merge_rolls_back_only_its_own_row() {
     assert!(b.try_recv().unwrap().is_err());
     assert!(c.try_recv().unwrap().is_ok());
     assert!(target.lookup("bad").unwrap().is_none());
-    assert_eq!(target.batch(0, 10, true).unwrap().len(), 2);
+    assert_eq!(target.batch(0, 10, Some(Lane::Fresh)).unwrap().len(), 2);
 }
 
 #[test]
@@ -1321,7 +1810,122 @@ fn commit_failure_rejects_whole_batch_and_cleans_blob() {
         target.write_batch(vec![first, last]);
         assert!(a.try_recv().unwrap().is_err());
         assert!(b.try_recv().unwrap().is_err());
-        assert!(target.batch(0, 10, false).unwrap().is_empty());
+        assert!(target.batch(0, 10, None).unwrap().is_empty());
         assert_eq!(fs::read_dir(&target.dir).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_preserves_home_work_across_completion_and_wake() {
+    use std::{
+        io::{BufRead, Write as _},
+        process::{Command, Stdio},
+    };
+    const CHILD: &str = "MURM_TEST_HOME_CRASH_DIR";
+    const POINT: &str = "MURM_TEST_HOME_CRASH_POINT";
+    let open = |path: PathBuf| Target::open(path, &Default::default(), Default::default()).unwrap();
+    fn barrier() -> ! {
+        println!("home-work crash barrier");
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut t = open(dir.into());
+        let point = std::env::var(POINT).unwrap();
+        let (mut live, mut a) = test_write("live");
+        live.record.deleted = None;
+        let (tomb, mut b) = test_write("deleted");
+        t.write_batch(vec![live, tomb]);
+        a.try_recv().unwrap().unwrap();
+        b.try_recv().unwrap().unwrap();
+        let rows = t.batch(0, 2, Some(Lane::Fresh)).unwrap();
+        if point == "before-complete" {
+            t.db.commit_hook(Some(|| -> bool { barrier() })).unwrap();
+        }
+        t.complete_parity(
+            Lane::Fresh,
+            rows.into_iter().map(|(slot, r)| ParityCompletion {
+                slot,
+                deleted: r.deleted,
+                known: None,
+                dependencies: vec![42],
+                missing: vec![42],
+                next: r.deleted.map(|_| Lane::Parked),
+            }),
+        )
+        .unwrap();
+        if point == "after-complete" {
+            barrier();
+        }
+        if point == "before-wake" {
+            t.db.commit_hook(Some(|| -> bool { barrier() })).unwrap();
+        }
+        assert_eq!(t.wake_homes(|id| id == 42, 16).unwrap(), 2);
+        barrier();
+    }
+    for point in [
+        "before-complete",
+        "after-complete",
+        "before-wake",
+        "after-wake",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stray::sigkill_preserves_home_work_across_completion_and_wake",
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .env(POINT, point)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            output
+                .lines()
+                .map_while(Result::ok)
+                .any(|s| s.contains("home-work crash barrier")),
+            "child stopped before {point}"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut recovered = open(dir.path().into());
+        let count = |sql| {
+            recovered
+                .db
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let due = count("SELECT count(*) FROM __murm_home_due WHERE peer=42");
+        let fresh = count("SELECT count(*) FROM spread WHERE lane=1");
+        let parked = count("SELECT count(*) FROM spread WHERE lane=2");
+        let repair = count("SELECT count(*) FROM spread WHERE lane=0");
+        let expected = match point {
+            "before-complete" => (0, 2, 0, 0),
+            "after-wake" => (0, 0, 0, 2),
+            _ => (2, 0, 1, 0),
+        };
+        assert_eq!((due, fresh, parked, repair), expected, "{point}");
+        assert_eq!(
+            recovered.discard("live", None, true).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        recovered.wake_homes(|_| true, 16).unwrap();
+        assert_eq!(
+            recovered
+                .db
+                .query_row(
+                    "SELECT count(*) FROM spread JOIN records USING(slot) WHERE lane IN(0,1)",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
     }
 }

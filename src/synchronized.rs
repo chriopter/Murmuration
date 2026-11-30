@@ -37,16 +37,17 @@ pub enum Command {
         id: u64,
         heir: u64,
     },
+    SqlNext(Vec<Operation>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Ddl(String),
-    Changes(Vec<u8>),
+    Changes(#[serde(with = "crate::codec::bytes")] Vec<u8>),
 }
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Sql { .. } => "synced SQL",
+            Self::Sql { .. } | Self::SqlNext(_) => "synced SQL",
             Self::Admit { .. } => "admit",
             Self::Remove(_) => "remove",
             Self::Retire { .. } => "retire",
@@ -109,6 +110,7 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA wal_autocheckpoint=0;
+             PRAGMA journal_size_limit=67108864;
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);",
@@ -118,6 +120,7 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA wal_autocheckpoint=0;
+             PRAGMA journal_size_limit=67108864;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
         )
@@ -170,160 +173,194 @@ impl Store {
         }
     }
 
-    pub async fn prepare_async(
+    // Each request sees the successful prefix in one speculative transaction.
+    // Stop at the first error: even ON CONFLICT ROLLBACK cannot invalidate the
+    // changesets already captured. The remaining requests see the committed prefix.
+    pub async fn prepare_group(
         &self,
-        statements: crate::value::Statements,
-    ) -> Result<(Command, crate::value::Results)> {
+        requests: Vec<Arc<crate::value::Statements>>,
+    ) -> Result<(Vec<Command>, Vec<Result<crate::value::Results>>)> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.prepare(&statements))
-            .await
-            .map_err(err)?
-    }
-
-    pub fn prepare(
-        &self,
-        statements: &crate::value::Statements,
-    ) -> Result<(Command, crate::value::Results)> {
-        use rusqlite::fallible_iterator::FallibleIterator;
-        use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
-        let c = self.meta.lock().unwrap();
-        let base = meta(&c, "sql_index")?.unwrap_or(0);
-        let mut app = self.app.lock().unwrap();
-        drop(c);
-        let db = &mut *app;
-        db.execute_batch("BEGIN").map_err(err)?;
-        let ddl = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        use std::sync::atomic::Ordering::Relaxed;
-        let internal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let extracting = internal.clone();
-        let flag = ddl.clone();
-        db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
-            Savepoint {
-                savepoint_name: "changeset",
-                ..
-            } if extracting.load(Relaxed) => Authorization::Allow,
-            Pragma {
-                pragma_name: "table_xinfo",
-                ..
-            } => Authorization::Allow,
-            Attach { .. }
-            | Detach { .. }
-            | Pragma { .. }
-            | Transaction { .. }
-            | Savepoint { .. }
-            | CreateVtable { .. }
-            | DropVtable { .. }
-            | Analyze { .. } => Authorization::Deny,
-            _ if ctx.database_name == Some("temp") => Authorization::Deny,
-            CreateTable { .. }
-            | AlterTable { .. }
-            | DropTable { .. }
-            | CreateIndex { .. }
-            | DropIndex { .. }
-            | CreateTrigger { .. }
-            | DropTrigger { .. }
-            | CreateView { .. }
-            | DropView { .. } => {
-                flag.store(true, Relaxed);
-                Authorization::Allow
-            }
-            _ => Authorization::Allow,
-        }))
-        .map_err(err)?;
-        let result = (|| {
-            let mut operations = Vec::new();
-            let mut results = Vec::new();
-            let mut capture = None;
-            let flush = |capture: Capture, ops: &mut Vec<Operation>| {
-                internal.store(true, Relaxed);
-                let result = capture.finish(ops);
-                internal.store(false, Relaxed);
-                result
-            };
-            for (sql, args) in statements {
-                let mut returned = Vec::new();
-                let mut changes = 0;
-                let mut batch = rusqlite::Batch::new(db, sql);
-                let mut offset = 0;
-                loop {
-                    ddl.store(false, Relaxed);
-                    let Some(mut stmt) = batch.next().map_err(err)? else {
-                        break;
-                    };
-                    let is_ddl = ddl.load(Relaxed);
-                    if is_ddl {
-                        if let Some(c) = capture.take() {
-                            flush(c, &mut operations)?;
+        tokio::task::spawn_blocking(move || {
+            let meta_db = store.meta.lock().unwrap();
+            let base = meta(&meta_db, "sql_index")?.unwrap_or(0);
+            let mut app = store.app.lock().unwrap();
+            drop(meta_db);
+            app.execute_batch("BEGIN").map_err(err)?;
+            let mut commands = Vec::new();
+            let mut replies = Vec::new();
+            let mut bytes = 0;
+            for statements in requests {
+                match prepare_sql(&mut app, &statements) {
+                    Ok((operations, result)) => {
+                        bytes += operations
+                            .iter()
+                            .map(|op| match op {
+                                Operation::Ddl(sql) => sql.len(),
+                                Operation::Changes(b) => b.len(),
+                            })
+                            .sum::<usize>();
+                        commands.push(if commands.is_empty() {
+                            Command::Sql { base, operations }
+                        } else {
+                            Command::SqlNext(operations)
+                        });
+                        replies.push(Ok(result));
+                        // Bound speculative state independently of the streaming replication page.
+                        if bytes >= 4 << 20 {
+                            break;
                         }
-                    } else if capture.is_none() {
-                        capture = Some(Capture::new(db)?);
                     }
-                    let end = offset + stmt.parameter_count();
-                    let params = args
-                        .get(offset..end)
-                        .ok_or_else(|| err("missing SQL parameters"))?;
-                    if is_ddl {
-                        validate_ddl(
-                            db,
-                            &stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?,
-                        )?;
+                    Err(e) => {
+                        replies.push(Err(e));
+                        break;
                     }
-                    let cols = stmt.column_count();
-                    let write = !is_ddl && !stmt.readonly();
-                    let before = db.total_changes();
-                    let mut rows = stmt
-                        .query(rusqlite::params_from_iter(params.iter().map(|p| &p.0)))
-                        .map_err(err)?;
-                    while let Some(row) = rows.next().map_err(err)? {
-                        returned.push(
-                            (0..cols)
-                                .map(|i| row.get(i).map(crate::value::Bound))
-                                .collect::<rusqlite::Result<Vec<_>>>()
-                                .map_err(err)?,
-                        );
-                    }
-                    drop(rows);
-                    if write && db.total_changes() != before {
-                        changes += db.changes();
-                    }
-                    if is_ddl {
-                        let sql = stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?;
-                        operations.push(Operation::Ddl(sql));
-                    }
-                    offset = end;
                 }
-                if offset != args.len() {
-                    return Err(err("unused SQL parameters"));
-                }
-                results.push((changes, returned));
             }
-            if let Some(c) = capture {
-                flush(c, &mut operations)?;
+            if !app.is_autocommit() {
+                app.execute_batch("ROLLBACK").map_err(err)?;
             }
-            // Preparing rolls back instead of committing, so check deferred constraints here.
-            let mut deferred = 0;
-            let mut unused = 0;
-            unsafe {
-                Capture::check(rusqlite::ffi::sqlite3_db_status(
-                    db.handle(),
-                    rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
-                    &mut deferred,
-                    &mut unused,
-                    0,
-                ))?;
-            }
-            if deferred != 0 {
-                return Err(err("FOREIGN KEY constraint failed"));
-            }
-            Ok((Command::Sql { base, operations }, results))
-        })();
-        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-            .map_err(err)?;
-        if !db.is_autocommit() {
-            db.execute_batch("ROLLBACK").map_err(err)?;
-        }
-        result
+            Ok((commands, replies))
+        })
+        .await
+        .map_err(err)?
     }
+}
+
+fn prepare_sql(
+    db: &mut Connection,
+    statements: &crate::value::Statements,
+) -> Result<(Vec<Operation>, crate::value::Results)> {
+    use rusqlite::fallible_iterator::FallibleIterator;
+    use rusqlite::hooks::{AuthAction::*, AuthContext, Authorization};
+    let ddl = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::atomic::Ordering::Relaxed;
+    let internal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let extracting = internal.clone();
+    let flag = ddl.clone();
+    db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+        Savepoint {
+            savepoint_name: "changeset",
+            ..
+        } if extracting.load(Relaxed) => Authorization::Allow,
+        Pragma {
+            pragma_name: "table_xinfo",
+            ..
+        } => Authorization::Allow,
+        Attach { .. }
+        | Detach { .. }
+        | Pragma { .. }
+        | Transaction { .. }
+        | Savepoint { .. }
+        | CreateVtable { .. }
+        | DropVtable { .. }
+        | Analyze { .. } => Authorization::Deny,
+        _ if ctx.database_name == Some("temp") => Authorization::Deny,
+        CreateTable { .. }
+        | AlterTable { .. }
+        | DropTable { .. }
+        | CreateIndex { .. }
+        | DropIndex { .. }
+        | CreateTrigger { .. }
+        | DropTrigger { .. }
+        | CreateView { .. }
+        | DropView { .. } => {
+            flag.store(true, Relaxed);
+            Authorization::Allow
+        }
+        _ => Authorization::Allow,
+    }))
+    .map_err(err)?;
+    let result = (|| {
+        let mut operations = Vec::new();
+        let mut results = Vec::new();
+        let mut capture = None;
+        let flush = |capture: Capture, ops: &mut Vec<Operation>| {
+            internal.store(true, Relaxed);
+            let result = capture.finish(ops);
+            internal.store(false, Relaxed);
+            result
+        };
+        for (sql, args) in statements {
+            let mut returned = Vec::new();
+            let mut changes = 0;
+            let mut batch = rusqlite::Batch::new(db, sql);
+            let mut offset = 0;
+            loop {
+                ddl.store(false, Relaxed);
+                let Some(mut stmt) = batch.next().map_err(err)? else {
+                    break;
+                };
+                let is_ddl = ddl.load(Relaxed);
+                if is_ddl {
+                    if let Some(c) = capture.take() {
+                        flush(c, &mut operations)?;
+                    }
+                } else if capture.is_none() {
+                    capture = Some(Capture::new(db)?);
+                }
+                let end = offset + stmt.parameter_count();
+                let params = args
+                    .get(offset..end)
+                    .ok_or_else(|| err("missing SQL parameters"))?;
+                if is_ddl {
+                    validate_ddl(
+                        db,
+                        &stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?,
+                    )?;
+                }
+                let cols = stmt.column_count();
+                let write = !is_ddl && !stmt.readonly();
+                let before = db.total_changes();
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(params.iter().map(|p| &p.0)))
+                    .map_err(err)?;
+                while let Some(row) = rows.next().map_err(err)? {
+                    returned.push(
+                        (0..cols)
+                            .map(|i| row.get(i).map(crate::value::Bound))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(err)?,
+                    );
+                }
+                drop(rows);
+                if write && db.total_changes() != before {
+                    changes += db.changes();
+                }
+                if is_ddl {
+                    let sql = stmt.expanded_sql().ok_or_else(|| err("missing DDL text"))?;
+                    operations.push(Operation::Ddl(sql));
+                }
+                offset = end;
+            }
+            if offset != args.len() {
+                return Err(err("unused SQL parameters"));
+            }
+            results.push((changes, returned));
+        }
+        if let Some(c) = capture {
+            flush(c, &mut operations)?;
+        }
+        // Preparing rolls back instead of committing, so check deferred constraints here.
+        let mut deferred = 0;
+        let mut unused = 0;
+        unsafe {
+            Capture::check(rusqlite::ffi::sqlite3_db_status(
+                db.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+                &mut deferred,
+                &mut unused,
+                0,
+            ))?;
+        }
+        if deferred != 0 {
+            return Err(err("FOREIGN KEY constraint failed"));
+        }
+        Ok((operations, results))
+    })();
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .map_err(err)?;
+    result
 }
 
 // EXPLAIN exposes functions evaluated by the DDL itself. Defaults stored in
@@ -697,10 +734,11 @@ fn apply_sql(
     Ok(())
 }
 
-impl RaftLogReader<C> for Store {
-    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + OptionalSend>(
-        &mut self,
-        r: R,
+impl Store {
+    async fn log_entries(
+        &self,
+        r: impl RangeBounds<u64>,
+        max_bytes: usize,
     ) -> Result<Vec<EntryOf<C>>> {
         let lo = match r.start_bound() {
             Bound::Unbounded => 0,
@@ -719,15 +757,36 @@ impl RaftLogReader<C> for Store {
             let mut s = c
                 .prepare_cached("SELECT entry FROM raft_log WHERE idx BETWEEN ? AND ? ORDER BY idx")
                 .map_err(err)?;
-            s.query_map(params![lo as i64, hi.min(i64::MAX as u64) as i64], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .map_err(err)?
-            .map(|b| crate::codec::from_slice(&b.map_err(err)?))
-            .collect()
+            let mut rows = s
+                .query(params![lo as i64, hi.min(i64::MAX as u64) as i64])
+                .map_err(err)?;
+            let mut remaining = max_bytes;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next().map_err(err)? {
+                let bytes = row.get_ref(0).map_err(err)?.as_blob().map_err(err)?;
+                if !entries.is_empty() && bytes.len() > remaining {
+                    break;
+                }
+                entries.push(crate::codec::from_slice(bytes)?);
+                remaining = remaining.saturating_sub(bytes.len());
+            }
+            Ok(entries)
         })
         .await
         .map_err(err)?
+    }
+}
+impl RaftLogReader<C> for Store {
+    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        r: R,
+    ) -> Result<Vec<EntryOf<C>>> {
+        self.log_entries(r, usize::MAX).await
+    }
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> Result<Vec<EntryOf<C>>> {
+        // A stream can pipeline pages. Keep a large changeset on its own
+        // rather than making the next application wait behind a megabyte.
+        self.log_entries(start..end, 64 << 10).await
     }
     async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>> {
         let meta_db = self.meta.clone();
@@ -911,27 +970,25 @@ impl RaftStateMachine<C> for Store {
                 for (e, reply) in batch {
                     let id = e.log_id();
                     use openraft::impls::EntryPayload::*;
+                    let mut apply = |base: u64, operations: Vec<Operation>| -> Result<bool> {
+                        if base != meta(&tx, "sql_index")?.unwrap_or(0) {
+                            Ok(false)
+                        } else {
+                            apply_sql(&app_tx, id.index, operations, &store.events, &mut pending)?;
+                            set(&tx, "sql_index", &id.index)?;
+                            Ok(true)
+                        }
+                    };
                     let won = match e.payload {
                         Blank => true,
                         Membership(m) => {
                             set(&tx, "members", &StoredMembership::new(Some(id), m))?;
                             true
                         }
-                        Normal(Command::Sql { base, operations }) => {
-                            if base != meta(&tx, "sql_index")?.unwrap_or(0) {
-                                false
-                            } else {
-                                apply_sql(
-                                    &app_tx,
-                                    id.index,
-                                    operations,
-                                    &store.events,
-                                    &mut pending,
-                                )?;
-                                set(&tx, "sql_index", &id.index)?;
-                                true
-                            }
-                        }
+                        Normal(Command::Sql { base, operations }) => apply(base, operations)?,
+                        // client_write_many admits consecutive entries atomically. A stale
+                        // or discarded prefix cannot authorize a speculative suffix.
+                        Normal(Command::SqlNext(operations)) => apply(id.index - 1, operations)?,
                         Normal(
                             cmd @ (Command::Invite { .. }
                             | Command::Admit { .. }

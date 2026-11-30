@@ -47,6 +47,7 @@ Stay on their node. Never copied, never read by other nodes.
 - **Leave:** `leave` hands over leadership and this node's stray copies first, then stops. Writes continue. While leaving, `leaving()` is true so the app can send clients elsewhere.
 - **Remove:** `remove <id>` takes a dead node out and gives it one live heir; its stray copies are rebuilt from the other holders.
 - **Retries are safe:** a join retried after a lost answer, or during an election, is taken as joined.
+- **Brief outages:** `[cluster] repair_grace_secs` (default 60; 0 disables it) delays moving settled stray rows to substitutes after a holder becomes unreachable. New rows and deletes use live substitutes immediately. If a second holder fails leaving only one live copy, repair starts immediately. After expiry ordinary repair resumes. A return inside grace catches up missing work. A copy or tombstone can leave the delivery queue only after acknowledgements from every current ideal holder or a durable record of which holders are still owed that version. Returning holders wake those records even after a writer restart. A substitute stays until hand-back is acknowledged; `forget_local` returns a retryable error while delivery is pending. Restarting an observer preserves its original deadline; intentional departure and removal do not wait.
 - **Repair:** a returning node catches up synced data from the log and stray copies from its peers. A full repair check runs every hour; after a peer comes back only the rows it touches are checked.
 
 ## Transport

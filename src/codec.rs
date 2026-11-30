@@ -62,3 +62,19 @@ fn round_trips_bytes_copy_ack_and_nested_options() {
     let dec: Vec<Option<Option<u64>>> = from_slice(&enc).unwrap();
     assert_eq!(dec, nested);
 }
+
+// Postcard's byte slice has the same length-prefixed wire representation as a
+// Vec<u8>, but copies the payload in bulk instead of visiting each byte.
+pub(crate) mod bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(value)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        if d.is_human_readable() {
+            Vec::<u8>::deserialize(d)
+        } else {
+            <&[u8]>::deserialize(d).map(<[u8]>::to_vec)
+        }
+    }
+}

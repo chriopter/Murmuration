@@ -26,8 +26,13 @@ pub struct NodeConfig {
 pub struct ClusterConfig {
     pub voters: usize,
     pub seeds: Vec<String>,
+    #[serde(default = "default_repair_grace")]
+    pub repair_grace_secs: u32,
 }
-#[derive(Clone, Debug, Deserialize)]
+fn default_repair_grace() -> u32 {
+    60
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parity {
     pub nodes: Option<std::num::NonZeroUsize>,
@@ -179,5 +184,27 @@ fn rejects_obsolete_table_options() {
             Config::from_toml(&format!("{example}\n[tables.old]\n{rule}")).is_err(),
             "{rule}"
         );
+    }
+}
+
+#[test]
+fn repair_grace_defaults_to_sixty_and_accepts_only_unsigned_seconds() {
+    let example = include_str!("../murmur.example.toml");
+    assert_eq!(
+        Config::from_toml(example)
+            .unwrap()
+            .cluster
+            .repair_grace_secs,
+        60
+    );
+    let parse = |value: &str| {
+        Config::from_toml(&example.replace(
+            "[cluster]",
+            &format!("[cluster]\nrepair_grace_secs={value}"),
+        ))
+    };
+    assert_eq!(parse("0").unwrap().cluster.repair_grace_secs, 0);
+    for invalid in ["-1", "2.5", "4294967296"] {
+        assert!(parse(invalid).is_err());
     }
 }

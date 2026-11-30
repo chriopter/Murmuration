@@ -9,6 +9,7 @@ key      = "node.key"               # own key, created on first start
 
 [cluster]
 voters = 5                          # the closest nodes elect the leader
+# repair_grace_secs = 60            # unsigned seconds; 0 repairs immediately
 seeds  = ["fra-1.example.net:7400"] # nodes to contact at start
 
 [tables.account]                    # synced: agreed by all nodes via the leader
