@@ -85,6 +85,8 @@ struct Inner {
     raft: Group,
     target: Arc<Mutex<Target>>,
     query_readers: Arc<crate::query::Readers>,
+    relations: Arc<BTreeMap<String, crate::relation::Relation>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     checkpoints: Mutex<Vec<crate::checkpoint::Checkpoint>>,
     writes: tokio::sync::mpsc::Sender<Write>,
     parity_writes: tokio::sync::mpsc::Sender<ParityWrite>,
@@ -285,70 +287,78 @@ impl Node {
         .map_err(err)?;
         let (stop, mut rx) = watch::channel(false);
         target.draining = roster.is_retired(peer.id);
+        let relations = target.tables.clone();
         let target = Arc::new(Mutex::new(target));
         let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
         let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
         let writer_target = target.clone();
-        let writer = tokio::spawn(async move {
-            let mut last_replica = Instant::now();
-            loop {
-                let mut first = Vec::new();
-                let replica = tokio::select! {
-                    biased;
-                    n = queued.recv_many(&mut first, 256) => {
-                        if n == 0 { break }
-                        (last_replica.elapsed() >= Duration::from_millis(4))
-                            .then(|| replicas.try_recv().ok()).flatten()
+        let writer_store = links.store.clone();
+        let mut writer_stop = stop.subscribe();
+        let runtime = tokio::runtime::Handle::current();
+        let writer = std::thread::Builder::new()
+            .name("stray-writer".into())
+            .spawn(move || {
+                let mut last_replica = Instant::now();
+                loop {
+                    let mut first = Vec::new();
+                    let next = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = writer_stop.changed() => None,
+                            n = queued.recv_many(&mut first, 256) => {
+                                if n == 0 { return None }
+                                Some((last_replica.elapsed() >= Duration::from_millis(4))
+                                    .then(|| replicas.try_recv().ok()).flatten())
+                            }
+                            job = replicas.recv() => {
+                                job.map(Some)
+                            }
+                        }
+                    });
+                    let Some(replica) = next else { break };
+                    if replica.is_some() {
+                        last_replica = Instant::now();
                     }
-                    job = replicas.recv() => {
-                        let Some(job) = job else { break };
-                        Some(job)
-                    }
-                };
-                if replica.is_some() {
-                    last_replica = Instant::now();
-                }
-                let target = writer_target.clone();
-                (queued, replicas) = tokio::task::spawn_blocking(move || {
-                    let mut target = target.lock().unwrap();
-                    // Include first copies queued while waiting for the blocking thread or lock.
-                    while first.len() < 256 {
-                        let Ok(write) = queued.try_recv() else { break };
-                        first.push(write);
-                    }
-                    if !first.is_empty() {
-                        target.write_batch(first);
-                    }
-                    if let Some(job) = replica {
-                        let mut merges = Vec::new();
-                        for job in std::iter::once(job)
-                            .chain(std::iter::from_fn(|| replicas.try_recv().ok()))
-                            .take(32)
-                        {
-                            match job {
-                                ParityWrite::Merge(rows) => merges.extend(rows),
-                                ParityWrite::Maintenance(work) => {
-                                    if !merges.is_empty() {
-                                        target.write_batch(std::mem::take(&mut merges));
+                    {
+                        let mut target = writer_target.lock().unwrap();
+                        target.single_member = writer_store.roster().peers.len() == 1;
+                        // Include arrivals while the writer was acquiring the lock.
+                        while first.len() < 256 {
+                            let Ok(write) = queued.try_recv() else { break };
+                            first.push(write);
+                        }
+                        if !first.is_empty() {
+                            target.write_available(first, || queued.try_recv().ok());
+                        }
+                        if let Some(job) = replica {
+                            let mut merges = Vec::new();
+                            for job in std::iter::once(job)
+                                .chain(std::iter::from_fn(|| replicas.try_recv().ok()))
+                                .take(32)
+                            {
+                                match job {
+                                    ParityWrite::Merge(rows) => merges.extend(rows),
+                                    ParityWrite::Maintenance(work) => {
+                                        if !merges.is_empty() {
+                                            target.write_batch(std::mem::take(&mut merges));
+                                        }
+                                        work(&mut target);
                                     }
-                                    work(&mut target);
+                                }
+                                if merges.len() >= 256 {
+                                    break;
                                 }
                             }
-                            if merges.len() >= 256 {
-                                break;
+                            if !merges.is_empty() {
+                                target.write_batch(merges);
                             }
                         }
-                        if !merges.is_empty() {
-                            target.write_batch(merges);
-                        }
                     }
-                    (queued, replicas)
-                })
-                .await
-                .expect("stray writer panicked");
-            }
-        });
+                }
+            })?;
         let n = Self(Arc::new(Inner {
+            writer: Mutex::new(Some(writer)),
+            relations,
             query_readers: Arc::new(crate::query::Readers::new(
                 cfg.node.data_dir.join("stray.db"),
             )),
@@ -400,7 +410,7 @@ impl Node {
         n.0.tasks
             .lock()
             .unwrap()
-            .extend([server, heart, maintenance, parity, writer]);
+            .extend([server, heart, maintenance, parity]);
         if matches!(mode, Launch::Start) && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
@@ -679,6 +689,9 @@ impl Node {
             written: crate::stray::write_time(),
             deleted: None,
         };
+        if roster.peers.len() == 1 && !roster.is_retired(self.id()) {
+            return self.first_copy(record).await;
+        }
         let mut tried = BTreeSet::new();
         let mut last_err = None;
         for _ in 0..2 {
@@ -939,8 +952,22 @@ impl Node {
                         (roster.clone(), live.clone()),
                     )
                 });
-                if self.queue_repairs(scans, delta).await.is_ok() {
-                    self.0.parity_work.notify_one();
+                let queued = if roster.peers.len() == 1 {
+                    let store = self.0.links.store.clone();
+                    self.parity_write(move |t| {
+                        if store.roster().peers.len() == 1 {
+                            t.clear_copy_work()?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                } else {
+                    self.queue_repairs(scans, delta).await
+                };
+                if queued.is_ok() {
+                    if roster.peers.len() > 1 {
+                        self.0.parity_work.notify_one();
+                    }
                     if full {
                         last_full_sweep = Instant::now();
                     }
@@ -962,12 +989,41 @@ impl Node {
             }
         }
     }
+    async fn index_standalone_rows(&self) -> Result<()> {
+        for (table, relation) in self.0.relations.iter() {
+            if !relation.compact {
+                continue;
+            }
+            let name = table.clone();
+            let Some(through) = self
+                .with_target(move |t| t.compact_high_water(&name))
+                .await?
+            else {
+                continue;
+            };
+            let mut first = i64::MIN;
+            while first <= through {
+                let name = table.clone();
+                let last = self
+                    .parity_write(move |t| {
+                        t.index_compact_page(&name, first, through, REPAIR_BATCH_SIZE)
+                    })
+                    .await?;
+                let Some(last) = last else { break };
+                first = last + 1;
+            }
+        }
+        Ok(())
+    }
     async fn queue_repairs(
         &self,
         scans: Vec<Option<u64>>,
         delta: Option<(PlacementView, PlacementView)>,
     ) -> Result<()> {
         // Bound the sweep even when new first copies are arriving continuously.
+        if scans.contains(&None) {
+            self.index_standalone_rows().await?;
+        }
         let through = self.with_target(|t| t.last_slot()).await?;
         for peer in scans {
             let mut after = 0;
@@ -1053,10 +1109,39 @@ impl Node {
         (holders, deps)
     }
     async fn first_copy(&self, record: Record) -> Result<()> {
+        // Check membership while holding the same mutex as the repair scan.
+        // A row written beyond the scan's high-water mark must queue copies.
+        if self.0.writes.capacity() == self.0.writes.max_capacity()
+            && !self.0.writes.is_closed()
+            && self.0.links.store.roster().peers.len() == 1
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+            && let Ok(target) = self.0.target.try_lock()
+            && self.0.links.store.roster().peers.len() == 1
+            && target.try_single(&record)?
+        {
+            return Ok(());
+        }
+        // Decode independent client payloads before entering the serialized
+        // writer. Existing IDs still go through the immutable merge check.
+        let columns = record
+            .row
+            .id
+            .split_once('\0')
+            .and_then(|(table, _)| self.0.relations.get(table))
+            .filter(|t| {
+                t.compact_inserts
+                    && !record.has_nodes
+                    && record.deleted.is_none()
+                    && record.path.is_none()
+                    && self.0.links.store.roster().peers.len() == 1
+            })
+            .and_then(|t| t.decode(&record.row.value).ok());
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.0
             .writes
             .send(Write {
+                columns,
                 record,
                 parity: true,
                 dependencies: None,
@@ -1065,7 +1150,9 @@ impl Node {
             .await
             .map_err(err)?;
         rx.await.map_err(err)??.require_stored()?;
-        self.0.parity_work.notify_one();
+        if self.0.links.store.roster().peers.len() > 1 {
+            self.0.parity_work.notify_one();
+        }
         Ok(())
     }
 
@@ -1340,6 +1427,7 @@ impl Node {
             let parity = !holders.contains(&self.id());
             wake |= parity;
             writes.push(Write {
+                columns: None,
                 record,
                 parity,
                 dependencies: Some(dependencies),
@@ -1791,12 +1879,15 @@ impl Node {
         id: &str,
         hint_nodes: &[&str],
     ) -> Result<Option<Row>> {
+        if let Some(hit) = self.local_row(table, id)? {
+            return Ok(hit);
+        }
         let roster = self.0.links.store.roster();
         let hints: Vec<_> = hint_nodes
             .iter()
             .filter_map(|name| roster.binding_id(name))
             .collect();
-        self.get_stray_from_ids(table, id, &hints).await
+        self.remote_row(table, id, &hints).await
     }
 
     pub async fn get_stray_from_ids(
@@ -1805,9 +1896,36 @@ impl Node {
         id: &str,
         hint_nodes: &[u64],
     ) -> Result<Option<Row>> {
-        if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
-            return Err(err("expected stray table"));
+        if let Some(hit) = self.local_row(table, id)? {
+            return Ok(hit);
         }
+        self.remote_row(table, id, hint_nodes).await
+    }
+
+    // Outer None is a local miss. A tombstone is a definitive Some(None).
+    fn local_row(&self, table: &str, id: &str) -> Result<Option<Option<Row>>> {
+        let relation = self
+            .0
+            .relations
+            .get(table)
+            .ok_or_else(|| err("expected stray table"))?;
+        let db = self.0.query_readers.point()?;
+        if let Some(value) = relation.point(db, id)? {
+            return Ok(Some(Some(Row {
+                id: id.into(),
+                value,
+                blob: None,
+            })));
+        }
+        let tomb = db
+            .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
+            .map_err(err)?
+            .exists([format!("{table}\0{id}")])
+            .map_err(err)?;
+        Ok(tomb.then_some(None))
+    }
+
+    async fn remote_row(&self, table: &str, id: &str, hint_nodes: &[u64]) -> Result<Option<Row>> {
         let key = format!("{table}\0{id}");
         let row = |hit: Record| {
             if hit.deleted.is_some() {
@@ -1816,9 +1934,6 @@ impl Node {
                 unqualify_row(hit.row).map(Some)
             }
         };
-        if let Some(hit) = self.lookup(self.id(), &key).await? {
-            return row(hit);
-        }
         let roster = self.0.links.store.roster();
         let hint_nodes: Vec<_> = hint_nodes
             .iter()
@@ -2117,6 +2232,7 @@ impl Node {
             Ok(())
         })
         .await?;
+        self.index_standalone_rows().await?;
         let peers: Vec<_> = self
             .live_members()
             .into_iter()
@@ -2188,9 +2304,15 @@ impl Node {
         }
         let stopped = self.0.raft.shutdown().await.map_err(err);
         let checkpoints = std::mem::take(&mut *self.0.checkpoints.lock().unwrap());
-        tokio::task::spawn_blocking(move || drop(checkpoints))
-            .await
-            .map_err(err)?;
+        let writer = self.0.writer.lock().unwrap().take();
+        tokio::task::spawn_blocking(move || {
+            if let Some(writer) = writer {
+                writer.join().expect("stray writer panicked");
+            }
+            drop(checkpoints);
+        })
+        .await
+        .map_err(err)?;
         stopped
     }
 }

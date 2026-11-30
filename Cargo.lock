@@ -898,6 +898,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thread_local",
  "tokio",
  "tokio-rustls",
  "tokio-stream",

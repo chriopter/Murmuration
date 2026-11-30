@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Mutex};
 pub(crate) struct Readers {
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
+    points: thread_local::ThreadLocal<Connection>,
 }
 
 impl Readers {
@@ -15,17 +16,28 @@ impl Readers {
         Self {
             path,
             idle: Mutex::default(),
+            points: Default::default(),
         }
+    }
+
+    fn open(&self) -> Result<Connection> {
+        use rusqlite::OpenFlags;
+        Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(err)
+    }
+
+    pub fn point(&self) -> Result<&Connection> {
+        self.points.get_or_try(|| self.open())
     }
 
     pub fn snapshot<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let cached = self.idle.lock().unwrap().pop();
         let mut db = match cached {
             Some(db) => db,
-            None => {
-                Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(err)?
-            }
+            None => self.open()?,
         };
         let result = {
             let tx = db.transaction().map_err(err)?;

@@ -2386,3 +2386,62 @@ async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
     );
     c.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleton_rows_survive_restart_and_repair_on_first_join() {
+    let mut c = Cluster::configured(1, "[tables.mail]\ntype='stray'").await;
+    let first = &c.nodes[0];
+    let mut events = first.subscribe("mail");
+    for i in 0..4 {
+        first.put_stray("mail", row(i), &[]).await.unwrap();
+        assert_eq!(events.try_recv().unwrap().id, row(i).id);
+    }
+    first.put_stray("mail", row(0), &[]).await.unwrap();
+    assert!(events.try_recv().is_err());
+    assert_eq!(count(first, "SELECT count(*) FROM stray.records"), 0);
+    assert_eq!(count(first, "SELECT count(*) FROM stray.spread"), 0);
+    let mut conflict = row(0);
+    conflict.value.push('!');
+    assert!(first.put_stray("mail", conflict, &[]).await.is_err());
+    first.delete_stray("mail", &row(2).id).await.unwrap();
+    first.forget_local("mail", &row(3).id).unwrap();
+    let db = first.connection().unwrap();
+    db.execute_batch("VACUUM stray").unwrap();
+    drop(db);
+    first.stop().await.unwrap();
+    c.nodes[0] = Node::start(c.cfg[0].clone()).await.unwrap();
+    let first = &c.nodes[0];
+    assert_eq!(
+        first.get_stray_from("mail", &row(1).id, &[]).await.unwrap(),
+        Some(row(1))
+    );
+    for i in [2, 3] {
+        assert!(first.put_stray("mail", row(i), &[]).await.is_err());
+    }
+
+    let mut cfg = c.cfg[0].clone();
+    cfg.node.id = "second".into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = c.dir.join("second");
+    eventually(|| first.leader() == Some(first.id())).await;
+    let second = Node::join(cfg, &first.invite().await.unwrap())
+        .await
+        .unwrap();
+    c.nodes.push(second);
+    eventually(|| {
+        c.nodes.iter().all(|n| {
+            count(
+                n,
+                "SELECT count(*) FROM stray.mail WHERE id IN ('row-000','row-001')",
+            ) == 2
+                && count(
+                    n,
+                    "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL",
+                ) == 1
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    assert_eq!(count(&c.nodes[1], "SELECT count(*) FROM stray.mail"), 2);
+    c.finish().await;
+}

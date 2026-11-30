@@ -66,10 +66,15 @@ impl Record {
     }
 }
 pub(crate) fn write_time() -> i64 {
-    SystemTime::now()
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_micros() as i64
+        .as_micros() as i64;
+    // Concurrent first copies can be stamped in the same clock tick.
+    LAST.fetch_max(now, Relaxed);
+    LAST.fetch_add(1, Relaxed)
 }
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -92,6 +97,7 @@ impl CopyAck {
 }
 pub(crate) struct Write {
     pub record: Record,
+    pub columns: Option<crate::relation::Columns>,
     pub parity: bool,
     pub dependencies: Option<Vec<u64>>,
     pub reply: tokio::sync::oneshot::Sender<Result<CopyAck>>,
@@ -110,9 +116,10 @@ pub(crate) type RepairDelta<'a> =
 
 pub(crate) struct Target {
     pub draining: bool,
+    pub single_member: bool,
+    pub tables: std::sync::Arc<BTreeMap<String, Relation>>,
     db: Connection,
     dir: PathBuf,
-    tables: BTreeMap<String, Relation>,
     events: Events,
 }
 impl Target {
@@ -122,6 +129,7 @@ impl Target {
         events: Events,
     ) -> Result<Self> {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
+        db.set_prepared_statement_cache_capacity(32 + config.len() * 8);
         // Acquire the writer lock before reading merge state. A TRUNCATE checkpoint
         // can hold that lock, and SQLite cannot wait on a deferred lock upgrade.
         db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
@@ -130,19 +138,20 @@ impl Target {
             PRAGMA wal_autocheckpoint=0;
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB,has_nodes INTEGER NOT NULL DEFAULT 0);
-            CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);
+            DROP INDEX IF EXISTS by_addr;
             CREATE INDEX IF NOT EXISTS by_deleted ON records(deleted) WHERE deleted IS NOT NULL;").map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr));
-            CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
-            CREATE TABLE IF NOT EXISTS __murm_dependencies(peer INTEGER,slot INTEGER REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot));
+            CREATE TABLE IF NOT EXISTS aliases(slot INTEGER REFERENCES records(slot) ON DELETE CASCADE, addr TEXT, PRIMARY KEY(slot,addr)) WITHOUT ROWID;
+            DROP INDEX IF EXISTS alias_addr;
+            CREATE TABLE IF NOT EXISTS __murm_dependencies(peer INTEGER,slot INTEGER REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS dependency_slot ON __murm_dependencies(slot);
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE,known_holders TEXT);
-            CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
             ").map_err(err)?;
         let tx = db.transaction().map_err(err)?;
         if !tx
-            .prepare("SELECT 1 FROM pragma_table_info('spread') WHERE name='known_holders'")
+            .prepare_cached("SELECT 1 FROM pragma_table_info('spread') WHERE name='known_holders'")
             .map_err(err)?
             .exists([])
             .map_err(err)?
@@ -166,7 +175,7 @@ impl Target {
         }
         let mut tables = BTreeMap::new();
         for (name, rule) in config {
-            let crate::Table::Stray { schema, .. } = rule else {
+            let crate::Table::Stray { schema, parity } = rule else {
                 continue;
             };
             if ["records", "aliases", "spread"]
@@ -176,7 +185,13 @@ impl Target {
             {
                 return Err(err("reserved stray table name"));
             }
-            let relation = Relation::init(&tx, name, schema.as_deref())?;
+            let mut relation = Relation::init(&tx, name, schema.as_deref())?;
+            // SQLite folds ASCII case in table names. Distinct Murmur names
+            // sharing a physical table still need their qualified records.
+            let unique_name = !config
+                .keys()
+                .any(|other| other != name && other.eq_ignore_ascii_case(name));
+            relation.configure_storage(&tx, name, parity.is_none() && unique_name)?;
             tables.insert(name.clone(), relation);
         }
         let version: u32 = tx
@@ -217,10 +232,11 @@ impl Target {
             }
         }
         Ok(Self {
+            single_member: false,
             draining: false,
             db,
             dir,
-            tables,
+            tables: std::sync::Arc::new(tables),
             events,
         })
     }
@@ -236,7 +252,9 @@ impl Target {
             return Ok(());
         }
         let addresses = tx
-            .prepare("SELECT addr FROM records WHERE has_nodes UNION SELECT addr FROM aliases")
+            .prepare_cached(
+                "SELECT addr FROM records WHERE has_nodes UNION SELECT addr FROM aliases",
+            )
             .map_err(err)?
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(err)?
@@ -271,6 +289,7 @@ impl Target {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
         Ok(Self {
+            single_member: false,
             draining: false,
             db,
             dir: self.dir.clone(),
@@ -300,21 +319,19 @@ impl Target {
     pub fn node_addresses(&self, id: &str) -> Result<Option<Vec<String>>> {
         let binding = self
             .db
-            .query_row(
-                "SELECT slot,addr,has_nodes FROM records WHERE id=?",
-                [id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
-            )
+            .prepare_cached("SELECT slot,addr,has_nodes FROM records WHERE id=?")
+            .map_err(err)?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })
             .optional()
             .map_err(err)?;
         let Some((slot, addr, has_nodes)) = binding else {
-            return Ok(None);
+            return Ok(self.compact_written(id)?.map(|_| Vec::new()));
         };
         let mut addresses = Vec::new();
         if has_nodes {
@@ -332,9 +349,85 @@ impl Target {
             .map_err(err)?;
         let mut rows = stmt.query([id]).map_err(err)?;
         let Some(row) = rows.next().map_err(err)? else {
-            return Ok(None);
+            let Some(written) = self.compact_written(id)? else {
+                return Ok(None);
+            };
+            let (_, key, relation) = named(&self.tables, id).unwrap();
+            return Ok(Some(Record {
+                addr: id.into(),
+                has_nodes: false,
+                aliases: vec![],
+                written,
+                row: Row {
+                    id: id.into(),
+                    value: relation.value(&self.db, key, false)?,
+                    blob: None,
+                },
+                digest: None,
+                path: None,
+                known_holders: None,
+                deleted: None,
+            }));
         };
         self.record(row).map(Some)
+    }
+    // Ordinary unnamed, file-free rows written by a sole member have no
+    // records slot. Their negative SQLite rowid encodes the original timestamp.
+    fn compact_written(&self, id: &str) -> Result<Option<i64>> {
+        let Some((_, key, relation)) = named(&self.tables, id) else {
+            return Ok(None);
+        };
+        if !relation.compact {
+            return Ok(None);
+        }
+        self.db
+            .prepare_cached(&format!(
+                "SELECT _rowid_ FROM {} WHERE id=?1 AND _rowid_ < ?2",
+                relation.table
+            ))
+            .map_err(err)?
+            .query_row(params![key, i64::MIN / 2], |r| r.get::<_, i64>(0))
+            .optional()
+            .map(|stamp| stamp.map(|n| n - i64::MIN))
+            .map_err(err)
+    }
+    fn index_compact_row(&self, id: &str, written: i64) -> Result<()> {
+        self.db.prepare_cached("INSERT INTO records(id,addr,value,blob,written) VALUES(?1,?1,'',0,?2) ON CONFLICT(id) DO NOTHING")
+            .map_err(err)?.execute(params![id,written]).map_err(err)?;
+        Ok(())
+    }
+    pub fn compact_high_water(&self, table: &str) -> Result<Option<i64>> {
+        let relation = &self.tables[table];
+        self.db
+            .prepare_cached(&format!(
+                "SELECT max(_rowid_) FROM {} WHERE _rowid_ < ?1",
+                relation.table
+            ))
+            .map_err(err)?
+            .query_row([i64::MIN / 2], |r| r.get(0))
+            .map_err(err)
+    }
+
+    pub fn index_compact_page(
+        &self,
+        table: &str,
+        first: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Option<i64>> {
+        let source = &self.tables[table].table;
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        let last:Option<i64> = tx.prepare_cached(&format!("SELECT max(slot) FROM
+            (SELECT _rowid_ AS slot FROM {source} WHERE _rowid_ BETWEEN ?1 AND ?2 ORDER BY _rowid_ LIMIT ?3)"))
+            .map_err(err)?.query_row(params![first,through,limit as i64], |r|r.get(0)).map_err(err)?;
+        if let Some(last) = last {
+            tx.prepare_cached(&format!("INSERT INTO records(id,addr,value,blob,written)
+                SELECT ?1||id,?1||id,'',0,_rowid_-(-9223372036854775808) FROM {source}
+                WHERE _rowid_ BETWEEN ?2 AND ?3 AND NOT EXISTS(SELECT 1 FROM records WHERE records.id=?1||{source}.id)"))
+                .map_err(err)?.execute(params![format!("{table}\0"),first,last]).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(last)
     }
     pub fn batch(
         &self,
@@ -378,7 +471,11 @@ impl Target {
             path,
             digest: None,
             has_nodes: r.get(7).map_err(err)?,
-            aliases: self.aliases(slot)?,
+            aliases: if r.get(7).map_err(err)? {
+                self.aliases(slot)?
+            } else {
+                Vec::new()
+            },
             addr: r.get(2).map_err(err)?,
             row: Row {
                 id,
@@ -392,11 +489,9 @@ impl Target {
     pub fn open_file(&self, id: &str) -> Result<fs::File> {
         let slot: Option<i64> = self
             .db
-            .query_row(
-                "SELECT slot FROM records WHERE id=? AND deleted IS NULL AND blob=1",
-                [id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT slot FROM records WHERE id=? AND deleted IS NULL AND blob=1")
+            .map_err(err)?
+            .query_row([id], |r| r.get(0))
             .optional()
             .map_err(err)?;
         let slot = slot.ok_or_else(|| not_found("file not found"))?;
@@ -406,9 +501,9 @@ impl Target {
     // replication and discards a temporary holder only after delivery.
     pub fn last_slot(&self) -> Result<i64> {
         self.db
-            .query_row("SELECT coalesce(max(slot),0) FROM records", [], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT coalesce(max(slot),0) FROM records")
+            .map_err(err)?
+            .query_row([], |r| r.get(0))
             .map_err(err)
     }
     pub fn queue_repair(
@@ -483,9 +578,23 @@ impl Target {
         }
         Ok(())
     }
+    pub fn clear_copy_work(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.prepare_cached("DELETE FROM spread")
+            .map_err(err)?
+            .execute([])
+            .map_err(err)?;
+        tx.prepare_cached("DELETE FROM __murm_dependencies")
+            .map_err(err)?
+            .execute([])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
     pub fn has_pending(&self) -> Result<bool> {
         self.db
-            .query_row("SELECT EXISTS(SELECT 1 FROM spread)", [], |row| row.get(0))
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM spread)")
+            .map_err(err)?
+            .query_row([], |row| row.get(0))
             .map_err(err)
     }
     pub fn complete_parity(
@@ -522,7 +631,7 @@ impl Target {
             .map_err(err)?
             .exists(params![id, deleted])
             .map_err(err)?;
-        if stored {
+        if stored || (deleted.is_none() && self.compact_written(id)?.is_some()) {
             Ok(Some(CopyAck::Stored))
         } else if deleted.is_none() && self.released(id)? {
             Ok(Some(CopyAck::Released))
@@ -538,6 +647,10 @@ impl Target {
             .map_err(err)
     }
     pub fn write_batch(&self, batch: Vec<Write>) {
+        self.write_available(batch, || None)
+    }
+
+    pub fn write_available(&self, mut batch: Vec<Write>, mut next: impl FnMut() -> Option<Write>) {
         if self.draining {
             for write in batch {
                 let _ = write.reply.send(Err(crate::not_connected(
@@ -549,23 +662,39 @@ impl Target {
 
         let _subscriptions = self.events.writing();
         let mut results = Vec::with_capacity(batch.len());
+        let moves_files = batch.iter().any(|w| w.record.path.is_some());
         let mut try_commit = |isolate_rows: bool| -> Result<bool> {
             results.clear();
             let mut tx = self.db.unchecked_transaction().map_err(err)?;
-            for write in &batch {
+            let compact_batch = !isolate_rows
+                && self.single_member
+                && batch
+                    .iter()
+                    .all(|w| w.parity && self.compact_relation(&w.record).is_some());
+            let mut compact = if compact_batch {
+                Some(self.empty_metadata()?)
+            } else {
+                None
+            };
+            let mut index = 0;
+            while index < batch.len() {
+                let write = &batch[index];
                 let mut effects = MergeEffects::default();
                 let result = (|| {
                     let save = isolate_rows
                         .then(|| tx.savepoint())
                         .transpose()
                         .map_err(err)?;
-                    let ack = self.merge(write, &mut effects)?;
+                    let ack = self.merge(write, &mut effects, compact)?;
                     if let Some(save) = save {
                         save.commit().map_err(err)?;
                     }
                     Ok((ack, effects))
                 })();
                 if self.db.is_autocommit() {
+                    if !isolate_rows {
+                        return Ok(false);
+                    }
                     return Err(err("SQLite rolled back the stray batch"));
                 }
                 if !isolate_rows && result.is_err() {
@@ -573,13 +702,32 @@ impl Target {
                     return Ok(false);
                 }
                 results.push(result);
+                index += 1;
+                if index == batch.len() && !isolate_rows {
+                    // Include callers that arrived during this transaction.
+                    // Never wait to fill a batch or delay a solitary commit.
+                    while batch.len() < 256 {
+                        let Some(write) = next() else { break };
+                        if compact.is_some()
+                            && (!write.parity || self.compact_relation(&write.record).is_none())
+                        {
+                            compact = None;
+                        }
+                        let moves_file = write.record.path.is_some();
+                        batch.push(write);
+                        if moves_file {
+                            // No file has moved yet. Replay with row savepoints.
+                            tx.rollback().map_err(err)?;
+                            return Ok(false);
+                        }
+                    }
+                }
             }
             tx.commit().map_err(err)?;
             Ok(true)
         };
         // Row-only work can be replayed after rollback. A file merge can move
         // its source, so give those batches per-row savepoints on the first pass.
-        let moves_files = batch.iter().any(|w| w.record.path.is_some());
         let commit = try_commit(moves_files).and_then(|committed| {
             if committed {
                 Ok(())
@@ -607,10 +755,104 @@ impl Target {
             let _ = write.reply.send(result);
         }
     }
-    fn merge(&self, write: &Write, effects: &mut MergeEffects) -> Result<CopyAck> {
+    fn compact_relation<'a, 'b>(
+        &'a self,
+        r: &'b Record,
+    ) -> Option<(&'b str, &'b str, &'a Relation)> {
+        if r.has_nodes
+            || !r.aliases.is_empty()
+            || r.addr != r.row.id
+            || r.path.is_some()
+            || r.deleted.is_some()
+            || !(0..i64::MAX / 2).contains(&r.written)
+            || r.row.blob.is_some()
+        {
+            return None;
+        }
+        named(&self.tables, &r.row.id).filter(|(_, _, t)| t.compact_inserts)
+    }
+
+    fn empty_metadata(&self) -> Result<bool> {
+        self.db.prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM records) AND NOT EXISTS(SELECT 1 FROM __murm_released)")
+            .map_err(err)?.query_row([],|r|r.get(0)).map_err(err)
+    }
+
+    fn insert_compact(
+        &self,
+        r: &Record,
+        key: &str,
+        relation: &Relation,
+        optimistic: bool,
+        columns: Option<&crate::relation::Columns>,
+    ) -> Result<bool> {
+        let mode = if optimistic {
+            crate::relation::InsertMode::New(i64::MIN + r.written)
+        } else {
+            crate::relation::InsertMode::Checked {
+                written: r.written,
+                qualified: &r.row.id,
+            }
+        };
+        let changes = match columns {
+            Some(columns) => relation.insert_columns(&self.db, key, columns, false, mode)?,
+            None => relation.insert_row(&self.db, key, &r.row.value, false, mode)?,
+        };
+        Ok(changes != 0)
+    }
+
+    // Never wait for another SQLite writer on a runtime worker. The queued
+    // writer retries with the usual busy timeout if it finds a checkpoint.
+    pub fn try_single(&self, r: &Record) -> Result<bool> {
+        let Some((table, key, relation)) = self.compact_relation(r) else {
+            return Ok(false);
+        };
+        if self.draining {
+            return Ok(false);
+        }
+        let _subscriptions = self.events.writing();
+        self.db
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(err)?;
+        let tx = self.db.unchecked_transaction();
+        self.db
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(err)?;
+        let tx = match tx {
+            Ok(tx) => tx,
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(err(e)),
+        };
+        if !matches!(self.insert_compact(r, key, relation, false, None), Ok(true)) {
+            return Ok(false);
+        }
+        let event = self.insert_event(table, key, relation)?;
+        tx.commit().map_err(err)?;
+        if let Some(event) = event {
+            self.events.send(event);
+        }
+        Ok(true)
+    }
+
+    fn merge(
+        &self,
+        write: &Write,
+        effects: &mut MergeEffects,
+        compact: Option<bool>,
+    ) -> Result<CopyAck> {
         let r = &write.record;
         if r.row.blob.is_some() {
             return Err(err("inline files are unsupported"));
+        }
+        let named = named(&self.tables, &r.row.id);
+        if let Some(unchecked) = compact {
+            let (table, key, relation) = named.unwrap();
+            if !self.insert_compact(r, key, relation, unchecked, write.columns.as_ref())? {
+                return Err(err("retry checked insert"));
+            }
+            effects.event = self.insert_event(table, key, relation)?;
+            return Ok(CopyAck::Stored);
         }
         if r.deleted.is_none() && self.released(&r.row.id)? {
             return Ok(CopyAck::Released);
@@ -636,7 +878,48 @@ impl Target {
             })
             .optional()
             .map_err(err)?;
-        let named = named(&self.tables, &r.row.id);
+        if old.is_none()
+            && let Some(written) = self.compact_written(&r.row.id)?
+        {
+            if r.deleted.is_none() {
+                let (_, key, relation) = named.unwrap();
+                if r.has_nodes
+                    || !r.aliases.is_empty()
+                    || r.addr != r.row.id
+                    || has_blob
+                    || !relation.matches(tx, key, &r.row.value)?
+                {
+                    return Err(err("immutable row ID conflict"));
+                }
+                if self.single_member {
+                    return Ok(CopyAck::Stored);
+                }
+            }
+            self.index_compact_row(&r.row.id, written)?;
+            return self.merge(write, effects, None);
+        }
+        // The speculative batch has already rolled back on any conflict.
+        // An incoming timestamp can collide after restart or handoff. Keep its
+        // exact value in a normal metadata record in that exceptional case.
+        if old.is_none()
+            && self.single_member
+            && write.parity
+            && let Some((table, key, relation)) = self.compact_relation(r)
+            && !tx
+                .prepare_cached(&format!(
+                    "SELECT 1 FROM {} WHERE _rowid_=? OR id=?",
+                    relation.table
+                ))
+                .map_err(err)?
+                .exists(params![i64::MIN + r.written, key])
+                .map_err(err)?
+        {
+            if !self.insert_compact(r, key, relation, true, write.columns.as_ref())? {
+                return Err(err("stray insert ignored"));
+            }
+            effects.event = self.insert_event(table, key, relation)?;
+            return Ok(CopyAck::Stored);
+        }
         let inserted = old.is_none() && r.deleted.is_none();
         let slot = if let Some((slot, addr, value, blob, deleted, digest, has_nodes)) = old {
             if self.aliases(slot)? != r.aliases {
@@ -653,7 +936,7 @@ impl Target {
                     relation.remove(tx, key, false)?;
                     effects.event = Some(deletion(table, key));
                 }
-                tx.execute("UPDATE records SET value='',blob=0,digest=NULL,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
+                tx.prepare_cached("UPDATE records SET value='',blob=0,digest=NULL,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2").map_err(err)?.execute(params![at,slot]).map_err(err)?;
                 if blob {
                     effects.unlink = Some(slot)
                 }
@@ -703,44 +986,54 @@ impl Target {
             }
             slot
         };
-        if let Some(peers) = &write.dependencies {
+        if !self.single_member
+            && let Some(peers) = &write.dependencies
+        {
             self.dependencies(slot, peers)?;
         }
-        if write.parity {
+        if write.parity && !self.single_member {
             tx.prepare_cached("INSERT OR REPLACE INTO spread(slot) VALUES(?)")
                 .map_err(err)?
                 .execute([slot])
                 .map_err(err)?;
         }
-        if inserted
-            && let Some((table, key, relation)) = named
-            && self.events.listening(table)
-        {
-            effects.event = Some(RowEvent {
-                table: table.into(),
-                id: key.into(),
-                kind: RowEventKind::Inserted,
-                columns: relation.columns(&self.db, key)?,
-            });
+        if inserted && let Some((table, key, relation)) = named {
+            effects.event = self.insert_event(table, key, relation)?;
         }
         Ok(CopyAck::Stored)
     }
+    fn insert_event(
+        &self,
+        table: &str,
+        key: &str,
+        relation: &Relation,
+    ) -> Result<Option<RowEvent>> {
+        if !self.events.listening(table) {
+            return Ok(None);
+        }
+        Ok(Some(RowEvent {
+            table: table.into(),
+            id: key.into(),
+            kind: RowEventKind::Inserted,
+            columns: relation.columns(&self.db, key)?,
+        }))
+    }
     pub fn discard(&mut self, id: &str, deleted: Option<i64>, release: bool) -> Result<()> {
-        let tx = self.db.transaction().map_err(err)?;
+        let tx = self.db.unchecked_transaction().map_err(err)?;
         if release {
-            tx.execute("INSERT OR IGNORE INTO __murm_released VALUES(?)", [id])
+            tx.prepare_cached("INSERT OR IGNORE INTO __murm_released VALUES(?)")
+                .map_err(err)?
+                .execute([id])
                 .map_err(err)?;
         }
         let removed: Option<(i64, bool)> = tx
-            .query_row(
-                "DELETE FROM records WHERE id=?1 AND deleted IS ?2 RETURNING slot,blob",
-                params![id, deleted],
-                |s| Ok((s.get(0)?, s.get(1)?)),
-            )
+            .prepare_cached("DELETE FROM records WHERE id=?1 AND deleted IS ?2 RETURNING slot,blob")
+            .map_err(err)?
+            .query_row(params![id, deleted], |s| Ok((s.get(0)?, s.get(1)?)))
             .optional()
             .map_err(err)?;
         let mut event = None;
-        if removed.is_some()
+        if (removed.is_some() || (deleted.is_none() && self.compact_written(id)?.is_some()))
             && let Some((table, key, relation)) = named(&self.tables, id)
         {
             relation.remove(&tx, key, deleted.is_some())?;
@@ -761,7 +1054,7 @@ impl Target {
         let tx = self.db.transaction().map_err(err)?;
         let cutoff = now().saturating_sub(24 * 60 * 60);
         {
-            let mut stmt = tx.prepare("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)").map_err(err)?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)").map_err(err)?;
             for id in stmt
                 .query_map([cutoff], |r| r.get::<_, String>(0))
                 .map_err(err)?
@@ -771,10 +1064,11 @@ impl Target {
                 }
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread)",
-            [cutoff],
         )
+        .map_err(err)?
+        .execute([cutoff])
         .map_err(err)?;
         tx.commit().map_err(err)
     }
@@ -848,6 +1142,7 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
     for record in copies {
         let (reply, mut rx) = tokio::sync::oneshot::channel();
         target.write_batch(vec![Write {
+            columns: None,
             record,
             parity: false,
             dependencies: None,
@@ -886,6 +1181,7 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     let tomb = Record::tomb(("addr".into(), vec![]), "id".into());
     let (reply, mut rx) = tokio::sync::oneshot::channel();
     target.write_batch(vec![Write {
+        columns: None,
         record: tomb.clone(),
         parity: true,
         dependencies: None,
@@ -908,6 +1204,7 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
     late.row.value = "late payload".into();
     let (reply, mut rx) = tokio::sync::oneshot::channel();
     target.write_batch(vec![Write {
+        columns: None,
         record: late,
         parity: false,
         dependencies: None,
@@ -925,6 +1222,7 @@ fn test_write(id: &str) -> (Write, tokio::sync::oneshot::Receiver<Result<CopyAck
     let record = Record::tomb((id.into(), vec![]), id.into());
     (
         Write {
+            columns: None,
             record,
             parity: true,
             dependencies: None,
