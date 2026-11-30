@@ -830,11 +830,20 @@ impl Node {
         Ok(())
     }
 
-    /// A copy handed over by a leaving node: a tombstone already here means the row is deleted, nothing to take.
+    /// A copy handed over by a leaving node: a tombstone already here means the row is deleted, a release that this
+    /// holder let it go on purpose (`forget_local`): nothing to take in either case.
     async fn handoff_copy(&self, record: Record) -> Result<()> {
         let live = record.deleted.is_none();
         match self.first_copy(record).await {
-            Err(e) if live && e.to_string() == "row ID already deleted" => Ok(()),
+            Err(e)
+                if live
+                    && matches!(
+                        e.to_string().as_str(),
+                        "row ID already deleted" | "row intentionally released here"
+                    ) =>
+            {
+                Ok(())
+            }
             other => other,
         }
     }
