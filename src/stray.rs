@@ -388,6 +388,21 @@ impl Target {
         }
         Ok(Some(addresses))
     }
+    // Serve one repair page from a committed snapshot without taking the foreground
+    // writer's mutex. Drop the read transaction before encoding or sending the reply.
+    pub fn missing_records(&self, ids: &[(String, Option<i64>)]) -> Result<Vec<Record>> {
+        let snapshot = self.db.unchecked_transaction().map_err(err)?;
+        let rows = ids
+            .iter()
+            .map(|(id, deleted)| {
+                self.lookup(id)?
+                    .filter(|r| r.path.is_none() && r.deleted >= *deleted)
+                    .ok_or_else(|| not_found("copy changed during repair"))
+            })
+            .collect::<Result<_>>()?;
+        snapshot.commit().map_err(err)?;
+        Ok(rows)
+    }
     pub fn lookup(&self, id: &str) -> Result<Option<Record>> {
         let mut stmt = self
             .db

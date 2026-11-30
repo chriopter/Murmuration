@@ -113,6 +113,7 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
+    repair_reader: Mutex<Target>,
     query_readers: Arc<crate::query::Readers>,
     relations: Arc<BTreeMap<String, crate::relation::Relation>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -157,7 +158,7 @@ impl Node {
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
-        let (identity, store, mut target, reader, checkpoints) =
+        let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
                 let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
@@ -178,12 +179,16 @@ impl Node {
                     .map_err(err)?;
                 attached(&dir)?;
                 let path = dir.join("stray.db");
-                let reader = (target.reader(&path)?, target.reader(&path)?);
+                let readers = (
+                    target.reader(&path)?,
+                    target.reader(&path)?,
+                    target.reader(&path)?,
+                );
                 let checkpoints = ["stray.db", "app.db", "local.db", "synchronized.db"]
                     .iter()
                     .map(|file| crate::checkpoint::Checkpoint::start(&dir.join(file)))
                     .collect::<Result<Vec<_>>>()?;
-                Ok((identity, store, target, reader, checkpoints))
+                Ok((identity, store, target, readers, checkpoints))
             })
             .await
             .map_err(err)??;
@@ -437,6 +442,7 @@ impl Node {
             links,
             raft,
             target,
+            repair_reader: Mutex::new(repair_reader),
             checkpoints: Mutex::new(checkpoints),
             writes,
             parity_writes,
@@ -473,9 +479,9 @@ impl Node {
         let bg = n.clone();
         let maintenance = tokio::spawn(async move { bg.maintain(saved_view, pending).await });
         let bg = n.clone();
-        let parity = tokio::spawn(async move { bg.apply_parity(reader.0, Lane::Repair).await });
+        let parity = tokio::spawn(async move { bg.apply_parity(repair_queue, Lane::Repair).await });
         let bg = n.clone();
-        let fresh = tokio::spawn(async move { bg.apply_parity(reader.1, Lane::Fresh).await });
+        let fresh = tokio::spawn(async move { bg.apply_parity(fresh_queue, Lane::Fresh).await });
         n.0.tasks
             .lock()
             .unwrap()
@@ -1778,7 +1784,7 @@ impl Node {
             .links
             .get(peer)
             .map_err(|e| not_connected(e.to_string()))?;
-        let mut client = link.client()?;
+        let mut client = link.bulk_client()?;
         link.note_rpc_start();
         let mut stream = client
             .query(packet)
@@ -2032,7 +2038,7 @@ impl Node {
             data: crate::codec::to_vec(id)?,
         };
         let link = self.0.links.get(peer)?;
-        let mut client = link.client()?;
+        let mut client = link.bulk_client()?;
         link.note_rpc_start();
         let response = client
             .read_file(packet)
@@ -2787,7 +2793,7 @@ fn incoming(
             let tls = tls.clone();
             async move {
                 let tcp = tcp?;
-                tcp.set_nodelay(true)?;
+                crate::mesh::configure_tcp(&tcp)?;
                 timeout(Duration::from_secs(5), tls.accept(tcp))
                     .await
                     .map_err(timed_out)?
@@ -3824,6 +3830,149 @@ async fn exercise_wan_dispatch(repair: bool) {
             assert!(total as f64 / produce.as_secs_f64() >= 500.);
         }
     }
+    for peer in peers {
+        peer.stop().await.unwrap();
+    }
+    source.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_ping_passes_a_throttled_and_stalled_bulk_connection() {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, source, peers) = wan_cluster_configured(
+        &["a", "b"],
+        "[tables.inboxme]\ntype='stray'\nparity.nodes=2",
+    )
+    .await;
+    let receiver = &peers[0];
+    let mut peer = receiver.0.peer.clone();
+    let real = peer.addr;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    peer.addr = listener.local_addr().unwrap();
+    let link = Link::new(&peer, &source.0.links.identity).unwrap();
+
+    // Prime the bulk connection through a transparent TCP relay. Once armed,
+    // pace its uplink at 1 KiB per 29 ms and pause the first chunk for 700 ms.
+    // Other connections still have to complete the real mutual TLS handshake.
+    let armed = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let uplink_bytes = Arc::new(AtomicUsize::new(0));
+    let proxy = tokio::spawn({
+        let uplink_bytes = uplink_bytes.clone();
+        let armed = armed.clone();
+        let stalled = stalled.clone();
+        async move {
+            let mut first = true;
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut server = tokio::net::TcpStream::connect(real).await.unwrap();
+                let slow = first;
+                first = false;
+                let armed = armed.clone();
+                let stalled = stalled.clone();
+                let uplink_bytes = uplink_bytes.clone();
+                connections.spawn(async move {
+                    let (mut from_client, mut to_client) = client.split();
+                    let (mut from_server, mut to_server) = server.split();
+                    let uplink = async {
+                        let mut buf = [0u8; 1024];
+                        let mut paused = false;
+                        loop {
+                            let n = from_client.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            if slow && armed.load(Relaxed) {
+                                uplink_bytes.fetch_add(n, Relaxed);
+                                if !paused {
+                                    stalled.notify_one();
+                                    sleep(Duration::from_millis(700)).await;
+                                    paused = true;
+                                }
+                                sleep(Duration::from_millis(29)).await;
+                            }
+                            to_server.write_all(&buf[..n]).await?;
+                        }
+                        to_server.shutdown().await
+                    };
+                    let _ =
+                        tokio::try_join!(uplink, tokio::io::copy(&mut from_server, &mut to_client));
+                });
+            }
+        }
+    });
+    let missing: Option<CopyAck> = link
+        .call("copy_status", &("mail\0warm", None::<i64>))
+        .await
+        .unwrap();
+    assert!(missing.is_none());
+    let rows = (0..48)
+        .map(|i| {
+            // Yo's smallest sealed envelope is 1 KiB of opaque bytes, stored as
+            // unpadded URL-safe base64 in the message row's JSON value.
+            let mut envelope = [0u8; 1024];
+            aws_lc_rs::rand::fill(&mut envelope).unwrap();
+            let id = format!("inboxme\0{}", 9_298_307_401_998_341u64 + i);
+            let homes = (
+                format!("inboxme\0\0{}", source.id()),
+                vec![format!("inboxme\0\0{}", receiver.id())],
+            );
+            let mut r = Record::tomb(homes, id);
+            r.has_nodes = true;
+            r.written = crate::stray::write_time();
+            r.deleted = None;
+            r.row.value = serde_json::json!({
+                "from_node": "hub-5",
+                "to_node": "hub-11",
+                "device": "01".repeat(16),
+                "received_at": 1_796_064_041_000u64,
+                "envelope": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope)
+            })
+            .to_string();
+            r
+        })
+        .collect::<Vec<_>>();
+    let json_bytes = rows[0].row.value.len();
+    let body_bytes = crate::codec::to_vec(&rows).unwrap().len();
+    armed.store(true, Relaxed);
+    let send = tokio::spawn({
+        let link = link.clone();
+        async move {
+            link.call::<_, Vec<std::result::Result<CopyAck, String>>>("merge_batch", &rows)
+                .await
+        }
+    });
+    timeout(Duration::from_secs(2), stalled.notified())
+        .await
+        .unwrap();
+    let start = Instant::now();
+    timeout(Duration::from_millis(500), link.call::<_, ()>("ping", &()))
+        .await
+        .expect("control ping waited for bulk TCP")
+        .unwrap();
+    let ping = start.elapsed();
+    assert!(!send.is_finished());
+    let acks = send.await.unwrap().unwrap();
+    assert_eq!(acks.len(), 48);
+    assert!(acks.iter().all(|a| matches!(a, Ok(CopyAck::Stored))));
+    assert_eq!(
+        receiver
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM stray.inboxme", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        48
+    );
+    eprintln!(
+        "proxy: ping {ping:?}, 48 durable rows after {:?}, JSON {json_bytes} B/row, postcard {body_bytes} B/page, TLS uplink {} B/page",
+        start.elapsed(),
+        uplink_bytes.load(Relaxed)
+    );
+    proxy.abort();
     for peer in peers {
         peer.stop().await.unwrap();
     }

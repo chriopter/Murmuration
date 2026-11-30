@@ -459,17 +459,12 @@ impl Node {
                 if ids.len() > PARITY_PAGE {
                     return Err(err("too many repair requests"));
                 }
-                let rows = self
-                    .with_target(move |t| {
-                        ids.iter()
-                            .map(|(id, deleted)| {
-                                t.lookup(id)?
-                                    .filter(|r| r.path.is_none() && r.deleted >= *deleted)
-                                    .ok_or_else(|| not_found("copy changed during repair"))
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .await?;
+                let node = self.clone();
+                let rows = tokio::task::spawn_blocking(move || {
+                    node.0.repair_reader.lock().unwrap().missing_records(&ids)
+                })
+                .await
+                .map_err(err)??;
                 self.0
                     .copy_count
                     .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);

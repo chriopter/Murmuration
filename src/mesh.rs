@@ -110,6 +110,16 @@ impl Links {
     }
 }
 
+pub(crate) fn configure_tcp(tcp: &tokio::net::TcpStream) -> Result<()> {
+    tcp.set_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = socket2::SockRef::from(tcp).set_tcp_congestion(b"bbr") {
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| tracing::info!(%error, "TCP BBR unavailable; using socket's default congestion control"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Link {
     #[cfg(test)]
@@ -120,7 +130,8 @@ pub(crate) struct Link {
     pub copy_delay_ms: Arc<AtomicU64>,
     #[cfg(test)]
     pub copy_pages: Arc<AtomicU64>,
-    channel: Option<Channel>,
+    control: Option<Channel>,
+    bulk: Option<Channel>,
     id: u64,
     seen: SeenMap,
     rpc_count: Arc<AtomicU64>,
@@ -134,7 +145,7 @@ impl Link {
             async move {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     let tcp = tokio::net::TcpStream::connect(addr).await?;
-                    tcp.set_nodelay(true)?;
+                    configure_tcp(&tcp)?;
                     let io = tls.connect("murmur".try_into().unwrap(), tcp).await?;
                     Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io))
                 })
@@ -142,17 +153,21 @@ impl Link {
                 .map_err(crate::timed_out)?
             }
         });
-        let channel = Endpoint::from_shared(format!("http://{addr}"))
+        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
             .map_err(err)?
             .http2_keep_alive_interval(Duration::from_secs(10))
             .keep_alive_timeout(Duration::from_secs(5))
             .keep_alive_while_idle(true)
             .tcp_nodelay(true)
             .initial_connection_window_size(Some(4 * 1024 * 1024))
-            .initial_stream_window_size(Some(1024 * 1024))
-            .connect_with_connector_lazy(connector);
+            .initial_stream_window_size(Some(1024 * 1024));
         Ok(Self {
-            channel: Some(channel),
+            control: Some(
+                endpoint
+                    .clone()
+                    .connect_with_connector_lazy(connector.clone()),
+            ),
+            bulk: Some(endpoint.connect_with_connector_lazy(connector)),
             id: p.id,
             ..Self::default()
         })
@@ -171,12 +186,15 @@ impl Link {
         }
         error
     }
-    pub(crate) fn client(&self) -> Result<MeshClient<Channel>> {
-        let ch = self
-            .channel
+    fn client(channel: &Option<Channel>) -> Result<MeshClient<Channel>> {
+        let ch = channel
             .clone()
             .ok_or_else(|| not_connected("peer removed"))?;
         Ok(MeshClient::new(ch).max_decoding_message_size(u32::MAX as usize))
+    }
+
+    pub(crate) fn bulk_client(&self) -> Result<MeshClient<Channel>> {
+        Self::client(&self.bulk)
     }
 
     pub async fn copy_record<R: DeserializeOwned>(
@@ -205,7 +223,7 @@ impl Link {
                 }
             }
         });
-        let mut client = self.client()?;
+        let mut client = self.bulk_client()?;
         self.note_rpc_start();
         let progress = tokio::sync::Notify::new();
         let progress = Arc::new(progress);
@@ -244,7 +262,15 @@ impl Link {
             method: m.into(),
             data: crate::codec::to_vec(v)?,
         };
-        let mut client = self.client()?;
+        // Keep application bodies, file and snapshot transfers off the Raft/ping socket.
+        // Cloning a cached Link shares both channels; each connects only on first use.
+        let mut client = match m {
+            "ping" | "append" | "vote" | "prevote" | "transfer" | "membership"
+            | "confirm_member" | "join" | "invite" | "remove" | "leaving" | "drain" | "retire" => {
+                Self::client(&self.control)?
+            }
+            _ => self.bulk_client()?,
+        };
         let mut req = tonic::Request::new(packet);
         let deadline = Duration::from_secs(match m {
             "append" => 2,
@@ -313,7 +339,7 @@ impl RaftNetworkV2<C> for Link {
     {
         Box::pin(async move {
             let unreachable = |e: std::io::Error| RPCError::Unreachable(Unreachable::new(&e));
-            let mut client = self.client().map_err(unreachable)?;
+            let mut client = Self::client(&self.control).map_err(unreachable)?;
             let (sent, sent_count) = tokio::sync::watch::channel(0u64);
             let packets = input.map(|r| Packet {
                 method: String::new(),
@@ -429,7 +455,7 @@ impl RaftNetworkV2<C> for Link {
                     }
                 }
             });
-            let mut client = self.client()?;
+            let mut client = self.bulk_client()?;
             self.note_rpc_start();
             let reply = client
                 .upload(tokio_stream::wrappers::ReceiverStream::new(rx))
@@ -549,4 +575,36 @@ fn rpc_status_updates_liveness() {
     assert!(seen.lock().unwrap().peers.contains_key(&42));
     link.handle_status(tonic::Status::unavailable("offline"));
     assert!(seen.lock().unwrap().peers.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mesh_tcp_keeps_working_with_or_without_permission_for_bbr() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dial, accept) = tokio::join!(
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let probe = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    let allowed = probe.set_tcp_congestion(b"bbr").is_ok();
+    for tcp in [dial.unwrap(), accept.unwrap().0] {
+        let sock = socket2::SockRef::from(&tcp);
+        // Where possible, start with a non-BBR socket even on a BBR-default host.
+        let _ = sock.set_tcp_congestion(b"cubic");
+        let before = sock.tcp_congestion().unwrap();
+        configure_tcp(&tcp).unwrap();
+        let selected = sock.tcp_congestion().unwrap();
+        let name = selected.split(|b| *b == 0).next().unwrap();
+        if allowed {
+            assert_eq!(name, b"bbr");
+        } else {
+            assert_eq!(selected, before);
+        }
+        assert!(tcp.nodelay().unwrap());
+    }
 }

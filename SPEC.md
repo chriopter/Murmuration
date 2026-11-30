@@ -52,10 +52,15 @@ Stay on their node. Never copied, never read by other nodes.
 
 ## Transport
 
+- On Linux, outgoing and accepted mesh sockets request BBR before the TLS handshake. An unprivileged hub can select it when the kernel provides `bbr` (`net.ipv4.tcp_available_congestion_control`) and permits it (`net.ipv4.tcp_allowed_congestion_control`). The system default may remain CUBIC. If selection fails the socket keeps its default and the process logs once. Other platforms keep their default.
+- Mesh peers use separate, lazily opened TLS/TCP connections for Raft and membership control versus application data, queries, file and snapshot transfers.
+
 - One port per node: mutual TLS with the node's own key, no certificate authority.
 - A node accepts a connection only from a member key, or from an unexpired invite key.
 
 ## Durability
+
+- The background checkpointer normally uses PASSIVE. Above 128 MiB of live WAL frames it may attempt RESTART, with a 75 ms budget for waiting on locks. If a reader holds its snapshot indefinitely, SQLite must retain the frames it needs: ongoing writes can grow the WAL without limit. A blocked restart with at least 512 MiB of live frames emits one warning per sustained growth episode. Releasing the reader allows recycling; an idle, caught-up WAL larger than 64 MiB is truncated. These are policy thresholds, not hard caps on disk usage or I/O latency.
 
 - SQLite in WAL mode with `synchronous=NORMAL`; queued writes are committed in batches, and WAL checkpoints run in the background, not inside a commit.
 - A crashed process loses nothing confirmed.

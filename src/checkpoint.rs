@@ -12,10 +12,14 @@ impl Checkpoint {
         Self::with_limit(path, 64 << 20)
     }
     fn with_limit(path: &Path, limit: u64) -> Result<Self> {
-        let db =
+        let mut db =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
         // If a reader pins the WAL, retry next tick instead of waiting on the writer lock.
         db.busy_timeout(Duration::ZERO).map_err(err)?;
+        let page_size: u64 = db
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
+            .map_err(err)?
+            .into();
         let path = path.to_owned();
         let mut wal = path.as_os_str().to_os_string();
         wal.push("-wal");
@@ -27,6 +31,8 @@ impl Checkpoint {
                 let mut small_wal = None;
                 let mut quiet_since = std::time::Instant::now();
                 let mut caught_up = false;
+                let mut blocked_at = None;
+                let mut warned = false;
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(100))
                 {
@@ -51,21 +57,44 @@ impl Checkpoint {
                     // PASSIVE copies committed frames even during a write transaction.
                     // SQLite reuses the checkpointed WAL on a subsequent write.
                     let mut checkpoint = || -> rusqlite::Result<()> {
+                        // The file can retain a previous high-water mark. Inspect live
+                        // frames before doing any checkpoint I/O: a slow PASSIVE fsync
+                        // would let writers keep growing an already oversized log.
+                        if size > 2 * limit {
+                            let (log, copied) = db.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| {
+                                Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                            })?;
+                            let live_bytes = log.max(0) as u64 * (page_size + 24);
+                            if live_bytes <= 2 * limit {
+                                warned = false;
+                                blocked_at = None;
+                            } else if copied < log {
+                                // If the same snapshot still pins backfill, keep doing
+                                // PASSIVE work; retry RESTART when the read mark moves.
+                                if blocked_at != Some(copied) {
+                                    let (busy, backfilled) = restart(&mut db)?;
+                                    blocked_at = busy.then_some(backfilled);
+                                }
+                                if blocked_at.is_some() && live_bytes >= 8 * limit && !warned {
+                                    tracing::warn!(path=%path.display(), live_bytes,
+                                        "WAL recycling blocked; a pinned reader can allow unbounded growth");
+                                    warned = true;
+                                }
+                                if blocked_at.is_none() {
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            blocked_at = None;
+                            warned = false;
+                        }
                         let (log, copied): (i64, i64) =
                             db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
                                 Ok((r.get(1)?, r.get(2)?))
                             })?;
                         caught_up = log >= 0 && log == copied;
-                        // An active WAL can reuse the frames PASSIVE copied. Truncating
-                        // here contends with the next commit and makes it regrow the file.
-                        if size > limit && log == copied && (quiet || size > 4 * limit) {
+                        if quiet && size > limit && caught_up {
                             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-                        } else if size > 4 * limit && log > copied {
-                            // Give short overlapping readers a chance to release their marks.
-                            db.busy_timeout(Duration::from_millis(50))?;
-                            let reset = db.execute_batch("PRAGMA wal_checkpoint(RESTART)");
-                            db.busy_timeout(Duration::ZERO)?;
-                            reset?;
                         }
                         Ok(())
                     };
@@ -79,6 +108,24 @@ impl Checkpoint {
             thread: Some(thread),
         })
     }
+}
+
+// RESTART first backfills, then waits for readers still using the WAL. One
+// deadline covers both lock waits; SQLite may reset the callback's retry count.
+fn restart(db: &mut Connection) -> rusqlite::Result<(bool, i64)> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(75);
+    db.busy_handler(Some(move |_| {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+        true
+    }))?;
+    let result = db.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+        Ok((r.get(0)?, r.get(2)?))
+    });
+    db.busy_timeout(Duration::ZERO)?;
+    result
 }
 
 impl Drop for Checkpoint {
@@ -181,6 +228,47 @@ fn large_wal_checkpoints_during_an_open_write_transaction() {
     while path.with_extension("db-wal").metadata().unwrap().len() > 64 << 20 {
         assert!(
             start.elapsed() < Duration::from_secs(5),
+            "idle WAL not reclaimed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn active_recycled_wal_is_not_truncated_for_its_physical_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("active.db");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE t(x); INSERT INTO t VALUES(1);",
+        )
+        .unwrap();
+    const LIMIT: u64 = 512 << 10;
+    let wal = path.with_extension("db-wal");
+    let high_water = 8 * LIMIT;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(high_water)
+        .unwrap();
+    let _worker = Checkpoint::with_limit(&path, LIMIT).unwrap();
+    // Writer reuses the already allocated file. Only a handful of frames
+    // are active, even though its on-disk length looks like an emergency.
+    for _ in 0..50 {
+        writer.execute("UPDATE t SET x=x+1", []).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        assert!(
+            wal.metadata().unwrap().len() >= high_water,
+            "active recycled WAL was truncated"
+        );
+    }
+    let idle = std::time::Instant::now();
+    while wal.metadata().unwrap().len() > LIMIT {
+        assert!(
+            idle.elapsed() < Duration::from_secs(3),
             "idle WAL not reclaimed"
         );
         thread::sleep(Duration::from_millis(20));
