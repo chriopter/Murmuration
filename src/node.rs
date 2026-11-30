@@ -382,6 +382,10 @@ impl Node {
     pub fn connection(&self) -> Result<Connection> {
         sync_io(|| attached(&self.0.cfg.node.data_dir))
     }
+    /// Retired from the mesh (a leave under way): its synced copy no longer follows, so its reads are stale.
+    pub fn leaving(&self) -> bool {
+        self.0.links.store.roster().is_retired(self.id())
+    }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
     }
