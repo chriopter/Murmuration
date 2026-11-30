@@ -41,6 +41,7 @@ Stay on their node. Never copied, never read by other nodes.
 
 ## Membership
 
+- **Found:** a node founds a new mesh only when told (`--new-mesh`); `start` on an empty data dir without an invite fails instead of founding a second mesh.
 - **Join:** `invite` on any node gives a token; its key is single-use and expires after 24 hours. The leader signs the new node's key into the member list; the new node then catches up on its own.
 - **Leave:** `leave` hands over leadership and this node's stray copies first, then stops. Writes continue.
 - **Remove:** `remove <id>` takes a dead node out; its stray copies are rebuilt from the other holders.

@@ -49,7 +49,7 @@ preferred_nodes = ["from_node", "to_node"]
 
 | Step | Where | Command |
 |---|---|---|
-| First node | new server | `murmur start` (becomes leader) |
+| First node | new server | `murmur start --new-mesh` (becomes leader) |
 | Invite | any node | `murmur invite` prints a token: single use, valid 24 h |
 | Join | new server | `murmur join <token>`; it catches up on its own |
 | Update a node | that node | `murmur leave`, update, `murmur start` |
@@ -83,8 +83,10 @@ All SQLite files run in WAL mode. They can be opened read-only with `sqlite3` fo
 use murmur::{Config, Node, Row, Value};
 
 let cfg = Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
-let node = Node::start(cfg).await?;        // or Node::join(cfg, token)
+let node = Node::found(cfg).await?;        // First node of a new mesh
 ```
+
+Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart a node with its saved roster.
 
 All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`.
 

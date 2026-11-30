@@ -48,8 +48,13 @@ async fn main() -> Result<()> {
             fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
             let node = match args.as_slice() {
                 [s] if s == "start" => Node::start(cfg).await?,
+                [s, flag] if s == "start" && flag == "--new-mesh" => Node::found(cfg).await?,
                 [s, token] if s == "join" => Node::join(cfg, token).await?,
-                _ => return Err(std::io::Error::other("expected start or join <token>")),
+                _ => {
+                    return Err(std::io::Error::other(
+                        "expected start [--new-mesh] or join <token>",
+                    ));
+                }
             };
             let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&path).await?);
             loop {
@@ -73,7 +78,7 @@ async fn main() -> Result<()> {
         }
         _ => {
             return Err(std::io::Error::other(
-                "expected start, invite, join <token>, remove <id>, or leave",
+                "expected start [--new-mesh], invite, join <token>, remove <id>, or leave",
             ));
         }
     }

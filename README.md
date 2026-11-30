@@ -62,7 +62,7 @@ Murmur is a Rust library; your app runs the node in its own process.
 
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
 2. **Configure:** one `murmur.toml` per server, see below
-3. **Start:** `murmur::Node::start(cfg)` in your app; new servers use `Node::join(cfg, token)`
+3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart one.
 4. **Grow:** `murmur invite` on any node, `murmur leave` before an update, `murmur remove <id>` for a dead node
 
 ### murmur.toml
@@ -105,7 +105,7 @@ type = "local"
 
 ```rust
 let cfg = murmur::Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
-let node = murmur::Node::start(cfg).await?;
+let node = murmur::Node::found(cfg).await?; // First node of a new mesh
 
 node.execute_synced("INSERT INTO account(name) VALUES (?1)", &[murmur::Value::Text("alice".into())]).await?;
 node.put_stray("message", murmur::Row {

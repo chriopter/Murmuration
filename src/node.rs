@@ -62,6 +62,11 @@ pub struct Member {
 }
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
+enum Launch<'a> {
+    Start,
+    Found,
+    Join(&'a str),
+}
 struct Inner {
     cfg: Config,
     peer: crate::Peer,
@@ -91,13 +96,22 @@ impl Node {
         Self::from_listener(cfg, socket).await
     }
     pub async fn from_listener(cfg: Config, socket: TcpListener) -> Result<Self> {
-        Self::launch(cfg, socket, None).await
+        Self::launch(cfg, socket, Launch::Start).await
+    }
+    /// Create a one-node mesh in a data directory without a saved roster.
+    pub async fn found(cfg: Config) -> Result<Self> {
+        let socket = TcpListener::bind(cfg.node.listen).await?;
+        Self::found_from_listener(cfg, socket).await
+    }
+    /// Found a mesh using an already bound listener.
+    pub async fn found_from_listener(cfg: Config, socket: TcpListener) -> Result<Self> {
+        Self::launch(cfg, socket, Launch::Found).await
     }
     pub async fn join(cfg: Config, token: &str) -> Result<Self> {
         let socket = TcpListener::bind(cfg.node.listen).await?;
-        Self::launch(cfg, socket, Some(token)).await
+        Self::launch(cfg, socket, Launch::Join(token)).await
     }
-    async fn launch(cfg: Config, socket: TcpListener, token: Option<&str>) -> Result<Self> {
+    async fn launch(cfg: Config, socket: TcpListener, mode: Launch<'_>) -> Result<Self> {
         cfg.validate()?;
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
@@ -128,6 +142,19 @@ impl Node {
             })
             .await
             .map_err(err)??;
+        let saved = store.roster();
+        match mode {
+            Launch::Start if saved.peers.is_empty() => {
+                return Err(err(format!(
+                    "no mesh in {}: join one with an invite token, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
+                    cfg.node.data_dir.display()
+                )));
+            }
+            Launch::Found if !saved.peers.is_empty() => {
+                return Err(err("data dir already belongs to a mesh; use start"));
+            }
+            _ => {}
+        }
         let key = identity.key();
         let mut addr = socket.local_addr()?;
         if addr.ip().is_unspecified() {
@@ -151,16 +178,20 @@ impl Node {
             addr,
             key,
         };
-        let saved = store.roster();
-        let restarting = !saved.peers.is_empty() && token.is_none();
-        if restarting && saved.removed.contains(&peer.key) {
-            return Err(err(REMOVED));
-        }
-        if restarting {
-            refresh_roster(&cfg, &peer, &identity, &store).await?;
-        }
-        if saved.peers.is_empty() || token.is_some() {
-            let (roster, through) = if let Some(token) = token {
+        let seed = match mode {
+            Launch::Start => {
+                if saved.removed.contains(&peer.key) {
+                    return Err(err(REMOVED));
+                }
+                refresh_roster(&cfg, &peer, &identity, &store).await?;
+                None
+            }
+            Launch::Found => {
+                let mut r = Roster::default();
+                r.register(peer.clone());
+                Some((r, None))
+            }
+            Launch::Join(token) => {
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(token)
@@ -186,12 +217,10 @@ impl Node {
                     }
                 };
                 tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
-                (r, Some(index))
-            } else {
-                let mut r = crate::synchronized::Roster::default();
-                r.register(peer.clone());
-                (r, None)
-            };
+                Some((r, Some(index)))
+            }
+        };
+        if let Some((roster, through)) = seed {
             let store = store.clone();
             tokio::task::spawn_blocking(move || store.seed(roster, through))
                 .await
@@ -331,7 +360,7 @@ impl Node {
             .lock()
             .unwrap()
             .extend([server, heart, maintenance, parity, writer]);
-        if restarting && !bootstrap {
+        if matches!(mode, Launch::Start) && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(leader) = n.leader() {
@@ -2379,12 +2408,59 @@ fn unqualify_row(mut row: Row) -> Result<Row> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn founding_a_mesh_requires_explicit_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.data_dir = dir.path().into();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.cluster.seeds.clear();
+
+    let error = Node::start(cfg.clone())
+        .await
+        .err()
+        .expect("empty node started");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "no mesh in {}: join one with an invite token, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
+            dir.path().display()
+        )
+    );
+    let meta = Connection::open(dir.path().join("synchronized.db")).unwrap();
+    assert!(
+        !meta
+            .prepare("SELECT 1 FROM raft_meta WHERE key='roster'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    drop(meta);
+
+    let node = Node::found(cfg.clone()).await.unwrap();
+    let id = node.id();
+    cfg.node.listen = node.0.peer.addr;
+    node.stop().await.unwrap();
+
+    let error = Node::found(cfg.clone())
+        .await
+        .err()
+        .expect("existing mesh refounded");
+    assert_eq!(
+        error.to_string(),
+        "data dir already belongs to a mesh; use start"
+    );
+    let node = Node::start(cfg).await.unwrap();
+    assert_eq!(node.id(), id);
+    node.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_queued_write_does_not_submit_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     cfg.node.data_dir = dir.path().into();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
-    let node = Node::start(cfg).await.unwrap();
+    let node = Node::found(cfg).await.unwrap();
     node.execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
         .await
         .unwrap();

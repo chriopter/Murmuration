@@ -49,7 +49,7 @@ impl Cluster {
                 drop(socket);
                 Node::join(c.clone(), &token).await.unwrap()
             } else {
-                Node::from_listener(c.clone(), socket).await.unwrap()
+                Node::found_from_listener(c.clone(), socket).await.unwrap()
             };
             nodes.push(node);
             cfg.push(c);
@@ -1856,7 +1856,7 @@ async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
         cfg.push(c);
         sockets.push(Some(socket));
     }
-    let leader = Node::from_listener(cfg[0].clone(), sockets[0].take().unwrap())
+    let leader = Node::found_from_listener(cfg[0].clone(), sockets[0].take().unwrap())
         .await
         .unwrap();
     eventually(|| leader.leader() == Some(leader.id())).await;
@@ -1956,7 +1956,7 @@ async fn bench_stray_group_commit() {
     let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
     cfg.node.data_dir = dir.path().into();
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node = Node::from_listener(cfg, socket).await.unwrap();
+    let node = Node::found_from_listener(cfg, socket).await.unwrap();
     let start = std::time::Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
     for worker in 0..64 {

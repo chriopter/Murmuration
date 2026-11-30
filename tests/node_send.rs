@@ -8,6 +8,7 @@ fn node_api_futures_are_send() {
         node: Node,
         cfg: Config,
         socket: TcpListener,
+        found_socket: TcpListener,
         row: Row,
         mut reader: R,
     ) -> tokio::task::JoinHandle<murmur::Result<()>> {
@@ -17,6 +18,8 @@ fn node_api_futures_are_send() {
             let hints = vec![node.id()];
             let params = vec![Value::Text(id.clone())];
 
+            Node::found(cfg.clone()).await?;
+            Node::found_from_listener(cfg.clone(), found_socket).await?;
             Node::start(cfg.clone()).await?;
             Node::from_listener(cfg.clone(), socket).await?;
             Node::join(cfg, &id).await?;
