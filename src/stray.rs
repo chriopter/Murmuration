@@ -114,6 +114,9 @@ impl Target {
         events: Events,
     ) -> Result<Self> {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
+        // Acquire the writer lock before reading merge state. A TRUNCATE checkpoint
+        // can hold that lock, and SQLite cannot wait on a deferred lock upgrade.
+        db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         db.execute_batch("PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA wal_autocheckpoint=0;
@@ -821,6 +824,59 @@ fn test_write(id: &str) -> (Write, tokio::sync::oneshot::Receiver<Result<CopyAck
         },
         rx,
     )
+}
+
+#[test]
+fn stray_write_waits_for_checkpoint_with_active_reader() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut target =
+        Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let path = dir.path().join("stray.db");
+    let reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM records")
+        .unwrap();
+
+    // TRUNCATE holds the writer lock while it waits for the reader's snapshot.
+    let mut checkpoint = Connection::open(&path).unwrap();
+    let (locked, ready) = mpsc::channel();
+    checkpoint
+        .busy_handler(Some(move |attempt| {
+            if attempt == 0 {
+                locked.send(()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+            attempt < 5000
+        }))
+        .unwrap();
+    let checkpoint = thread::spawn(move || {
+        checkpoint
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i32>(0)
+            })
+            .unwrap()
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Release the snapshot when the writer waits. A deferred read-to-write
+    // upgrade skips the busy handler and sends SQLITE_BUSY to the caller.
+    target
+        .db
+        .busy_handler(Some(move |attempt| {
+            if attempt == 0 && !reader.is_autocommit() {
+                reader.execute_batch("ROLLBACK").unwrap();
+            }
+            thread::sleep(Duration::from_millis(1));
+            attempt < 5000
+        }))
+        .unwrap();
+    let (write, mut reply) = test_write("concurrent");
+    target.write_batch(vec![write]);
+    reply.try_recv().unwrap().unwrap().require_stored().unwrap();
+    assert_eq!(checkpoint.join().unwrap(), 0);
 }
 
 #[test]
