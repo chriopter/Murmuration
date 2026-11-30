@@ -12,7 +12,7 @@ use crate::{
     synchronized::{C, Command, Group, Roster, Store},
     timed_out,
 };
-use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::join_all};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{
     BasicNode,
@@ -2057,16 +2057,10 @@ impl Node {
             return Err(err("expected stray table"));
         };
         let key = format!("{table}\0{id}");
-        let live = self.live_members();
+        let roster = self.0.links.store.roster();
+        let live = self.live_in(&roster);
         let preferred = match node {
-            Some(peer) => self
-                .0
-                .links
-                .store
-                .roster()
-                .resolve_id(peer)
-                .into_iter()
-                .collect(),
+            Some(peer) => roster.resolve_id(peer).into_iter().collect(),
             None if parity.is_some() => self.preferred_file_peers(&key).await?,
             None => vec![self.id()],
         };
@@ -2078,13 +2072,18 @@ impl Node {
                 Err(e) => failure = Some(e),
             }
         }
-        let truncated = live.iter().filter(|p| !preferred.contains(p)).count() > POINT_PROBES;
-        let mut reads: FuturesUnordered<_> = live
-            .into_iter()
-            .filter(|p| !preferred.contains(p))
-            .take(POINT_PROBES)
-            .map(|p| self.file_from(p, &key))
+        let budget = if node.is_some() {
+            usize::MAX
+        } else {
+            POINT_PROBES
+        };
+        let remaining = live.iter().filter(|p| !preferred.contains(p));
+        let incomplete = live.len() != roster.peers.len() || remaining.clone().count() > budget;
+        let probes: Vec<_> = remaining
+            .take(budget)
+            .map(|p| self.file_from(*p, &key))
             .collect();
+        let mut reads = futures_util::stream::iter(probes).buffer_unordered(POINT_PROBES);
         while let Some(reply) = reads.next().await {
             match reply {
                 Ok(file) => return Ok(file),
@@ -2095,7 +2094,7 @@ impl Node {
         if let Some(e) = failure {
             return Err(e);
         }
-        if truncated {
+        if incomplete {
             return Err(not_connected("incomplete file lookup"));
         }
         Err(not_found("file not found on reachable holders"))
@@ -2105,7 +2104,7 @@ impl Node {
         let mut addresses = self.with_target(move |t| t.node_addresses(&k)).await?;
         let mut holder = self.id();
         if addresses.is_none() {
-            for peer in self.point_peers(key, &[]).0 {
+            for peer in self.point_peers(key, &[], POINT_PROBES).0 {
                 if let Ok(link) = self.0.links.get(peer)
                     && let Ok(Some(binding)) = link.call("stray_node_addresses", &key).await
                 {
@@ -2196,7 +2195,12 @@ impl Node {
             .iter()
             .filter_map(|&id| roster.resolve_id(id))
             .collect();
-        let (peers, truncated) = self.point_peers(&key, &hint_nodes);
+        let budget = if hint_nodes.is_empty() {
+            POINT_PROBES
+        } else {
+            usize::MAX
+        };
+        let (peers, incomplete) = self.point_peers(&key, &hint_nodes, budget);
         let mut unavailable = None;
         for hinted in [true, false] {
             let probes: Vec<_> = peers
@@ -2218,33 +2222,27 @@ impl Node {
         if let Some(error) = unavailable {
             return Err(error);
         }
-        if truncated {
+        if incomplete {
             return Err(not_connected("incomplete row lookup"));
         }
         Ok(None)
     }
-    fn point_peers(&self, key: &str, hints: &[u64]) -> (Vec<u64>, bool) {
-        let live = self.live_members();
+    fn point_peers(&self, key: &str, hints: &[u64], budget: usize) -> (Vec<u64>, bool) {
+        let roster = self.0.links.store.roster();
+        let live = self.live_in(&roster);
         let mut peers = Vec::new();
         // Without a stored record its preferences are unknown. Try the hash
         // holders first, then other live members within the point-read budget.
         let row_id = key.split_once('\0').map_or(key, |(_, id)| id);
-        let holders = self.placement_on(
-            key,
-            None,
-            row_id,
-            live.clone(),
-            &self.0.links.store.roster(),
-        );
+        let holders = self.placement_on(key, None, row_id, live.clone(), &roster);
         for id in hints.iter().chain(&holders).chain(&live) {
             if *id != self.id() && live.contains(id) && !peers.contains(id) {
                 peers.push(*id);
             }
         }
-        let budget = POINT_PROBES.max(hints.len());
-        let truncated = peers.len() > budget;
+        let incomplete = live.len() != roster.peers.len() || peers.len() > budget;
         peers.truncate(budget);
-        (peers, truncated)
+        (peers, incomplete)
     }
     async fn lookup(&self, peer: u64, id: &str) -> Result<Option<Record>> {
         if peer == self.id() {
@@ -2255,7 +2253,7 @@ impl Node {
         }
     }
     async fn remote_delete_source(&self, id: &str, hints: &[u64]) -> Result<(Record, Vec<u64>)> {
-        let (peers, truncated) = self.point_peers(id, hints);
+        let (peers, incomplete) = self.point_peers(id, hints, usize::MAX);
         let mut unavailable = None;
         for group in peers.chunks(POINT_PROBES) {
             let replies = join_all(group.iter().map(|&peer| self.lookup(peer, id))).await;
@@ -2276,7 +2274,7 @@ impl Node {
             }
         }
         Err(unavailable.unwrap_or_else(|| {
-            if truncated {
+            if incomplete {
                 not_connected("incomplete delete lookup")
             } else {
                 not_found("row ID not found on reachable holders")

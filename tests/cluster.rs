@@ -1794,6 +1794,80 @@ async fn synced_events_follow_local_commit_and_report_lag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hinted_miss_and_delete_search_beyond_eight_peers() {
+    let c = Cluster::configured(10, "[tables.media]\ntype='stray'\nparity.nodes=1").await;
+    let reader = &c.nodes[0];
+    assert_eq!(
+        reader
+            .get_stray_from("media", "unknown", &["peer-1"])
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reader
+            .delete_stray("media", "unknown")
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_only_holder_prevents_definitive_misses() {
+    let mut c = Cluster::configured(3, "[tables.media]\ntype='stray'\nparity.nodes=1").await;
+    let record = row(17);
+    let id = record.id.as_str();
+    c.nodes[2]
+        .put_stray_reader("media", record.clone(), &b"photo"[..], &["peer-2"])
+        .await
+        .unwrap();
+    let reader = c.nodes[0].clone();
+    assert_eq!(
+        reader
+            .get_stray_from("media", id, &["peer-2"])
+            .await
+            .unwrap(),
+        Some(record.clone())
+    );
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| reader.live_members().len() == 2).await;
+    assert_eq!(
+        reader
+            .get_stray_from("media", id, &["peer-2"])
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        reader.delete_stray("media", id).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        reader
+            .open_stray_file_from("media", id, Some(c.nodes[2].id()))
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| reader.live_members().len() == 3).await;
+    assert_eq!(
+        reader
+            .get_stray_from("media", id, &["peer-2"])
+            .await
+            .unwrap(),
+        Some(record.clone())
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exact_reads_finish_with_an_unresponsive_peer() {
     use tokio::io::AsyncReadExt;
     let c = Cluster::configured(3, "[tables.media]\ntype='stray'").await;
