@@ -38,11 +38,10 @@ type = "synced"
 
 [tables.message]
 type   = "stray"
-schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, from_node TEXT, to_node TEXT, body TEXT)"
-
-[tables.message.parity]
-min_nodes       = 2
-preferred_nodes = ["from_node", "to_node"]
+schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, to_user TEXT, body TEXT)"
+parity.nodes = 2         # at least 2 copies
+parity.share = 0.3       # or 30 % of all nodes; the higher wins
+parity.zones = 2         # in at least 2 zones
 ```
 
 ### Start, grow, shrink
@@ -122,31 +121,31 @@ A stray row has an `id`, its columns as a JSON object in `value`, and optionally
 ```rust
 node.put_stray("message", Row {
     id: "m-01J9…".into(),
-    value: r#"{"from_node":"fra-1","to_node":"tok-1","body":"Yo"}"#.into(),
+    value: r#"{"to_user":"bob","body":"Yo"}"#.into(),
     blob: None,
-}).await?;                                 // returns once the first copy is committed
+}, &["tok-1"]).await?;                     // returns once the first copy is committed
 ```
 
-**Where a row goes is decided per row.** `preferred_nodes = ["from_node", "to_node"]` names *columns*; each row's own values pick its nodes. The row above lands on `fra-1` and `tok-1`; the next message, from `nyc-1` to `syd-1`, lands there. The app decides, row by row, by what it writes into those columns. Fixed node names (`["fra-1"]`) work too.
+**Where a row goes is decided per write.** The last argument names nodes, e.g. the recipient's home node: the row above lands on `tok-1` (the writing node keeps the first copy). Pass `&[]` for hash placement only. Names resolve to node ids at write time, so a row stays findable when its node is removed (its heir takes over) or its name is reused by a new node.
 
-If the rule needs more copies than the row names (say `min_nodes = 3` with two preferred nodes, or both columns name the same node), the extra holders come from a hash of the row id: spread evenly over all nodes, like round robin, but without a counter, so every node can work out on its own where any row lives.
+If the rule needs more copies than the write names (say `parity.nodes = 3` with one named node), the extra holders come from a hash of the row id: spread evenly over all nodes, like round robin, but without a counter, so every node can work out on its own where any row lives.
 
 Large files are streamed:
 
 ```rust
-node.put_stray_reader("attachment", row, tokio::fs::File::open(path).await?).await?;
+node.put_stray_reader("attachment", row, tokio::fs::File::open(path).await?, &["tok-1"]).await?;
 let mut file = node.open_stray_file_from("attachment", &id, None).await?;
 ```
 
 Reads:
 
 ```rust
-// one row by id; hint the nodes likely to hold it, e.g. the recipient's node
-let row = node.get_stray_from("message", &id, &[tok_id]).await?;
+// one row by id; hint the nodes likely to hold it (names or ids), e.g. the recipient's node
+let row = node.get_stray_from("message", &id, &["tok-1"]).await?;
 
-// a query over the stray SQL table, pinned to the nodes that hold these rows
+// a query over the stray SQL table; hints ask those nodes (and their heirs), &[] asks every member
 let page = node
-    .query_stray("message", "to_node = ?1", &[Value::Text("tok-1".into())], "id", 100)
+    .query_stray("message", "to_user = ?1", &[Value::Text("bob".into())], "id", 100, &["tok-1"])
     .await?;
 if !page.complete { /* some holder was unreachable; retry or show what you have */ }
 ```

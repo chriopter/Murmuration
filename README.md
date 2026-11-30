@@ -174,6 +174,9 @@ Redraw: `python3 -I dev/loc-chart.py`
 
 </details>
 
+**Later:**
+- 👑 **Preferred leader:** `preferred_leader = "fra-1"`; leadership returns to that node while it is live, so one fast server takes the synced writes
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
