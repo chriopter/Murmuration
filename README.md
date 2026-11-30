@@ -56,6 +56,16 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 </details>
 
+### Performance
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/bench/scaling-dark.svg"><img src="docs/bench/scaling-light.svg" width="760" alt="Yos per second by number of nodes: Hetzner 2,398 to 15,874 from 1 to 8 nodes, local RAM disk 3,523 to 21,064, AWS Lightsail 1,353 to 4,332 from 1 to 3 nodes; all close to the dashed linear line."></picture>
+
+Each node adds about the same throughput: every write lands on one node, and its copies are spread by hash, so no node carries the others. Measured with the Yo hub (each message is a stray row with two copies) under a constant load per node, 0 errors in every point; the local 8-node point is limited by the load generator. Data and method: [docs/bench](docs/bench).
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/bench/sqlite-dark.svg"><img src="docs/bench/sqlite-light.svg" width="760" alt="One node, stray without parity, against plain SQLite: read by id 716k vs 782k per second (92 %), single writes 65k vs 76k (86 %), 64 concurrent writes 137k vs 187k with group commit (73 %)."></picture>
+
+A stray write on a node without copies is one SQLite INSERT; reads are a prepared SELECT on the node's own file. Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`; "64 at once" compares against 64 callers sharing one group-commit writer. Run it: `cargo test --release --test vanilla_vs_murmur -- --ignored --nocapture`.
+
 ## Setup and configuration
 
 Murmur is a Rust library; your app runs the node in its own process.

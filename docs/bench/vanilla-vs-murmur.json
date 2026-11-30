@@ -1,54 +1,132 @@
 {
+  "aggregation": "median throughput per operation; latency and WAL from that sample",
   "body_bytes": 1024,
-  "measurements": [
+  "clients": 64,
+  "cpu_affinity": "0-7",
+  "no_parity": [
     {
-      "murmur_plain_ratio": 1.0,
-      "operation": "plain single",
-      "ops_per_s": 55297.494580683524,
-      "p50_us": 12.991,
-      "p99_us": 32.51,
-      "wal_bytes_per_row": 11384.32421875
-    },
-    {
-      "murmur_plain_ratio": 1.0,
-      "operation": "plain batch 256",
-      "ops_per_s": 334343.71088541823,
-      "p50_us": 834.968,
-      "p99_us": 947.125,
-      "wal_bytes_per_row": 1531.923828125
-    },
-    {
-      "murmur_plain_ratio": 1.0,
-      "operation": "plain get",
-      "ops_per_s": 799546.3511425647,
-      "p50_us": 0.837,
-      "p99_us": 2.992,
-      "wal_bytes_per_row": 0.0
-    },
-    {
-      "murmur_plain_ratio": 0.16604773788019028,
+      "baseline": "plain single",
+      "murmur_plain_ratio": 0.8560408345679836,
       "operation": "Murmur single",
-      "ops_per_s": 9182.02388556458,
-      "p50_us": 58.956,
-      "p99_us": 412.863,
-      "wal_bytes_per_row": 33674.16796875
+      "ops_per_s": 65107.63551067085,
+      "p50_us": 10.732,
+      "p99_us": 31.554000000000002,
+      "wal_bytes_per_row": 11599.578125
     },
     {
-      "murmur_plain_ratio": 0.23434598649080368,
-      "operation": "Murmur 64",
-      "ops_per_s": 78352.10675443939,
-      "p50_us": 713.643,
-      "p99_us": 6010.101000000001,
-      "wal_bytes_per_row": 2966.279296875
+      "baseline": "plain batch 64",
+      "murmur_plain_ratio": 0.38780381555583027,
+      "operation": "Murmur concurrent 64",
+      "ops_per_s": 136676.2283300524,
+      "p50_us": 482.852,
+      "p99_us": 711.8409999999999,
+      "ratio_to_group_writer": 0.7315628155903663,
+      "ratio_to_mutex_writer": 1.9364534287264001,
+      "wal_bytes_per_row": 2575.0
     },
     {
-      "murmur_plain_ratio": 0.09362872235217111,
+      "baseline": "plain row get",
+      "murmur_plain_ratio": 0.915403648266059,
       "operation": "Murmur get",
-      "ops_per_s": 74860.5033188187,
-      "p50_us": 12.673,
-      "p99_us": 20.126,
+      "ops_per_s": 715874.0348327947,
+      "p50_us": 0.978,
+      "p99_us": 2.989,
+      "ratio_to_scalar_read": 0.887546430880317,
       "wal_bytes_per_row": 0.0
     }
   ],
-  "rows_per_phase": 4096
+  "plain": [
+    {
+      "baseline": "plain single",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain single",
+      "ops_per_s": 76056.69365472336,
+      "p50_us": 9.120000000000001,
+      "p99_us": 29.421,
+      "wal_bytes_per_row": 11384.32421875
+    },
+    {
+      "baseline": "plain batch 64",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain batch 64",
+      "ops_per_s": 352436.52292115154,
+      "p50_us": 174.927,
+      "p99_us": 443.08,
+      "wal_bytes_per_row": 1817.587890625
+    },
+    {
+      "baseline": "plain mutex 64",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain mutex 64",
+      "ops_per_s": 70580.69473942576,
+      "p50_us": 9.915000000000001,
+      "p99_us": 20719.825,
+      "wal_bytes_per_row": 11591.5234375
+    },
+    {
+      "baseline": "plain scalar get",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain scalar get",
+      "ops_per_s": 806576.4335537372,
+      "p50_us": 0.8490000000000001,
+      "p99_us": 3.136,
+      "wal_bytes_per_row": 0.0
+    },
+    {
+      "baseline": "plain row get",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain row get",
+      "ops_per_s": 782031.0047800118,
+      "p50_us": 0.902,
+      "p99_us": 3.092,
+      "wal_bytes_per_row": 0.0
+    },
+    {
+      "baseline": "plain grouped 64",
+      "murmur_plain_ratio": 1.0,
+      "operation": "plain grouped 64",
+      "ops_per_s": 186827.74112808835,
+      "p50_us": 307.04,
+      "p99_us": 1492.412,
+      "wal_bytes_per_row": 1832.67578125
+    }
+  ],
+  "rows_per_phase": 4096,
+  "sqlite_version": "3.54.1",
+  "three_node_parity": [
+    {
+      "baseline": "plain single",
+      "murmur_plain_ratio": 0.26154173672513886,
+      "operation": "Murmur single",
+      "ops_per_s": 19891.999748028196,
+      "p50_us": 36.03,
+      "p99_us": 206.825,
+      "through_parity_ops_per_s": 16589.634424602806,
+      "wal_bytes_per_row": 52393.2265625
+    },
+    {
+      "baseline": "plain batch 64",
+      "murmur_plain_ratio": 0.33056332500208985,
+      "operation": "Murmur concurrent 64",
+      "ops_per_s": 116502.58886899111,
+      "p50_us": 456.366,
+      "p99_us": 1874.696,
+      "ratio_to_group_writer": 0.623582922779746,
+      "ratio_to_mutex_writer": 1.6506296700408332,
+      "through_parity_ops_per_s": 47349.48211157142,
+      "wal_bytes_per_row": 7047.05078125
+    },
+    {
+      "baseline": "plain row get",
+      "murmur_plain_ratio": 0.794922350173588,
+      "operation": "Murmur get",
+      "ops_per_s": 621653.9242283395,
+      "p50_us": 0.975,
+      "p99_us": 6.308000000000001,
+      "ratio_to_scalar_read": 0.7707315740547513,
+      "wal_bytes_per_row": 0.0
+    }
+  ],
+  "trials": 5,
+  "wal_scope": "sum of stray databases through parity drain"
 }
