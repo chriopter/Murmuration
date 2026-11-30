@@ -110,6 +110,8 @@ impl Links {
 
 #[derive(Clone, Default)]
 pub(crate) struct Link {
+    #[cfg(test)]
+    pub append_delay_ms: Arc<AtomicU64>,
     channel: Option<Channel>,
     id: u64,
     seen: SeenMap,
@@ -217,7 +219,12 @@ impl Link {
         };
         let mut client = self.client()?;
         let mut req = tonic::Request::new(packet);
-        req.set_timeout(Duration::from_secs(10));
+        match m {
+            "append" => req.set_timeout(Duration::from_secs(2)),
+            // These calls wait for a batch of streamed files, just as upload does.
+            "offer" | "send_missing" => (),
+            _ => req.set_timeout(Duration::from_secs(10)),
+        }
         self.note_rpc_start();
         let reply = client
             .call(req)
@@ -253,6 +260,10 @@ impl RaftNetworkV2<C> for Link {
         r: AppendEntriesRequest<C>,
         _: RPCOption,
     ) -> std::result::Result<AppendResult<C>, RPCError<C>> {
+        #[cfg(test)]
+        if let ms @ 1.. = self.append_delay_ms.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         let r: StreamAppendResult<C> = self.raft("append", &r).await?;
         Ok(r.map_err(Into::into))
     }

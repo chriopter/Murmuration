@@ -19,6 +19,9 @@ pub(crate) struct Record {
     #[serde(skip)]
     pub path: Option<PathBuf>,
     #[serde(skip)]
+    // Present only for a queued membership delta. Full repairs deliver to every holder.
+    pub known_holders: Option<Vec<u64>>,
+    #[serde(skip)]
     pub digest: Option<Vec<u8>>,
     // With explicit nodes, addr is the first qualified node ID and aliases are the rest.
     // Otherwise addr is the qualified row ID.
@@ -47,6 +50,7 @@ impl Record {
     pub fn tomb((addr, aliases): (String, Vec<String>), id: String) -> Self {
         Self {
             path: None,
+            known_holders: None,
             digest: None,
             has_nodes: false,
             addr,
@@ -100,6 +104,10 @@ struct MergeEffects {
     unlink: Option<i64>,
 }
 
+// Prior holders for a required repair, and replacement dependencies when they changed.
+pub(crate) type RepairDelta<'a> =
+    dyn Fn(&str, Option<&[String]>, &str) -> (Option<Vec<u64>>, Option<Vec<u64>>) + 'a;
+
 pub(crate) struct Target {
     pub draining: bool,
     db: Connection,
@@ -129,10 +137,19 @@ impl Target {
             CREATE INDEX IF NOT EXISTS alias_addr ON aliases(addr);
             CREATE TABLE IF NOT EXISTS __murm_dependencies(peer INTEGER,slot INTEGER REFERENCES records(slot) ON DELETE CASCADE,PRIMARY KEY(peer,slot));
             CREATE INDEX IF NOT EXISTS dependency_slot ON __murm_dependencies(slot);
-            CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE,known_holders TEXT);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY);
             ").map_err(err)?;
         let tx = db.transaction().map_err(err)?;
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('spread') WHERE name='known_holders'")
+            .map_err(err)?
+            .exists([])
+            .map_err(err)?
+        {
+            tx.execute_batch("ALTER TABLE spread ADD COLUMN known_holders TEXT")
+                .map_err(err)?;
+        }
         let has_nodes: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='has_nodes')",
@@ -161,6 +178,21 @@ impl Target {
             }
             let relation = Relation::init(&tx, name, schema.as_deref())?;
             tables.insert(name.clone(), relation);
+        }
+        let version: u32 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(err)?;
+        if version < 2 {
+            Relation::scrub_legacy_tombs(&tx)?;
+            tx.execute(
+                "UPDATE records SET value='',blob=0,digest=NULL WHERE deleted IS NOT NULL",
+                [],
+            )
+            .map_err(err)?;
+            // Version zero still needs its address bindings upgraded against the saved roster.
+            if version == 1 {
+                tx.pragma_update(None, "user_version", 2).map_err(err)?;
+            }
         }
         tx.commit().map_err(err)?;
         let dir = dir.join("blobs");
@@ -231,7 +263,7 @@ impl Target {
             )
             .map_err(err)?;
         }
-        tx.pragma_update(None, "user_version", 1).map_err(err)?;
+        tx.pragma_update(None, "user_version", 2).map_err(err)?;
         tx.commit().map_err(err)
     }
 
@@ -295,7 +327,7 @@ impl Target {
         let mut stmt = self
             .db
             .prepare_cached(
-                "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM records WHERE id=?",
+                "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL FROM records WHERE id=?",
             )
             .map_err(err)?;
         let mut rows = stmt.query([id]).map_err(err)?;
@@ -311,9 +343,9 @@ impl Target {
         pending: bool,
     ) -> Result<Vec<(i64, Record)>> {
         let sql = if pending {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread CROSS JOIN records USING(slot) WHERE spread.slot>? ORDER BY spread.slot LIMIT ?"
         } else {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes FROM records WHERE slot>? ORDER BY slot LIMIT ?"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL FROM records WHERE slot>? ORDER BY slot LIMIT ?"
         };
         let mut q = self.db.prepare_cached(sql).map_err(err)?;
         let mut rows = q.query(params![after_slot, limit as i64]).map_err(err)?;
@@ -331,11 +363,18 @@ impl Target {
             .then(|| self.dir.join(slot.to_string()));
         let id: String = r.get(1).map_err(err)?;
         let deleted: Option<i64> = r.get(5).map_err(err)?;
+        let known: Option<String> = r.get(8).map_err(err)?;
         let value = match named(&self.tables, &id) {
-            Some((_, key, table)) => table.value(&self.db, key, deleted.is_some())?,
+            _ if deleted.is_some() || known.is_some() => String::new(),
+            Some((_, key, table)) => table.value(&self.db, key, false)?,
             None => r.get(3).map_err(err)?,
         };
         Ok(Record {
+            known_holders: known
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(err)?,
             path,
             digest: None,
             has_nodes: r.get(7).map_err(err)?,
@@ -378,8 +417,9 @@ impl Target {
         after: i64,
         through: i64,
         limit: usize,
+        delta: Option<&RepairDelta<'_>>,
     ) -> Result<Option<i64>> {
-        let tx = self.db.transaction().map_err(err)?;
+        let tx = self.db.unchecked_transaction().map_err(err)?;
         let select = match peer {
             Some(_) => {
                 "SELECT slot FROM __murm_dependencies WHERE peer=?1 AND slot>?2 AND slot<=?3 ORDER BY slot LIMIT ?4"
@@ -396,12 +436,33 @@ impl Target {
             .map_err(err)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(err)?;
-        {
-            let mut add = tx
-                .prepare_cached("INSERT OR IGNORE INTO spread VALUES(?)")
-                .map_err(err)?;
-            for slot in &slots {
-                add.execute([slot]).map_err(err)?;
+        for slot in &slots {
+            if let Some(delta) = delta {
+                let (id, addr, has_nodes): (String, String, bool) = tx
+                    .prepare_cached("SELECT id,addr,has_nodes FROM records WHERE slot=?")
+                    .map_err(err)?
+                    .query_row([slot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(err)?;
+                let aliases = has_nodes.then(|| self.aliases(*slot)).transpose()?;
+                let (known, deps) = delta(
+                    &addr,
+                    aliases.as_deref(),
+                    id.split_once('\0').map_or(id.as_str(), |(_, id)| id),
+                );
+                if let Some(deps) = deps {
+                    self.dependencies(*slot, &deps)?;
+                }
+                if let Some(known) = known {
+                    // Overlapping deltas must check all holders. A pending full repair (NULL) wins.
+                    tx.prepare_cached("INSERT INTO spread(slot,known_holders) VALUES(?1,?2)
+                        ON CONFLICT(slot) DO UPDATE SET known_holders='[]' WHERE known_holders IS NOT NULL")
+                        .map_err(err)?.execute(params![slot, serde_json::to_string(&known).map_err(err)?]).map_err(err)?;
+                }
+            } else {
+                tx.prepare_cached("INSERT OR REPLACE INTO spread(slot) VALUES(?)")
+                    .map_err(err)?
+                    .execute([slot])
+                    .map_err(err)?;
             }
         }
         tx.commit().map_err(err)?;
@@ -429,17 +490,45 @@ impl Target {
     }
     pub fn complete_parity(
         &self,
-        records: impl Iterator<Item = (i64, Option<i64>, Vec<u64>)>,
+        records: impl Iterator<Item = (i64, Option<i64>, Option<Vec<u64>>, Vec<u64>)>,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
-        for (slot, deleted, peers) in records {
-            // A newer tombstone at the same slot still needs to be copied.
-            let removed = self.db.prepare_cached("DELETE FROM spread WHERE slot=?1 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)").map_err(err)?.execute(params![slot, deleted]).map_err(err)?;
+        for (slot, deleted, known, peers) in records {
+            let known = known
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(err)?;
+            // A newer tombstone or a full sweep queued during delivery still needs its turn.
+            let removed = self
+                .db
+                .prepare_cached(
+                    "DELETE FROM spread WHERE slot=?1 AND known_holders IS ?3
+                 AND EXISTS(SELECT 1 FROM records WHERE slot=?1 AND deleted IS ?2)",
+                )
+                .map_err(err)?
+                .execute(params![slot, deleted, known])
+                .map_err(err)?;
             if removed != 0 {
                 self.dependencies(slot, &peers)?;
             }
         }
         tx.commit().map_err(err)
+    }
+    pub fn copy_status(&self, id: &str, deleted: Option<i64>) -> Result<Option<CopyAck>> {
+        let stored = self
+            .db
+            .prepare_cached("SELECT 1 FROM records WHERE id=?1 AND (?2 IS NULL OR deleted>=?2)")
+            .map_err(err)?
+            .exists(params![id, deleted])
+            .map_err(err)?;
+        if stored {
+            Ok(Some(CopyAck::Stored))
+        } else if deleted.is_none() && self.released(id)? {
+            Ok(Some(CopyAck::Released))
+        } else {
+            Ok(None)
+        }
     }
     pub fn released(&self, id: &str) -> Result<bool> {
         self.db
@@ -526,7 +615,8 @@ impl Target {
         if r.deleted.is_none() && self.released(&r.row.id)? {
             return Ok(CopyAck::Released);
         }
-        let has_blob = r.path.is_some();
+        let file = r.path.as_ref().filter(|_| r.deleted.is_none());
+        let has_blob = file.is_some();
         let tx = &self.db;
         let old = tx
             .prepare_cached(
@@ -559,10 +649,11 @@ impl Target {
                 if deleted.is_none()
                     && let Some((table, key, relation)) = named
                 {
-                    relation.move_to_tomb(tx, key)?;
+                    relation.mark_deleted(tx, key)?;
+                    relation.remove(tx, key, false)?;
                     effects.event = Some(deletion(table, key));
                 }
-                tx.execute("UPDATE records SET value='',blob=0,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
+                tx.execute("UPDATE records SET value='',blob=0,digest=NULL,deleted=max(coalesce(deleted,?1),?1) WHERE slot=?2",params![at,slot]).map_err(err)?;
                 if blob {
                     effects.unlink = Some(slot)
                 }
@@ -584,16 +675,20 @@ impl Target {
                 params![
                     r.row.id,
                     r.addr,
-                    if named.is_some() { "" } else { &r.row.value },
+                    if named.is_some() || r.deleted.is_some() { "" } else { &r.row.value },
                     has_blob,
                     r.deleted,
-                    r.written, r.digest, r.has_nodes
+                    r.written, file.and(r.digest.as_ref()), r.has_nodes
                 ],
             )
             .map_err(err)?;
             let slot = tx.last_insert_rowid();
             if let Some((_, key, relation)) = named {
-                relation.insert(tx, key, &r.row.value, r.deleted.is_some())?;
+                if r.deleted.is_some() {
+                    relation.mark_deleted(tx, key)?;
+                } else {
+                    relation.insert(tx, key, &r.row.value, false)?;
+                }
             }
             for addr in &r.aliases {
                 tx.prepare_cached("INSERT INTO aliases VALUES(?,?)")
@@ -601,7 +696,7 @@ impl Target {
                     .execute(params![slot, addr])
                     .map_err(err)?;
             }
-            if let Some(source) = &r.path {
+            if let Some(source) = file {
                 let path = self.dir.join(slot.to_string());
                 fs::rename(source, &path)?;
                 effects.inserted_blob = Some(tempfile::TempPath::try_from_path(path)?);
@@ -612,7 +707,7 @@ impl Target {
             self.dependencies(slot, peers)?;
         }
         if write.parity {
-            tx.prepare_cached("INSERT OR IGNORE INTO spread VALUES(?)")
+            tx.prepare_cached("INSERT OR REPLACE INTO spread(slot) VALUES(?)")
                 .map_err(err)?
                 .execute([slot])
                 .map_err(err)?;
@@ -738,7 +833,7 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
         });
     }
     source.bind_legacy_nodes(&roster).unwrap();
-    source.queue_repair(None, 0, i64::MAX, 2).unwrap();
+    source.queue_repair(None, 0, i64::MAX, 2, None).unwrap();
     let records: Vec<_> = source
         .batch(0, 2, true)
         .unwrap()
@@ -797,16 +892,29 @@ fn repair_keeps_a_queued_tombstone_until_parity_finishes() {
         reply,
     }]);
     rx.try_recv().unwrap().unwrap();
-    target.queue_repair(None, 0, i64::MAX, 1).unwrap();
+    target.queue_repair(None, 0, i64::MAX, 1, None).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
     let slot = target.last_slot().unwrap();
     target
-        .complete_parity(std::iter::once((slot, tomb.deleted, vec![42])))
+        .complete_parity(std::iter::once((slot, tomb.deleted, None, vec![42])))
         .unwrap();
-    target.queue_repair(Some(99), 0, i64::MAX, 1).unwrap();
+    target.queue_repair(Some(99), 0, i64::MAX, 1, None).unwrap();
     assert!(target.batch(0, 1, true).unwrap().is_empty());
-    target.queue_repair(Some(42), 0, i64::MAX, 1).unwrap();
+    target.queue_repair(Some(42), 0, i64::MAX, 1, None).unwrap();
     assert_eq!(target.batch(0, 1, true).unwrap().len(), 1);
+    // An arriving replica can acknowledge a late live copy, but must keep its tombstone.
+    let mut late = tomb.clone();
+    late.deleted = None;
+    late.row.value = "late payload".into();
+    let (reply, mut rx) = tokio::sync::oneshot::channel();
+    target.write_batch(vec![Write {
+        record: late,
+        parity: false,
+        dependencies: None,
+        reply,
+    }]);
+    rx.try_recv().unwrap().unwrap().require_stored().unwrap();
+    assert_eq!(target.lookup("id").unwrap(), Some(tomb.clone()));
     target.discard("id", tomb.deleted, false).unwrap();
     assert!(target.lookup("id").unwrap().is_none());
 }

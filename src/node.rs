@@ -42,6 +42,7 @@ const REPAIR_BATCH_SIZE: usize = 256;
 // Keep wire pages large, but yield the SQLite writer between replica commits.
 const PARITY_COMMIT_ROWS: usize = 96;
 const PARITY_IN_FLIGHT: usize = 2;
+type PlacementView = (Arc<Roster>, Vec<u64>);
 enum ParityWrite {
     Merge(Vec<Write>),
     Maintenance(Box<dyn FnOnce(&mut Target) + Send>),
@@ -71,6 +72,9 @@ enum Launch<'a> {
     Join(&'a str),
 }
 struct Inner {
+    // Serialize overlapping repair offers while a missing copy is in flight.
+    repair_offers: tokio::sync::Mutex<()>,
+    copy_count: std::sync::atomic::AtomicU64,
     cfg: Config,
     peer: crate::Peer,
     bootstrap: bool,
@@ -262,7 +266,8 @@ impl Node {
         };
         let settings = openraft::Config {
             cluster_name: "murmur".into(),
-            heartbeat_interval: HEARTBEAT_TICK.as_millis() as u64,
+            // OpenRaft wraps the heartbeat round trip in this same timeout.
+            heartbeat_interval: 1000,
             election_timeout_min: ELECTION_MIN_MS,
             election_timeout_max: ELECTION_MAX_MS,
             ..Default::default()
@@ -352,6 +357,8 @@ impl Node {
             bootstrap,
             sql_lock: Default::default(),
             membership_lock: Default::default(),
+            repair_offers: Default::default(),
+            copy_count: Default::default(),
             handoff_complete: Default::default(),
             links,
             raft,
@@ -455,6 +462,10 @@ impl Node {
     /// Total outbound mesh RPCs sent by this node since start.
     pub fn outbound_rpc_count(&self) -> u64 {
         self.0.links.rpc_count()
+    }
+    /// Number of parity and delete record copies sent since start, including retries.
+    pub fn outbound_copy_count(&self) -> u64 {
+        self.0.copy_count.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn live_ttl(peer_count: usize) -> Duration {
         let remote = peer_count.saturating_sub(1) as u64;
@@ -658,6 +669,7 @@ impl Node {
         }
         let (path, digest) = file.unzip();
         let record = Record {
+            known_holders: None,
             path,
             digest,
             addr,
@@ -766,6 +778,7 @@ impl Node {
                 match source {
                     Ok((mut row, mut dest)) => {
                         row.path = None;
+                        row.row.value.clear();
                         row.deleted = Some(crate::stray::now());
                         dest.extend(self.record_holders(&row));
                         dest.sort_unstable();
@@ -869,7 +882,7 @@ impl Node {
     async fn maintain(&self) {
         let mut previous_leader = None;
         let mut repaired = Vec::new();
-        let mut registered = Vec::new();
+        let mut previous: Option<Arc<Roster>> = None;
         let mut last_full_sweep = Instant::now();
         let mut last_expire = Instant::now();
         loop {
@@ -897,32 +910,41 @@ impl Node {
                 tracing::debug!(%e, "membership pending");
             }
             let roster = self.0.links.store.roster();
-            let roster: Vec<_> = roster
-                .peers
-                .keys()
-                .map(|&id| (id, roster.resolve_id(id)))
-                .collect();
+            let roster_changed = previous.as_ref().is_none_or(|old| {
+                !Arc::ptr_eq(old, &roster)
+                    && !old
+                        .peers
+                        .keys()
+                        .map(|&p| (p, old.resolve_id(p)))
+                        .eq(roster.peers.keys().map(|&p| (p, roster.resolve_id(p))))
+            });
             let live = self.live_members();
-            let full = registered != roster || last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
+            let full = previous.is_none() || last_full_sweep.elapsed() >= FULL_REPAIR_INTERVAL;
             let mut changed = std::mem::take(&mut self.0.links.seen.lock().unwrap().changed);
-            if full || live != repaired || !changed.is_empty() {
+            if full || roster_changed || live != repaired || !changed.is_empty() {
                 changed.extend(
                     live.iter()
                         .chain(&repaired)
                         .copied()
                         .filter(|p| live.contains(p) != repaired.contains(p)),
                 );
-                let scans = if full {
+                let scans = if full || roster_changed {
                     vec![None]
                 } else {
                     changed.iter().copied().map(Some).collect()
                 };
-                if self.queue_repairs(scans).await.is_ok() {
+                let delta = previous.as_ref().filter(|_| !full).map(|old| {
+                    (
+                        (old.clone(), repaired.clone()),
+                        (roster.clone(), live.clone()),
+                    )
+                });
+                if self.queue_repairs(scans, delta).await.is_ok() {
                     self.0.parity_work.notify_one();
                     if full {
                         last_full_sweep = Instant::now();
                     }
-                    registered = roster;
+                    previous = Some(roster);
                     repaired = live;
                 } else {
                     self.0.links.seen.lock().unwrap().changed.extend(changed);
@@ -940,14 +962,44 @@ impl Node {
             }
         }
     }
-    async fn queue_repairs(&self, scans: Vec<Option<u64>>) -> Result<()> {
+    async fn queue_repairs(
+        &self,
+        scans: Vec<Option<u64>>,
+        delta: Option<(PlacementView, PlacementView)>,
+    ) -> Result<()> {
         // Bound the sweep even when new first copies are arriving continuously.
         let through = self.with_target(|t| t.last_slot()).await?;
         for peer in scans {
             let mut after = 0;
             while after < through {
+                let delta = delta.clone();
+                let node = self.clone();
                 let next = self
-                    .parity_write(move |t| t.queue_repair(peer, after, through, REPAIR_BATCH_SIZE))
+                    .parity_write(move |t| {
+                        let Some((old, new)) = delta else {
+                            return t.queue_repair(peer, after, through, REPAIR_BATCH_SIZE, None);
+                        };
+                        let compare = |addr: &str, aliases: Option<&[String]>, id: &str| {
+                            let place = |(roster, live): &PlacementView| {
+                                node.placement_and_dependencies(addr, aliases, id, live, roster)
+                            };
+                            let (mut before, old_deps) = place(&old);
+                            let (after, new_deps) = place(&new);
+                            let moved = before.len() != after.len()
+                                || before.iter().any(|p| !after.contains(p));
+                            // A lost and restored connection between scans can hide a peer restart.
+                            let reconnected =
+                                peer.is_some_and(|p| before.contains(&p) && after.contains(&p));
+                            if reconnected {
+                                before.retain(|p| Some(*p) != peer);
+                            }
+                            (
+                                (moved || reconnected).then_some(before),
+                                (old_deps != new_deps).then_some(new_deps),
+                            )
+                        };
+                        t.queue_repair(peer, after, through, REPAIR_BATCH_SIZE, Some(&compare))
+                    })
                     .await?;
                 let Some(slot) = next else { break };
                 after = slot;
@@ -971,7 +1023,17 @@ impl Node {
         live: &[u64],
         roster: &Roster,
     ) -> (Vec<u64>, Vec<u64>) {
-        let holders = self.placement_on(&r.addr, r.node_aliases(), r.id(), live.to_vec(), roster);
+        self.placement_and_dependencies(&r.addr, r.node_aliases(), r.id(), live, roster)
+    }
+    fn placement_and_dependencies(
+        &self,
+        addr: &str,
+        aliases: Option<&[String]>,
+        id: &str,
+        live: &[u64],
+        roster: &Roster,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let holders = self.placement_on(addr, aliases, id, live.to_vec(), roster);
         // Only remote liveness changes trigger a dependency repair.
         let mut deps: Vec<_> = holders
             .iter()
@@ -982,7 +1044,7 @@ impl Node {
             let mut returned = live.to_vec();
             returned.push(*peer);
             if self
-                .placement_on(&r.addr, r.node_aliases(), r.id(), returned, roster)
+                .placement_on(addr, aliases, id, returned, roster)
                 .contains(peer)
             {
                 deps.push(*peer);
@@ -1138,7 +1200,7 @@ impl Node {
                             retry_soon = true;
                         }
                     } else {
-                        completed.push((slot, r.deleted, deps));
+                        completed.push((slot, r.deleted, r.known_holders, deps));
                     }
                 }
                 Err(_) => retry_soon = true,
@@ -1170,17 +1232,50 @@ impl Node {
     }
     async fn copy_batch(&self, batch: &[(&Record, &[u64])]) -> Vec<Result<bool>> {
         let mut peers = BTreeMap::<u64, Vec<usize>>::new();
-        for (index, (_, dest)) in batch.iter().enumerate() {
-            for &peer in dest.iter().filter(|&&id| id != self.id()) {
+        for (index, (record, dest)) in batch.iter().enumerate() {
+            // A displaced holder checks the surviving copies before discarding its own.
+            let known = if dest.contains(&self.id()) {
+                record.known_holders.as_deref().unwrap_or_default()
+            } else {
+                &[]
+            };
+            for &peer in dest
+                .iter()
+                .filter(|&&id| id != self.id() && !known.contains(&id))
+            {
                 peers.entry(peer).or_default().push(index);
             }
         }
         let mut results: Vec<_> = batch.iter().map(|_| Ok(false)).collect();
         let calls = peers.into_iter().map(|(peer, indices)| async move {
+            let (offers, indices): (Vec<_>, Vec<_>) = indices
+                .into_iter()
+                .partition(|&i| batch[i].0.known_holders.is_some());
+            let mut replies = Vec::new();
+            if !offers.is_empty() {
+                let keys: Vec<_> = offers
+                    .iter()
+                    .map(|&i| (&batch[i].0.row.id, batch[i].0.deleted))
+                    .collect();
+                let reply: Result<Vec<CopyAck>> =
+                    async { self.0.links.get(peer)?.call("offer", &keys).await }.await;
+                match reply {
+                    Ok(acks) if acks.len() == offers.len() => {
+                        replies.extend(offers.into_iter().zip(acks.into_iter().map(Ok)))
+                    }
+                    _ => replies.extend(
+                        offers
+                            .into_iter()
+                            .map(|i| (i, Err(not_connected("repair offer incomplete")))),
+                    ),
+                }
+            }
+            self.0
+                .copy_count
+                .fetch_add(indices.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let (rows, files): (Vec<_>, Vec<_>) = indices
                 .into_iter()
                 .partition(|&i| batch[i].0.path.is_none());
-            let mut replies = Vec::with_capacity(rows.len() + files.len());
             if !rows.is_empty() {
                 let records: Vec<_> = rows.iter().map(|&i| batch[i].0).collect();
                 let result: Result<Vec<std::result::Result<CopyAck, String>>> = async {
@@ -1630,11 +1725,12 @@ impl Node {
             None if parity.is_some() => self.preferred_file_peers(&key).await?,
             None => vec![self.id()],
         };
-        for &peer in &preferred {
-            if live.contains(&peer)
-                && let Ok(file) = self.file_from(peer, &key).await
-            {
-                return Ok(file);
+        let mut failure = None;
+        for &peer in preferred.iter().filter(|p| live.contains(p)) {
+            match self.file_from(peer, &key).await {
+                Ok(file) => return Ok(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => failure = Some(e),
             }
         }
         let truncated = live.iter().filter(|p| !preferred.contains(p)).count() > POINT_PROBES;
@@ -1645,9 +1741,14 @@ impl Node {
             .map(|p| self.file_from(p, &key))
             .collect();
         while let Some(reply) = reads.next().await {
-            if let Ok(file) = reply {
-                return Ok(file);
+            match reply {
+                Ok(file) => return Ok(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => failure = Some(e),
             }
+        }
+        if let Some(e) = failure {
+            return Err(e);
         }
         if truncated {
             return Err(not_connected("incomplete file lookup"));
@@ -2588,4 +2689,87 @@ fn extra_holder_distribution() {
         counts.iter().all(|&n| (3800..=4200).contains(&n)),
         "{counts:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_writes_commit_over_a_slow_voter_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("leader");
+    cfg.cluster.voters = 3;
+    let leader = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut followers = Vec::new();
+    for name in ["fast", "slow"] {
+        cfg.node.id = name.into();
+        cfg.node.data_dir = dir.path().join(name);
+        followers.push(
+            Node::join(cfg.clone(), &leader.invite().await.unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    let slow = &followers[1];
+    timeout(Duration::from_secs(15), async {
+        while leader
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .voter_ids()
+            .count()
+            != 3
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let term = leader.0.raft.metrics().borrow_watched().current_term;
+    let link = leader.0.links.get(slow.id()).unwrap();
+    link.append_delay_ms
+        .store(300, std::sync::atomic::Ordering::Relaxed);
+    leader
+        .execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    // Require the slow voter's acknowledgement, including a round trip beyond the former 500 ms budget.
+    followers[0].stop().await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        for delay in [300, 450, 600] {
+            link.append_delay_ms
+                .store(delay, std::sync::atomic::Ordering::Relaxed);
+            let start = Instant::now();
+            slow.execute_synced("INSERT INTO account DEFAULT VALUES", &[])
+                .await
+                .unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(delay));
+        }
+        sleep(Duration::from_millis(ELECTION_MAX_MS + 100)).await;
+    })
+    .await
+    .unwrap();
+    for node in [&leader, slow] {
+        assert_eq!(node.0.raft.metrics().borrow_watched().current_term, term);
+        assert_eq!(node.leader(), Some(leader.id()));
+        let count: i64 = node
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM synchronized.account", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 3);
+    }
+    slow.stop().await.unwrap();
+    leader.stop().await.unwrap();
 }

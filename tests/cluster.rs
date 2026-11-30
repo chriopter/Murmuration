@@ -1384,7 +1384,8 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
     // Accept TCP connections at the old endpoint without completing TLS.
     let _stalled = TcpListener::bind(c.cfg[i].node.listen).await.unwrap();
     assert!(reader.live_members().contains(&slow.id()));
-    timeout(Duration::from_millis(500), async {
+    let missing = reader.open_stray_file_from("media", "absent", Some(slow.id()));
+    let quick = timeout(Duration::from_millis(500), async {
         let (metadata, file) = tokio::join!(
             reader.get_stray_from("media", &r.id, &[]),
             reader.open_stray_file_from("media", &r.id, None)
@@ -1405,9 +1406,13 @@ async fn exact_reads_finish_with_an_unresponsive_peer() {
         let mut bytes = Vec::new();
         file.unwrap().read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, [0, 7, 255]);
-    })
-    .await
-    .unwrap();
+    });
+    let (missing, quick) = tokio::join!(biased; missing, quick);
+    quick.unwrap();
+    assert!(matches!(
+        missing.err().unwrap().kind(),
+        std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut
+    ));
     c.finish().await;
 }
 
@@ -2217,5 +2222,167 @@ async fn a_join_tried_again_is_taken_as_joined() {
     .unwrap();
     eventually(|| again.live_members().len() == 3).await;
     c.nodes.push(again);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_copies_only_rows_with_new_holders() {
+    const N: usize = 384;
+    let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let keys: Vec<_> = (0..N).map(row).collect();
+    for r in &keys {
+        c.nodes[0].put_stray("mail", r.clone(), &[]).await.unwrap();
+    }
+    let actual = |node: &Node| {
+        node.connection()
+            .unwrap()
+            .prepare("SELECT id FROM stray.mail ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let expected = |node: &Node| {
+        keys.iter()
+            .filter(|r| {
+                node.placement_for_row(&format!("mail\0{}", r.id), &[], &r.id)
+                    .contains(&node.id())
+            })
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>()
+    };
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| actual(n) == expected(n) && count(n, "SELECT count(*) FROM stray.spread") == 0)
+    })
+    .await;
+    let baseline: u64 = c.nodes.iter().map(Node::outbound_copy_count).sum();
+    let mut cfg = c.cfg[0].clone();
+    cfg.node.id = "peer-3".into();
+    cfg.node.data_dir = c.dir.join("3");
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let fourth = Node::join(cfg, &c.nodes[0].invite().await.unwrap())
+        .await
+        .unwrap();
+    c.nodes.push(fourth);
+    eventually(|| {
+        c.nodes.iter().all(|n| {
+            n.live_members().len() == 4
+                && actual(n) == expected(n)
+                && count(n, "SELECT count(*) FROM stray.spread") == 0
+        })
+    })
+    .await;
+    let changed = actual(&c.nodes[3]).len() as u64;
+    assert!(changed > 0 && changed < N as u64);
+    let sent = c.nodes.iter().map(Node::outbound_copy_count).sum::<u64>() - baseline;
+    assert_eq!(sent, changed);
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tombstones_drop_payload_and_files_and_migrate_old_markers() {
+    let mut c = Cluster::configured(1, "[tables.mail]\ntype='stray'\nschema='CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY,body TEXT DEFAULT 42)'").await;
+    let row = Row {
+        id: "deleted".into(),
+        value: r#"{"body":"secret"}"#.into(),
+        blob: None,
+    };
+    let n = &c.nodes[0];
+    n.put_stray_reader("mail", row.clone(), &b"bytes"[..], &[])
+        .await
+        .unwrap();
+    n.delete_stray("mail", &row.id).await.unwrap();
+    assert_eq!(
+        std::fs::read_dir(c.cfg[0].node.data_dir.join("blobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let check = |n: &Node| {
+        assert_eq!(
+            count(
+                n,
+                "SELECT count(*) FROM stray.__murm_deleted_mail WHERE id='deleted'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                n,
+                "SELECT count(*) FROM stray.__murm_deleted_mail WHERE body IS NOT NULL"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                n,
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL AND value='' AND blob=0 AND digest IS NULL"
+            ),
+            1
+        );
+    };
+    check(n);
+    assert_eq!(
+        n.open_stray_file_from("mail", &row.id, None)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let released = Row {
+        id: "released".into(),
+        ..row.clone()
+    };
+    n.put_stray_reader("mail", released.clone(), &b"release"[..], &[])
+        .await
+        .unwrap();
+    n.forget_local("mail", &released.id).unwrap();
+    assert_eq!(
+        n.open_stray_file_from("mail", &released.id, None)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    n.stop().await.unwrap();
+    rusqlite::Connection::open(c.cfg[0].node.data_dir.join("stray.db"))
+        .unwrap()
+        .execute_batch(
+            "PRAGMA user_version=1;
+             ALTER TABLE spread DROP COLUMN known_holders;
+             UPDATE __murm_deleted_mail SET body='old ciphertext';
+             CREATE TABLE __murm_deleted_retired(id TEXT PRIMARY KEY,value TEXT);
+             INSERT INTO __murm_deleted_retired VALUES('old','retired payload')",
+        )
+        .unwrap();
+    c.nodes[0] = Node::start(c.cfg[0].clone()).await.unwrap();
+    let n = &c.nodes[0];
+    check(n);
+    assert_eq!(
+        count(
+            n,
+            "SELECT count(*) FROM stray.__murm_deleted_retired WHERE id='old' AND value IS NULL"
+        ),
+        1
+    );
+    assert!(n.put_stray("mail", row.clone(), &[]).await.is_err());
+    assert!(
+        n.get_stray_from("mail", &row.id, &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        n.query_stray("mail", "", &[], "id", 10, &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     c.finish().await;
 }

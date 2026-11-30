@@ -311,6 +311,76 @@ impl Node {
                 let name: String = arg!();
                 reply!(self.remove_member(&name).await?)
             }
+            "offer" => {
+                let keys: Vec<(String, Option<i64>)> = arg!();
+                if keys.len() > REPAIR_BATCH_SIZE {
+                    return Err(err("too many repair offers"));
+                }
+                let _guard = self.0.repair_offers.lock().await;
+                let (mut acks, missing) = self
+                    .with_target(move |t| {
+                        let mut acks = Vec::new();
+                        let mut missing = Vec::new();
+                        for (id, deleted) in keys {
+                            let ack = t.copy_status(&id, deleted)?;
+                            if ack.is_none() {
+                                missing.push((id, deleted));
+                            }
+                            acks.push(ack);
+                        }
+                        Ok((acks, missing))
+                    })
+                    .await?;
+                if !missing.is_empty() {
+                    let sent: Vec<CopyAck> = self
+                        .0
+                        .links
+                        .get(sender)?
+                        .call("send_missing", &missing)
+                        .await?;
+                    if sent.len() != missing.len() {
+                        return Err(err("incomplete repair"));
+                    }
+                    for (slot, ack) in acks.iter_mut().filter(|a| a.is_none()).zip(sent) {
+                        *slot = Some(ack);
+                    }
+                }
+                reply!(acks.into_iter().flatten().collect::<Vec<_>>())
+            }
+            "send_missing" => {
+                let ids: Vec<(String, Option<i64>)> = arg!();
+                if ids.len() > REPAIR_BATCH_SIZE {
+                    return Err(err("too many repair requests"));
+                }
+                let rows = self
+                    .with_target(move |t| {
+                        ids.iter()
+                            .map(|(id, deleted)| {
+                                t.lookup(id)?
+                                    .filter(|r| r.deleted >= *deleted)
+                                    .ok_or_else(|| not_found("copy changed during repair"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .await?;
+                let dest = [sender];
+                let batch: Vec<_> = rows.iter().map(|r| (r, dest.as_slice())).collect();
+                let acks = self
+                    .copy_batch(&batch)
+                    .await
+                    .into_iter()
+                    .map(|r| {
+                        r.map(|stored| {
+                            if stored {
+                                CopyAck::Stored
+                            } else {
+                                CopyAck::Released
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                reply!(acks)
+            }
             "merge_batch" => {
                 let replies: Vec<_> = self
                     .merge_batch(arg!())

@@ -48,6 +48,29 @@ impl Relation {
             .map_err(err)?;
         Ok(r)
     }
+    // Preserve application indexes on tomb columns, including tables no longer configured.
+    pub fn scrub_legacy_tombs(db: &Connection) -> Result<()> {
+        let mut tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB '__murm_deleted_*'").map_err(err)?;
+        let names = tables
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?;
+        for name in names {
+            let table = ident(&name.map_err(err)?);
+            let set = db
+                .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+                .map_err(err)?
+                .column_names()
+                .filter(|&c| c != "id")
+                .map(|c| format!("{}=NULL", ident(c)))
+                .collect::<Vec<_>>()
+                .join(",");
+            if !set.is_empty() {
+                db.execute(&format!("UPDATE {table} SET {set}"), [])
+                    .map_err(err)?;
+            }
+        }
+        Ok(())
+    }
     // Preserve affinity, defaults and collation when matching tombstones or
     // merging pages. Only id is unique across independent holders.
     pub fn column_definitions(db: &Connection, table: &str) -> Result<String> {
@@ -91,16 +114,21 @@ impl Relation {
         Ok(columns.join(","))
     }
 
-    pub fn move_to_tomb(&self, db: &Connection, id: &str) -> Result<()> {
-        db.execute(
-            &format!(
-                "INSERT INTO {} SELECT * FROM {} WHERE id=?",
-                self.tomb, self.table
-            ),
-            [id],
-        )
-        .map_err(err)?;
-        self.remove(db, id, false)
+    pub fn mark_deleted(&self, db: &Connection, id: &str) -> Result<()> {
+        // An omitted application column might have a non-NULL default.
+        let columns = db
+            .prepare_cached(&format!("SELECT * FROM {} LIMIT 0", self.tomb))
+            .map_err(err)?;
+        let values = columns
+            .column_names()
+            .map(|name| if name == "id" { "?" } else { "NULL" })
+            .collect::<Vec<_>>()
+            .join(",");
+        db.prepare_cached(&format!("INSERT INTO {} VALUES({values})", self.tomb))
+            .map_err(err)?
+            .execute([id])
+            .map_err(err)?;
+        Ok(())
     }
     fn raw(&self) -> bool {
         self.names.len() == 2 && self.names.iter().any(|c| c == "value")
