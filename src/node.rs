@@ -2220,6 +2220,14 @@ impl Node {
     ) -> Result<(crate::synchronized::Roster, u64)> {
         let _guard = self.0.membership_lock.lock().await;
         let roster = self.0.links.store.roster();
+        // Admitted already (a join tried again after its answer was lost, or a node started again with a new
+        // invite): the same answer as the first time.
+        if roster.peers.get(&peer.id).is_some_and(|member| {
+            member.key == peer.key && member.name == peer.name && member.addr == peer.addr
+        }) && !roster.is_retired(peer.id)
+        {
+            return self.0.links.store.admission_async().await;
+        }
         if !roster.valid_invite(&secret, crate::auth::now()) {
             return Err(err("invalid invite"));
         }

@@ -2145,3 +2145,22 @@ async fn join_waits_out_an_election() {
     c.nodes.push(joined);
     c.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_tried_again_is_taken_as_joined() {
+    let mut c = Cluster::start(3).await;
+    // Its answer lost: the node starts again from the same data dir with another invite.
+    let joined = c.nodes.remove(2);
+    joined.stop().await.unwrap();
+    let token = c.nodes[0].invite().await.unwrap();
+    let again = timeout(
+        Duration::from_secs(60),
+        Node::join(c.cfg[2].clone(), &token),
+    )
+    .await
+    .expect("join hangs")
+    .unwrap();
+    eventually(|| again.live_members().len() == 3).await;
+    c.nodes.push(again);
+    c.finish().await;
+}
