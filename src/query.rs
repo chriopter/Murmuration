@@ -2,6 +2,42 @@ use crate::relation::{Relation, literal};
 use crate::{Result, Row, Value, err, value::Bound};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Mutex};
+
+/// Reuse idle connections without letting a slow query stream hold up other readers.
+pub(crate) struct Readers {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl Readers {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            idle: Mutex::default(),
+        }
+    }
+
+    pub fn snapshot<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let cached = self.idle.lock().unwrap().pop();
+        let mut db = match cached {
+            Some(db) => db,
+            None => {
+                Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(err)?
+            }
+        };
+        let result = {
+            let tx = db.transaction().map_err(err)?;
+            read(&tx)
+        };
+        let mut idle = self.idle.lock().unwrap();
+        if idle.len() < 4 {
+            idle.push(db);
+        }
+        result
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Query {
@@ -13,33 +49,8 @@ pub(crate) struct Query {
 }
 pub(crate) const PAGE_LIMIT: i64 = 4096;
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Hit {
-    pub id: String,
-    pub value: String,
-    pub file: bool,
-    pub deleted: Option<i64>,
-}
-impl Hit {
-    pub fn row(self) -> Row {
-        Row {
-            id: self.id,
-            value: self.value,
-            blob: None,
-        }
-    }
-}
-fn hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
-    Ok(Hit {
-        id: r.get(0)?,
-        value: r.get(1)?,
-        file: r.get(2)?,
-        deleted: r.get(3)?,
-    })
-}
-
 impl Query {
-    pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Hit) -> Result<()>) -> Result<()> {
+    pub fn visit(&self, db: &Connection, mut emit: impl FnMut(Row) -> Result<()>) -> Result<()> {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
             .map_err(err)?;
         let Self {
@@ -54,67 +65,47 @@ impl Query {
         }
         let relation = Relation::load(db, table)?;
         let prefix = format!("{}||char(0)||", literal(table));
-        // Keep the application table on the outer side of each metadata lookup,
-        // so SQLite can start at the application's predicate/order index.
-        for deleted in [true, false] {
-            let source = if deleted {
-                &relation.tomb
-            } else {
-                &relation.table
-            };
-            let payload = if deleted {
-                "''".into()
-            } else {
-                relation.payload()
-            };
-            let (order, limit) = if deleted {
-                ("id", PAGE_LIMIT)
-            } else {
-                (order.as_str(), *take)
-            };
-            let sql = format!(
-                "SELECT {prefix}id,{payload},
-                (SELECT blob FROM records WHERE records.id={prefix}{alias}.id),
-                (SELECT deleted FROM records WHERE records.id={prefix}{alias}.id)
-                FROM {source} AS {alias} WHERE ({predicate}) ORDER BY {order}, id LIMIT ? OFFSET ?",
-                alias = relation.table
-            );
-            let mut stmt = db.prepare(&sql).map_err(err)?;
-            let mut offset = 0;
-            loop {
-                let page = (limit - offset).min(PAGE_LIMIT);
-                let bounds = [Value::Integer(page), Value::Integer(offset)];
-                let bindings = params.iter().map(|p| &p.0).chain(&bounds);
-                let mut count = 0;
-                for r in stmt
-                    .query_map(params_from_iter(bindings), hit)
-                    .map_err(err)?
-                {
-                    emit(r.map_err(err)?)?;
-                    count += 1;
-                }
-                offset += count;
-                if count < page || offset == limit {
-                    break;
-                }
+        let sql = format!(
+            "SELECT {prefix}id,{} FROM {} WHERE ({predicate}) ORDER BY {order}, id LIMIT ? OFFSET ?",
+            relation.payload(),
+            relation.table
+        );
+        let mut stmt = db.prepare_cached(&sql).map_err(err)?;
+        let mut offset = 0;
+        loop {
+            let page = (take - offset).min(PAGE_LIMIT);
+            let bounds = [Value::Integer(page), Value::Integer(offset)];
+            let bindings = params.iter().map(|p| &p.0).chain(&bounds);
+            let mut count = 0;
+            for row in stmt
+                .query_map(params_from_iter(bindings), |r| {
+                    Ok(Row {
+                        id: r.get(0)?,
+                        value: r.get(1)?,
+                        blob: None,
+                    })
+                })
+                .map_err(err)?
+            {
+                emit(row.map_err(err)?)?;
+                count += 1;
+            }
+            offset += count;
+            if count < page || offset == *take {
+                break;
             }
         }
         Ok(())
     }
     pub fn pages(
         &self,
-        path: &std::path::Path,
-        mut send: impl FnMut(Vec<Hit>) -> Result<()>,
+        db: &Connection,
+        mut send: impl FnMut(Vec<Row>) -> Result<()>,
     ) -> Result<()> {
-        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(err)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(err)?;
-        let snapshot = db.transaction().map_err(err)?;
         const PAGE: usize = 900 * 1024;
         let mut batch = Vec::new();
         let mut size = 0;
-        self.visit(&snapshot, |row| {
+        self.visit(db, |row| {
             let bytes = row.id.len() + row.value.len() + 32;
             if !batch.is_empty() && size + bytes >= PAGE {
                 send(std::mem::take(&mut batch))?;
@@ -131,6 +122,22 @@ impl Query {
     }
 }
 
+pub(crate) fn deleted_ids(db: &Connection, ids: &[String]) -> Result<Vec<String>> {
+    if ids.len() > PAGE_LIMIT as usize {
+        return Err(err("too many candidate IDs"));
+    }
+    let mut stmt = db
+        .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
+        .map_err(err)?;
+    let mut deleted = Vec::new();
+    for id in ids {
+        if stmt.exists([id]).map_err(err)? {
+            deleted.push(id.clone());
+        }
+    }
+    Ok(deleted)
+}
+
 fn id_parameter(term: &str) -> Option<&str> {
     let (col, test) = term.trim().split_once('=')?;
     let rhs = test.strip_prefix('=').unwrap_or(test).trim();
@@ -142,22 +149,13 @@ pub(crate) fn exact_id(predicate: &str) -> bool {
     matches!(id_parameter(predicate), Some("" | "1"))
 }
 #[test]
-fn sends_only_tombstones_matching_the_predicate() {
+fn live_query_needs_only_the_application_table() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY, blob INTEGER,deleted INTEGER)")
-        .unwrap();
-    Relation::init(
-        &db,
-        "mail",
-        Some("CREATE TABLE mail(id TEXT PRIMARY KEY,recipient TEXT COLLATE NOCASE)"),
+    db.execute_batch(
+        "CREATE TABLE mail(id TEXT PRIMARY KEY,recipient TEXT COLLATE NOCASE);
+        INSERT INTO mail VALUES('a','Alice'),('b','Bob')",
     )
     .unwrap();
-    for (id, name) in [("a", "Alice"), ("b", "Bob")] {
-        db.execute("INSERT INTO __murm_deleted_mail VALUES(?,?)", [id, name])
-            .unwrap();
-        db.execute("INSERT INTO records VALUES(?,0,1)", [format!("mail\0{id}")])
-            .unwrap();
-    }
     let query = Query {
         table: "mail".into(),
         predicate: "recipient = ?".into(),
@@ -167,8 +165,8 @@ fn sends_only_tombstones_matching_the_predicate() {
     };
     let mut ids = Vec::new();
     query
-        .visit(&db, |hit| {
-            ids.push(hit.id);
+        .visit(&db, |row| {
+            ids.push(row.id);
             Ok(())
         })
         .unwrap();
@@ -178,13 +176,10 @@ fn sends_only_tombstones_matching_the_predicate() {
 #[test]
 fn requested_rows_can_span_multiple_bounded_pages() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER)")
-        .unwrap();
     Relation::init(&db, "mail", None).unwrap();
     db.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4100)
-        INSERT INTO mail SELECT printf('%05d',i),'message' FROM n;
-        INSERT INTO records SELECT 'mail'||char(0)||id,0,NULL FROM mail;",
+        INSERT INTO mail SELECT printf('%05d',i),'message' FROM n;",
     )
     .unwrap();
     let query = Query {

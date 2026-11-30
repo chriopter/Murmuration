@@ -1,5 +1,6 @@
 //! Full-mesh SQLite nodes. See the README for durability and placement semantics.
 mod auth;
+mod checkpoint;
 mod codec;
 mod config;
 mod events;

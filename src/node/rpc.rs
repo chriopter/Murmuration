@@ -135,15 +135,17 @@ impl Mesh for Node {
         self.note_inbound_peer(sender);
         let query: crate::query::Query =
             crate::codec::from_slice(&req.get_ref().data).map_err(invalid)?;
-        let path = self.0.cfg.node.data_dir.join("stray.db");
+        let readers = self.0.query_readers.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = query.pages(&path, |batch| {
-                let packet = Packet {
-                    method: String::new(),
-                    data: crate::codec::to_vec(&batch)?,
-                };
-                tx.blocking_send(Ok(packet)).map_err(err)
+            if let Err(e) = readers.snapshot(|db| {
+                query.pages(db, |batch| {
+                    let packet = Packet {
+                        method: String::new(),
+                        data: crate::codec::to_vec(&batch)?,
+                    };
+                    tx.blocking_send(Ok(packet)).map_err(err)
+                })
             }) {
                 let _ = tx.blocking_send(Err(io_to_status(e)));
             }
@@ -325,7 +327,7 @@ impl Node {
             }
             "deleted_ids" => {
                 let ids: Vec<String> = arg!();
-                reply!(self.with_target(move |t| t.deleted_ids(&ids)).await?)
+                reply!(self.deleted_ids(ids).await?)
             }
             "lookup" => {
                 let id: String = arg!();

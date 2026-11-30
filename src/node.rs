@@ -42,7 +42,10 @@ const REPAIR_BATCH_SIZE: usize = 256;
 // Keep wire pages large, but yield the SQLite writer between replica commits.
 const PARITY_COMMIT_ROWS: usize = 96;
 const PARITY_IN_FLIGHT: usize = 2;
-type ParityWrite = Box<dyn FnOnce(&mut Target) + Send>;
+enum ParityWrite {
+    Merge(Vec<Write>),
+    Maintenance(Box<dyn FnOnce(&mut Target) + Send>),
+}
 const ELECTION_MIN_MS: u64 = 2000;
 const ELECTION_MAX_MS: u64 = 4000;
 const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
@@ -77,6 +80,8 @@ struct Inner {
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
+    query_readers: Arc<crate::query::Readers>,
+    checkpoints: Mutex<Vec<crate::checkpoint::Checkpoint>>,
     writes: tokio::sync::mpsc::Sender<Write>,
     parity_writes: tokio::sync::mpsc::Sender<ParityWrite>,
     parity_work: tokio::sync::Notify,
@@ -116,7 +121,7 @@ impl Node {
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
-        let (identity, store, mut target, reader) =
+        let (identity, store, mut target, reader, checkpoints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
                 let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
@@ -131,14 +136,18 @@ impl Node {
                     .execute_batch(
                         "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
-                 PRAGMA wal_autocheckpoint=16384;
+                 PRAGMA wal_autocheckpoint=0;
                  PRAGMA busy_timeout=5000;",
                     )
                     .map_err(err)?;
                 attached(&dir)?;
                 let path = dir.join("stray.db");
                 let reader = target.reader(&path)?;
-                Ok((identity, store, target, reader))
+                let checkpoints = ["stray.db", "app.db", "local.db", "synchronized.db"]
+                    .iter()
+                    .map(|file| crate::checkpoint::Checkpoint::start(&dir.join(file)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((identity, store, target, reader, checkpoints))
             })
             .await
             .map_err(err)??;
@@ -276,44 +285,68 @@ impl Node {
         let (parity_writes, mut replicas) = tokio::sync::mpsc::channel::<ParityWrite>(32);
         let writer_target = target.clone();
         let writer = tokio::spawn(async move {
-            let mut batch = Vec::new();
             let mut last_replica = Instant::now();
             loop {
-                let work = tokio::select! {
+                let mut first = Vec::new();
+                let replica = tokio::select! {
                     biased;
-                    n = queued.recv_many(&mut batch, 256) => {
+                    n = queued.recv_many(&mut first, 256) => {
                         if n == 0 { break }
-                        if last_replica.elapsed() >= Duration::from_millis(4) {
-                            replicas.try_recv().ok()
-                        } else {
-                            None
-                        }
+                        (last_replica.elapsed() >= Duration::from_millis(4))
+                            .then(|| replicas.try_recv().ok()).flatten()
                     }
-                    work = replicas.recv() => {
-                        let Some(work) = work else { break };
-                        Some(work)
+                    job = replicas.recv() => {
+                        let Some(job) = job else { break };
+                        Some(job)
                     }
                 };
-                if work.is_some() {
+                if replica.is_some() {
                     last_replica = Instant::now();
                 }
                 let target = writer_target.clone();
-                let first = std::mem::take(&mut batch);
-                tokio::task::spawn_blocking(move || {
-                    // Confirm foreground writes first. A continuously busy queue
-                    // still gives replicas a turn, one bounded transaction at a time.
+                (queued, replicas) = tokio::task::spawn_blocking(move || {
+                    let mut target = target.lock().unwrap();
+                    // Include first copies queued while waiting for the blocking thread or lock.
+                    while first.len() < 256 {
+                        let Ok(write) = queued.try_recv() else { break };
+                        first.push(write);
+                    }
                     if !first.is_empty() {
-                        target.lock().unwrap().write_batch(first);
+                        target.write_batch(first);
                     }
-                    if let Some(work) = work {
-                        work(&mut target.lock().unwrap());
+                    if let Some(job) = replica {
+                        let mut merges = Vec::new();
+                        for job in std::iter::once(job)
+                            .chain(std::iter::from_fn(|| replicas.try_recv().ok()))
+                            .take(32)
+                        {
+                            match job {
+                                ParityWrite::Merge(rows) => merges.extend(rows),
+                                ParityWrite::Maintenance(work) => {
+                                    if !merges.is_empty() {
+                                        target.write_batch(std::mem::take(&mut merges));
+                                    }
+                                    work(&mut target);
+                                }
+                            }
+                            if merges.len() >= 256 {
+                                break;
+                            }
+                        }
+                        if !merges.is_empty() {
+                            target.write_batch(merges);
+                        }
                     }
+                    (queued, replicas)
                 })
                 .await
                 .expect("stray writer panicked");
             }
         });
         let n = Self(Arc::new(Inner {
+            query_readers: Arc::new(crate::query::Readers::new(
+                cfg.node.data_dir.join("stray.db"),
+            )),
             cfg,
             peer,
             bootstrap,
@@ -323,6 +356,7 @@ impl Node {
             links,
             raft,
             target,
+            checkpoints: Mutex::new(checkpoints),
             writes,
             parity_writes,
             parity_work: Default::default(),
@@ -668,16 +702,114 @@ impl Node {
     /// Delete a stray row, checking `self` and `hint_nodes` (e.g. known home holders)
     /// before any broader search, and replicating the tombstone only to the row's holders.
     pub async fn delete_stray_on(&self, table: &str, id: &str, hint_nodes: &[u64]) -> Result<()> {
+        self.delete_stray_many(table, &[id], hint_nodes)
+            .await
+            .pop()
+            .unwrap()
+    }
+
+    /// Delete immutable rows in batches, returning one result per ID in input order.
+    pub async fn delete_stray_many(
+        &self,
+        table: &str,
+        ids: &[&str],
+        hint_nodes: &[u64],
+    ) -> Vec<Result<()>> {
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
-            return Err(err("expected stray table"));
+            return ids
+                .iter()
+                .map(|_| Err(err("expected stray table")))
+                .collect();
         }
         let roster = self.0.links.store.roster();
         let hints: Vec<_> = hint_nodes
             .iter()
             .filter_map(|&id| roster.resolve_id(id))
             .collect();
-        self.delete_with_hints(&format!("{table}\0{id}"), &hints)
-            .await
+        let mut results = Vec::with_capacity(ids.len());
+        for page in ids.chunks(REPAIR_BATCH_SIZE) {
+            let keys: Vec<_> = page.iter().map(|id| format!("{table}\0{id}")).collect();
+            let local = self
+                .with_target(move |t| {
+                    Ok(keys
+                        .into_iter()
+                        .map(|key| {
+                            let row = t.lookup(&key);
+                            (key, row)
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .await;
+            let local = match local {
+                Ok(rows) => rows,
+                Err(e) => {
+                    results.extend(page.iter().map(|_| Err(err(&e))));
+                    continue;
+                }
+            };
+            let hints = &hints;
+            let mut found = futures_util::stream::iter(local.into_iter().enumerate().map(
+                |(i, (key, row))| async move {
+                    let copies = match row {
+                        Ok(Some(row)) => Ok((row, vec![self.id()])),
+                        Ok(None) => self.remote_delete_source(&key, hints).await,
+                        Err(e) => Err(e),
+                    };
+                    (i, copies)
+                },
+            ))
+            .buffer_unordered(POINT_PROBES);
+            let start = results.len();
+            results.extend(page.iter().map(|_| Ok(())));
+            let mut tombs = Vec::new();
+            while let Some((i, source)) = found.next().await {
+                match source {
+                    Ok((mut row, mut dest)) => {
+                        row.path = None;
+                        row.deleted = Some(crate::stray::now());
+                        dest.extend(self.record_holders(&row));
+                        dest.sort_unstable();
+                        dest.dedup();
+                        tombs.push((start + i, row, dest));
+                    }
+                    Err(e) => results[start + i] = Err(e),
+                }
+            }
+            let copies: Vec<_> = tombs
+                .iter()
+                .map(|(_, row, dest)| (row, dest.as_slice()))
+                .collect();
+            let remote = self.copy_batch(&copies).await;
+            let mut local = Vec::new();
+            let mut indices = Vec::new();
+            let mut repair = Vec::new();
+            for ((i, row, dest), ack) in tombs.into_iter().zip(remote) {
+                if ack.is_err() || self.ideal_holders(&row).iter().any(|id| !dest.contains(id)) {
+                    repair.push(async move { (i, self.first_copy(row).await) });
+                } else if dest.contains(&self.id()) {
+                    indices.push(i);
+                    local.push(row);
+                }
+            }
+            if !local.is_empty() {
+                match self.merge_batch(local).await {
+                    Ok(acks) => {
+                        for (i, ack) in indices.into_iter().zip(acks) {
+                            results[i] = ack.map(|_| ());
+                        }
+                    }
+                    Err(e) => {
+                        for i in indices {
+                            results[i] = Err(err(&e));
+                        }
+                    }
+                }
+            }
+            for (i, result) in join_all(repair).await {
+                results[i] = result;
+            }
+        }
+        results
     }
     /// Release this node's copy of an immutable stray ID, including future repairs.
     pub fn forget_local(&self, table: &str, id: &str) -> Result<()> {
@@ -900,9 +1032,9 @@ impl Node {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.0
             .parity_writes
-            .send(Box::new(move |t| {
+            .send(ParityWrite::Maintenance(Box::new(move |t| {
                 let _ = reply.send(f(t));
-            }))
+            })))
             .await
             .map_err(err)?;
         rx.await.map_err(err)?
@@ -973,7 +1105,12 @@ impl Node {
             .iter()
             .map(|(_, r)| self.holders_and_dependencies(r, &live, &roster))
             .collect();
-        let results = self.copy_parity_batch(&batch, &placements).await;
+        let copies: Vec<_> = batch
+            .iter()
+            .zip(&placements)
+            .map(|((_, record), (dest, _))| (record, dest.as_slice()))
+            .collect();
+        let results = self.copy_batch(&copies).await;
         for (((slot, r), (dest, deps)), result) in batch.into_iter().zip(placements).zip(results) {
             match result {
                 Ok(stored) => {
@@ -1031,13 +1168,9 @@ impl Node {
         }
         Ok((retry_soon, waiting_offline))
     }
-    async fn copy_parity_batch(
-        &self,
-        batch: &[(i64, Record)],
-        placements: &[(Vec<u64>, Vec<u64>)],
-    ) -> Vec<Result<bool>> {
+    async fn copy_batch(&self, batch: &[(&Record, &[u64])]) -> Vec<Result<bool>> {
         let mut peers = BTreeMap::<u64, Vec<usize>>::new();
-        for (index, (dest, _)) in placements.iter().enumerate() {
+        for (index, (_, dest)) in batch.iter().enumerate() {
             for &peer in dest.iter().filter(|&&id| id != self.id()) {
                 peers.entry(peer).or_default().push(index);
             }
@@ -1046,10 +1179,10 @@ impl Node {
         let calls = peers.into_iter().map(|(peer, indices)| async move {
             let (rows, files): (Vec<_>, Vec<_>) = indices
                 .into_iter()
-                .partition(|&i| batch[i].1.path.is_none());
+                .partition(|&i| batch[i].0.path.is_none());
             let mut replies = Vec::with_capacity(rows.len() + files.len());
             if !rows.is_empty() {
-                let records: Vec<_> = rows.iter().map(|&i| &batch[i].1).collect();
+                let records: Vec<_> = rows.iter().map(|&i| batch[i].0).collect();
                 let result: Result<Vec<std::result::Result<CopyAck, String>>> = async {
                     let acks: Vec<_> = self
                         .0
@@ -1076,7 +1209,7 @@ impl Node {
                     self.0
                         .links
                         .get(peer)?
-                        .copy_record("merge", &batch[i].1)
+                        .copy_record("merge", batch[i].0)
                         .await
                 }
                 .await;
@@ -1119,15 +1252,11 @@ impl Node {
             });
             replies.push(rx);
         }
-        let mut writes = writes.into_iter();
-        while writes.len() > 0 {
-            let batch = writes.by_ref().take(PARITY_COMMIT_ROWS).collect();
-            self.0
-                .parity_writes
-                .send(Box::new(move |t| t.write_batch(batch)))
-                .await
-                .map_err(err)?;
-        }
+        self.0
+            .parity_writes
+            .send(ParityWrite::Merge(writes))
+            .await
+            .map_err(err)?;
         let mut acks = Vec::with_capacity(replies.len());
         for rx in replies {
             acks.push(rx.await.map_err(err)?);
@@ -1136,34 +1265,6 @@ impl Node {
             self.0.parity_work.notify_one();
         }
         Ok(acks)
-    }
-    async fn copy_to(&self, dest: &[u64], r: &Record) -> Result<bool> {
-        let mut stored = false;
-        let mut failure = None;
-        let mut writes = Vec::with_capacity(dest.len());
-        for &id in dest {
-            writes.push(async move {
-                if id == self.id() {
-                    self.merge(r.clone()).await
-                } else {
-                    self.0.links.get(id)?.copy_record("merge", r).await
-                }
-            });
-        }
-        let results = join_all(writes).await;
-        for (&id, result) in dest.iter().zip(results) {
-            match result {
-                Ok(CopyAck::Stored) => stored = true,
-                Ok(CopyAck::Released) => (),
-                Err(e) => {
-                    if is_transport_error(&e) {
-                        self.0.links.evict(id);
-                    }
-                    failure = Some(e);
-                }
-            }
-        }
-        failure.map_or(Ok(stored), Err)
     }
     fn check_placement(&self, dest: &[u64], r: &Record) -> Result<()> {
         let required = match r.addr.split_once('\0').map(|(t, _)| self.0.cfg.table(t)) {
@@ -1200,22 +1301,32 @@ impl Node {
         // either confirm the peer is down or hand it back and discard once converged.
         self.merge_batch(vec![record]).await?.pop().unwrap()
     }
+    async fn deleted_ids(&self, ids: Vec<String>) -> Result<Vec<String>> {
+        let readers = self.0.query_readers.clone();
+        tokio::task::spawn_blocking(move || {
+            readers.snapshot(|db| crate::query::deleted_ids(db, &ids))
+        })
+        .await
+        .map_err(err)?
+    }
+
     async fn visit_peer<F>(
         &self,
         peer: u64,
         query: &crate::query::Query,
-        mut visit: impl FnMut(Vec<crate::query::Hit>) -> F + Send,
+        mut visit: impl FnMut(Vec<Row>) -> F + Send,
     ) -> Result<()>
     where
         F: Future<Output = Result<()>> + Send,
     {
         if peer == self.id() {
-            let path = self.0.cfg.node.data_dir.join("stray.db");
+            let readers = self.0.query_readers.clone();
             let query = query.clone();
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<crate::query::Hit>>>(4);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<Row>>>(4);
             tokio::task::spawn_blocking(move || {
-                if let Err(e) = query.pages(&path, |batch| tx.blocking_send(Ok(batch)).map_err(err))
-                {
+                if let Err(e) = readers.snapshot(|db| {
+                    query.pages(db, |batch| tx.blocking_send(Ok(batch)).map_err(err))
+                }) {
                     let _ = tx.blocking_send(Err(e));
                 }
             });
@@ -1241,7 +1352,7 @@ impl Node {
             .map_err(|s| link.handle_status(s))?
             .into_inner();
         while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
-            let hits: Vec<crate::query::Hit> = crate::codec::from_slice(&chunk.data)?;
+            let hits: Vec<Row> = crate::codec::from_slice(&chunk.data)?;
             visit(hits).await?;
         }
         link.note_success();
@@ -1296,6 +1407,23 @@ impl Node {
             order: if order_by.is_empty() { "id" } else { order_by }.into(),
             take,
         };
+        if peers == [self.id()] {
+            let query = query(limit);
+            let readers = self.0.query_readers.clone();
+            let rows = tokio::task::spawn_blocking(move || {
+                readers.snapshot(|db| {
+                    let mut rows = Vec::new();
+                    query.visit(db, |row| {
+                        rows.push(unqualify_row(row)?);
+                        Ok(())
+                    })?;
+                    Ok(rows)
+                })
+            })
+            .await
+            .map_err(err)??;
+            return Ok(StrayQueryResult { rows, complete });
+        }
         if hint_nodes.is_empty()
             && limit > 0
             && let [crate::Value::Text(id)] = params
@@ -1313,23 +1441,18 @@ impl Node {
             let (db, relation) = self
                 .with_target(move |t| {
                     let db = Connection::open_in_memory().map_err(err)?;
-                    db.execute_batch(
-                        "CREATE TABLE records(id TEXT PRIMARY KEY,blob INTEGER,deleted INTEGER); BEGIN",
-                    )
-                    .map_err(err)?;
+                    db.execute_batch("CREATE TABLE records(id TEXT PRIMARY KEY); BEGIN")
+                        .map_err(err)?;
                     let relation = t.query_workspace(&db, &tbl)?;
                     Ok((db, relation))
                 })
                 .await?;
-            let (pages, mut incoming) = tokio::sync::mpsc::channel::<Vec<crate::query::Hit>>(4);
+            let (pages, mut incoming) = tokio::sync::mpsc::channel::<Vec<Row>>(4);
             let worker = tokio::task::spawn_blocking(move || -> Result<_> {
                 while let Some(batch) = incoming.blocking_recv() {
                     for hit in batch {
                         let fresh = db
-                            .execute(
-                                "INSERT OR IGNORE INTO records VALUES(?,?,?)",
-                                rusqlite::params![hit.id, hit.file, hit.deleted],
-                            )
+                            .execute("INSERT OR IGNORE INTO records VALUES(?)", [&hit.id])
                             .map_err(err)?
                             != 0;
                         let id = hit
@@ -1337,11 +1460,7 @@ impl Node {
                             .split_once('\0')
                             .ok_or_else(|| err("invalid qualified id"))?
                             .1;
-                        if hit.deleted.is_some() {
-                            if !fresh {
-                                relation.remove(&db, id, false)?;
-                            }
-                        } else if fresh {
+                        if fresh {
                             relation.insert(&db, id, &hit.value, false)?;
                         }
                     }
@@ -1354,20 +1473,16 @@ impl Node {
             for &peer in &peers {
                 fetches.push(async move {
                     let mut live_rows = 0;
-                    let mut tombs = 0;
                     let result = self
                         .visit_peer(peer, request, |hits| {
-                            let n = hits.iter().filter(|h| h.deleted.is_some()).count();
-                            tombs += n;
-                            live_rows += hits.len() - n;
+                            live_rows += hits.len();
                             async move { pages_tx.send(hits).await.map_err(err) }
                         })
                         .await;
-                    (peer, result.map(|_| (live_rows, tombs)))
+                    (peer, result.map(|_| live_rows))
                 });
             }
             let mut full = false;
-            let mut saturated = Vec::new();
             let mut failed = Vec::new();
             let replies = futures_util::stream::iter(fetches)
                 .buffer_unordered(POINT_PROBES)
@@ -1377,12 +1492,7 @@ impl Node {
             let (db, relation) = worker.await.map_err(err)??;
             for (peer, result) in replies {
                 match result {
-                    Ok((n, tombs)) => {
-                        full |= n as i64 == take;
-                        if tombs as i64 == crate::query::PAGE_LIMIT {
-                            saturated.push(peer);
-                        }
-                    }
+                    Ok(n) => full |= n as i64 == take,
                     Err(e) if is_transport_error(&e) => {
                         self.0.links.evict(peer);
                         failed.push(peer);
@@ -1401,14 +1511,14 @@ impl Node {
                     complete,
                 });
             }
-            // A capped tombstone page may omit a deleted candidate. Check only the
-            // candidate IDs on those peers before exposing any rows to the caller.
-            let (db, invalid) = if saturated.is_empty() {
+            // Check only candidate IDs. Independent clocks (and retried immutable puts)
+            // make a wall-clock cutoff unsafe for a stale copy from another holder.
+            let (db, invalid) = if peers.len() <= 1 {
                 (db, Vec::new())
             } else {
                 let (db, keys) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let keys = db
-                        .prepare("SELECT id FROM records WHERE deleted IS NULL")
+                        .prepare("SELECT id FROM records")
                         .map_err(err)?
                         .query_map([], |r| r.get::<_, String>(0))
                         .map_err(err)?
@@ -1419,11 +1529,10 @@ impl Node {
                 .await
                 .map_err(err)??;
                 let mut invalid = Vec::new();
-                for peer in saturated {
+                for &peer in &peers {
                     for ids in keys.chunks(crate::query::PAGE_LIMIT as usize) {
                         let deleted: Vec<String> = if peer == self.id() {
-                            let keys = ids.to_vec();
-                            self.with_target(move |t| t.deleted_ids(&keys)).await?
+                            self.deleted_ids(ids.to_vec()).await?
                         } else {
                             let reply =
                                 async { self.0.links.get(peer)?.call("deleted_ids", &ids).await }
@@ -1452,8 +1561,8 @@ impl Node {
                         relation.remove(&db, id, false)?;
                     }
                 }
-                final_query.visit(&db, |h| {
-                    rows.push(unqualify_row(h.row())?);
+                final_query.visit(&db, |row| {
+                    rows.push(unqualify_row(row)?);
                     Ok(())
                 })?;
                 Ok::<_, std::io::Error>(rows)
@@ -1672,59 +1781,34 @@ impl Node {
             self.0.links.get(peer)?.call("lookup", &id).await
         }
     }
-    async fn delete_with_hints(&self, id: &str, hint_nodes: &[u64]) -> Result<()> {
-        let mut copies = Vec::new();
-        if let Some(record) = self.lookup(self.id(), id).await? {
-            copies.push((self.id(), record));
-        } else {
-            let (peers, truncated) = self.point_peers(id, hint_nodes);
-            let mut unavailable = None;
-            for group in peers.chunks(POINT_PROBES) {
-                let replies =
-                    join_all(group.iter().copied().map(|peer| self.lookup(peer, id))).await;
-                for (&peer, result) in group.iter().zip(replies) {
-                    match result {
-                        Ok(Some(r)) => copies.push((peer, r)),
-                        Ok(None) => (),
-                        Err(e) => unavailable = Some(e),
+    async fn remote_delete_source(&self, id: &str, hints: &[u64]) -> Result<(Record, Vec<u64>)> {
+        let (peers, truncated) = self.point_peers(id, hints);
+        let mut unavailable = None;
+        for group in peers.chunks(POINT_PROBES) {
+            let replies = join_all(group.iter().map(|&peer| self.lookup(peer, id))).await;
+            let mut record = None;
+            let mut holders = Vec::new();
+            for (&peer, reply) in group.iter().zip(replies) {
+                match reply {
+                    Ok(Some(row)) => {
+                        record.get_or_insert(row);
+                        holders.push(peer);
                     }
-                }
-                if !copies.is_empty() {
-                    break;
-                }
-            }
-            if copies.is_empty() {
-                if let Some(error) = unavailable {
-                    return Err(error);
-                }
-                if truncated {
-                    return Err(not_connected("incomplete delete lookup"));
+                    Ok(None) => (),
+                    Err(e) => unavailable = Some(e),
                 }
             }
+            if let Some(row) = record {
+                return Ok((row, holders));
+            }
         }
-        let mut tomb = copies
-            .first()
-            .ok_or_else(|| not_found("row ID not found on reachable holders"))?
-            .1
-            .clone();
-        tomb.path = None;
-        tomb.deleted = Some(crate::stray::now());
-        let mut dest = self.record_holders(&tomb);
-        dest.extend(copies.iter().map(|(peer, _)| *peer));
-        dest.sort_unstable();
-        dest.dedup();
-        let remote: Vec<_> = dest.iter().copied().filter(|&p| p != self.id()).collect();
-        let needs_parity = self.copy_to(&remote, &tomb).await.is_err()
-            || self
-                .ideal_holders(&tomb)
-                .iter()
-                .any(|id| !dest.contains(id));
-        if needs_parity {
-            self.first_copy(tomb).await?;
-        } else if dest.contains(&self.id()) {
-            self.merge(tomb).await?;
-        }
-        Ok(())
+        Err(unavailable.unwrap_or_else(|| {
+            if truncated {
+                not_connected("incomplete delete lookup")
+            } else {
+                not_found("row ID not found on reachable holders")
+            }
+        }))
     }
     async fn client_write_classified(
         &self,
@@ -2001,7 +2085,12 @@ impl Node {
             t.abort();
             let _ = t.await;
         }
-        self.0.raft.shutdown().await.map_err(err)
+        let stopped = self.0.raft.shutdown().await.map_err(err);
+        let checkpoints = std::mem::take(&mut *self.0.checkpoints.lock().unwrap());
+        tokio::task::spawn_blocking(move || drop(checkpoints))
+            .await
+            .map_err(err)?;
+        stopped
     }
 }
 
@@ -2046,9 +2135,8 @@ fn attached(dir: &Path) -> Result<Connection> {
     c.execute_batch(
         "PRAGMA busy_timeout=5000;
          PRAGMA local.synchronous=NORMAL;
-         PRAGMA local.wal_autocheckpoint=16384;
          PRAGMA stray.synchronous=NORMAL;
-         PRAGMA stray.wal_autocheckpoint=16384;",
+         PRAGMA wal_autocheckpoint=0;",
     )
     .map_err(err)?;
     Ok(c)

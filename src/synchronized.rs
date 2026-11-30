@@ -108,7 +108,7 @@ impl Store {
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA wal_autocheckpoint=16384;
+             PRAGMA wal_autocheckpoint=0;
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS raft_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS raft_log(idx INTEGER PRIMARY KEY,entry BLOB NOT NULL);",
@@ -117,7 +117,7 @@ impl Store {
         app.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA wal_autocheckpoint=16384;
+             PRAGMA wal_autocheckpoint=0;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
         )

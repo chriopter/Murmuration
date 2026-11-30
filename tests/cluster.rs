@@ -1134,7 +1134,7 @@ parity.zones=2"#).await;
             )
             .unwrap();
             tx.execute(
-                "INSERT INTO stray.records(id,addr,value,blob) VALUES(?,?,'',0)",
+                "INSERT INTO stray.records(id,addr,value,blob,written) VALUES(?,?,'',0,(unixepoch()+60)*1000000)",
                 rusqlite::params![format!("inbox\0{rank}"), format!("inbox\0{home}")],
             )
             .unwrap();
@@ -1148,9 +1148,10 @@ parity.zones=2"#).await;
         [],
     )
     .unwrap();
+    // This holder's delete clock is behind the clock that timestamped the live candidates.
     tx.execute(
-        "INSERT INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'',0,?)",
-        rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2", i64::MAX],
+        "INSERT INTO stray.records(id,addr,value,blob,deleted) VALUES(?,?,'',0,unixepoch())",
+        rusqlite::params![concat!("inbox\0", "5"), "inbox\0peer-2"],
     )
     .unwrap();
     tx.commit().unwrap();
@@ -1762,6 +1763,60 @@ parity.nodes = 1"#,
         .unwrap();
     assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
 
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_delete_finds_local_and_remote_rows_and_keeps_tombstones() {
+    let c = Cluster::configured(3, "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let node = &c.nodes[0];
+    let names = ["peer-0", "peer-1", "peer-2"];
+    let rows: Vec<_> = (0..99).map(row).collect();
+    for (i, row) in rows.iter().enumerate() {
+        node.put_stray("mail", row.clone(), &[names[i % 3]])
+            .await
+            .unwrap();
+    }
+    let mut ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+    ids.insert(50, "missing");
+    ids.push(ids[0]);
+    for _ in 0..2 {
+        let replies = node
+            .delete_stray_many("mail", &ids, &[c.nodes[1].id()])
+            .await;
+        assert_eq!(replies.len(), ids.len());
+        for (id, reply) in ids.iter().zip(replies) {
+            if *id == "missing" {
+                assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            } else {
+                reply.unwrap();
+            }
+        }
+    }
+    for (i, holder) in c.nodes.iter().enumerate() {
+        assert_eq!(count(holder, "SELECT count(*) FROM stray.mail"), 0);
+        assert_eq!(
+            count(
+                holder,
+                "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL"
+            ),
+            33
+        );
+        assert!(
+            holder
+                .put_stray("mail", rows[i].clone(), &[names[i]])
+                .await
+                .is_err()
+        );
+        assert!(
+            holder
+                .query_stray("mail", "", &[], "id", 100, &[names[i]])
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
     c.finish().await;
 }
 

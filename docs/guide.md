@@ -155,6 +155,9 @@ Deletes:
 
 ```rust
 node.delete_stray_on("message", &id, &[tok_id]).await?;   // removes every copy, leaves a tombstone
+for result in node.delete_stray_many("message", &["id-1", "id-2"], &[tok_id]).await {
+    result?; // one result per ID, in request order
+}
 node.forget_local("message", &id)?;                       // drops only this node's copy
 ```
 

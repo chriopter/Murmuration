@@ -116,7 +116,7 @@ impl Target {
         let mut db = Connection::open(dir.join("stray.db")).map_err(err)?;
         db.execute_batch("PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
-            PRAGMA wal_autocheckpoint=16384;
+            PRAGMA wal_autocheckpoint=0;
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS records(slot INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,addr TEXT NOT NULL,value TEXT NOT NULL,blob INTEGER NOT NULL,deleted INTEGER,written INTEGER NOT NULL DEFAULT 0,digest BLOB,has_nodes INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS by_addr ON records(addr,deleted,id);
@@ -249,11 +249,8 @@ impl Target {
             .tables
             .get(table)
             .ok_or_else(|| err("unknown stray table"))?;
-        db.execute_batch(&format!(
-            "CREATE TABLE {}({columns}); CREATE TABLE {}({columns});",
-            relation.table, relation.tomb
-        ))
-        .map_err(err)?;
+        db.execute_batch(&format!("CREATE TABLE {}({columns});", relation.table))
+            .map_err(err)?;
         Relation::load(db, table)
     }
     fn aliases(&self, slot: i64) -> Result<Vec<String>> {
@@ -264,22 +261,6 @@ impl Target {
             .map_err(err)?
             .collect::<rusqlite::Result<_>>()
             .map_err(err)
-    }
-    pub fn deleted_ids(&self, ids: &[String]) -> Result<Vec<String>> {
-        if ids.len() > crate::query::PAGE_LIMIT as usize {
-            return Err(err("too many candidate IDs"));
-        }
-        let mut stmt = self
-            .db
-            .prepare_cached("SELECT 1 FROM records WHERE id=? AND deleted IS NOT NULL")
-            .map_err(err)?;
-        let mut deleted = Vec::new();
-        for id in ids {
-            if stmt.exists([id]).map_err(err)? {
-                deleted.push(id.clone());
-            }
-        }
-        Ok(deleted)
     }
     pub fn node_addresses(&self, id: &str) -> Result<Option<Vec<String>>> {
         let binding = self
