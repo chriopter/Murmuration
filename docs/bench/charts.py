@@ -1,119 +1,117 @@
 #!/usr/bin/env python3
-"""Draws the README benchmark charts as static SVG, one light and one dark file each.
+"""Draws docs/performance.svg for the README: scaling by node count beside one node against plain SQLite.
 
+Same look as the other README pictures (dashed frames, Inter, purple/blue/amber, light and dark in one file).
 Run from the repo root: python3 docs/bench/charts.py
-Numbers come from docs/bench/*.md / *.json (see the README for the method).
 """
 import json, pathlib
 
-OUT = pathlib.Path(__file__).parent
+BENCH = pathlib.Path(__file__).parent
+OUT = BENCH.parent / "performance.svg"
 
-THEMES = {
-    "light": dict(bg="#ffffff", text="#191919", muted="#666666", grid="#e6e6e6", axis="#b3b3b3",
-                  s=["#257de0", "#f47230", "#00b894"], gray="#9c9c9c"),
-    "dark": dict(bg="#0d1117", text="#efefef", muted="#9c9c9c", grid="#262b33", axis="#4a4f57",
-                 s=["#338ced", "#e76624", "#00a888"], gray="#6b6b6b"),
-}
-FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
-
-# Yos/s delivered through the whole mesh (mixed route, 0 errors in every point shown).
+# Yos/s through the whole mesh (Yo hub, mixed route, 0 errors in every point shown).
 SCALING = [
-    ("Hetzner, 2 vCPU per node", [(1, 2398), (2, 5164), (4, 9548), (8, 15874)]),
-    ("Local RAM disk, 2 cores per node", [(1, 3523), (2, 7610), (4, 13742), (8, 21064)]),
-    ("AWS Lightsail, 2 vCPU per node", [(1, 1353), (2, 3216), (3, 4332)]),
+    ("Hetzner", "c1", [(1, 2398), (2, 5164), (4, 9548), (8, 15874)]),
+    ("local", "c2", [(1, 3523), (2, 7610), (4, 13742), (8, 21064)]),
+    ("Lightsail", "c3", [(1, 1353), (2, 3216), (3, 4332)]),
 ]
-# One node, stray table without parity, against plain SQLite with the same pragmas and rows.
-SQLITE = json.loads((OUT / "vanilla-vs-murmur.json").read_text()) if (OUT / "vanilla-vs-murmur.json").exists() else None
+# (label, plain operation, Murmur operation) in vanilla-vs-murmur.json
+PAIRS = [
+    ("read by id", "plain row get", "Murmur get"),
+    ("write, one by one", "plain single", "Murmur single"),
+    ("write, 64 at once", "plain grouped 64", "Murmur concurrent 64"),
+]
+
+STYLE = """<style>
+.frame{fill:#f6f8fa;stroke:#c9c2d6;stroke-width:1.5;stroke-dasharray:6 5} .fl{font-size:12px;font-weight:700;fill:#6a6178;letter-spacing:.06em}
+.h{font-size:15px;font-weight:700;fill:#1d1824} .s{font-size:12.5px;fill:#4a4258} .t{font-size:11.5px;fill:#6a6178}
+.v{font-size:12px;font-weight:700;fill:#1d1824} .big{font-size:20px;font-weight:700;fill:#1d1824}
+.grid{stroke:#e4dfec;stroke-width:1} .axis{stroke:#c9c2d6;stroke-width:1.5}
+.c1{stroke:#3f7cab;fill:#3f7cab} .c2{stroke:#8a5cc4;fill:#8a5cc4} .c3{stroke:#c58a2c;fill:#c58a2c} .sq{fill:#c9c2d6}
+.lin{stroke:#6a6178;stroke-width:1.5;stroke-dasharray:5 5;fill:none} .dot{stroke:#f6f8fa;stroke-width:2}
+@media (prefers-color-scheme: dark) {
+.frame{fill:#0d1117;stroke:#3d3550} .fl,.t{fill:#a89eb8} .h,.v,.big{fill:#ece6f3} .s{fill:#bdb3cc}
+.grid{stroke:#231f2c} .axis{stroke:#3d3550} .lin{stroke:#a89eb8}
+.c1{stroke:#6fa8d0;fill:#6fa8d0} .c2{stroke:#c79bf0;fill:#c79bf0} .c3{stroke:#e3a84c;fill:#e3a84c} .sq{fill:#5a5070} .dot{stroke:#0d1117} }
+</style>"""
 
 
-def esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;")
+def k(n):
+    return f"{n/1000:.0f}k" if n >= 10000 else f"{n/1000:.1f}k"
 
 
-def fmt(n):
-    return f"{n/1000:.0f}k" if n >= 10000 else f"{n/1000:.1f}k" if n >= 1000 else str(int(n))
-
-
-def svg(w, h, t, body, title):
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
-            f'font-family="{FONT}" role="img" aria-label="{esc(title)}">'
-            f'<rect width="{w}" height="{h}" rx="12" fill="{t["bg"]}"/>{body}</svg>\n')
-
-
-def scaling(t):
-    W, H, L, R, T, B = 760, 420, 64, 210, 64, 52
-    xmax = max(x for _, pts in SCALING for x, _ in pts)
-    ymax = 24000
-    X = lambda x: L + (x - 1) / (xmax - 1) * (W - L - R)
-    Y = lambda y: H - B - y / ymax * (H - T - B)
-    o = [f'<text x="{L}" y="30" font-size="17" font-weight="700" fill="{t["text"]}">Throughput grows with every node</text>',
-         f'<text x="{L}" y="50" font-size="12.5" fill="{t["muted"]}">Yos per second through the whole mesh · dashed = perfectly linear from one node</text>']
-    for v in range(0, ymax + 1, 4000):
-        o.append(f'<line x1="{L}" x2="{W-R}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="{t["grid"]}" stroke-width="1"/>')
-        o.append(f'<text x="{L-10}" y="{Y(v)+4:.1f}" font-size="11.5" text-anchor="end" fill="{t["muted"]}">{fmt(v) if v else 0}</text>')
-    for x in range(1, xmax + 1):
-        o.append(f'<text x="{X(x):.1f}" y="{H-B+20}" font-size="11.5" text-anchor="middle" fill="{t["muted"]}">{x}</text>')
-    o.append(f'<line x1="{L}" x2="{W-R}" y1="{Y(0)}" y2="{Y(0)}" stroke="{t["axis"]}"/>')
-    o.append(f'<text x="{(L+W-R)/2:.0f}" y="{H-12}" font-size="12" text-anchor="middle" fill="{t["muted"]}">nodes</text>')
+def scaling(x0, y0, w, h):
+    o = [f'<rect class="frame" x="{x0}" y="{y0}" width="{w}" height="{h}" rx="14"/>',
+         f'<text class="fl" x="{x0+16}" y="{y0+22}">STRAY WITH PARITY (2 COPIES, 2 ZONES) · ROWS/S BY NODES</text>']
+    L, R, T, B = x0 + 52, x0 + w - 118, y0 + 48, y0 + h - 62
+    nmax, ymax = 8, 30000
+    X = lambda n: L + (n - 1) / (nmax - 1) * (R - L)
+    Y = lambda v: B - v / ymax * (B - T)
+    for v in range(0, ymax + 1, 6000):
+        o.append(f'<line class="grid" x1="{L}" x2="{R}" y1="{Y(v):.1f}" y2="{Y(v):.1f}"/>')
+        o.append(f'<text class="t" x="{L-8}" y="{Y(v)+4:.1f}" text-anchor="end">{k(v) if v else 0}</text>')
+    o.append(f'<line class="axis" x1="{L}" x2="{R}" y1="{B}" y2="{B}"/>')
+    for n in (1, 2, 4, 8):
+        o.append(f'<text class="t" x="{X(n):.1f}" y="{B+17}" text-anchor="middle">{n}</text>')
+    o.append(f'<text class="t" x="{R+14}" y="{B+17}">nodes</text>')
+    # one linear guide per series, drawn first so the measured lines sit on top
+    for _, c, pts in SCALING:
+        b, n = pts[0][1], pts[-1][0]
+        o.append(f'<line class="lin" x1="{X(1):.1f}" y1="{Y(b):.1f}" x2="{X(n):.1f}" y2="{Y(b*n):.1f}"/>')
     labels = []
-    for i, (name, pts) in enumerate(SCALING):
-        c = t["s"][i]
-        base = pts[0][1]
-        last = pts[-1][0]
-        o.append(f'<line x1="{X(1):.1f}" y1="{Y(base):.1f}" x2="{X(last):.1f}" y2="{Y(min(base*last, ymax)):.1f}" '
-                 f'stroke="{c}" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.45"/>')
-        d = " ".join(f'{"M" if j == 0 else "L"}{X(x):.1f},{Y(y):.1f}' for j, (x, y) in enumerate(pts))
-        o.append(f'<path d="{d}" fill="none" stroke="{c}" stroke-width="2.5" stroke-linejoin="round"/>')
-        for x, y in pts:
-            o.append(f'<circle cx="{X(x):.1f}" cy="{Y(y):.1f}" r="4.5" fill="{c}" stroke="{t["bg"]}" stroke-width="2"/>')
-        x, y = pts[-1]
-        eff = y / (base * x)
-        labels.append([Y(y), X(x), name, f"{y:,} Yos/s · {eff:.0%} of linear".replace(",", " ")])
+    for name, c, pts in SCALING:
+        d = " ".join(f'{"M" if i == 0 else "L"}{X(n):.1f},{Y(v):.1f}' for i, (n, v) in enumerate(pts))
+        o.append(f'<path class="{c}" d="{d}" fill="none" stroke-width="3" stroke-linejoin="round" style="fill:none"/>')
+        for n, v in pts:
+            o.append(f'<circle class="{c} dot" cx="{X(n):.1f}" cy="{Y(v):.1f}" r="5"/>')
+        n, v = pts[-1]
+        labels.append([Y(v), X(n), name, c, v, v / (pts[0][1] * n)])
     labels.sort()
-    for k in range(1, len(labels)):
-        labels[k][0] = max(labels[k][0], labels[k-1][0] + 34)
-    for ly, lx, name, val in labels:
-        o.append(f'<text x="{W-R+14}" y="{ly-2:.1f}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(name.split(",")[0])}</text>')
-        o.append(f'<text x="{W-R+14}" y="{ly+13:.1f}" font-size="11.5" fill="{t["muted"]}">{esc(val)}</text>')
-    return svg(W, H, t, "".join(o), "Throughput by number of nodes")
+    for i in range(1, len(labels)):
+        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 36)
+    for ly, lx, name, c, v, eff in labels:
+        tx = R + 14 if lx >= R - 1 else lx + 12
+        o.append(f'<text class="v" x="{tx:.1f}" y="{ly:.1f}"><tspan class="{c}" style="stroke:none">●</tspan> {name}</text>')
+        o.append(f'<text class="t" x="{tx:.1f}" y="{ly+15:.1f}">{k(v)}/s · {eff:.0%} linear</text>')
+    o.append(f'<line class="lin" x1="{L+4}" x2="{L+28}" y1="{T+4}" y2="{T+4}"/><text class="t" x="{L+34}" y="{T+8}">perfectly linear from one node</text>')
+    o.append(f'<text class="t" x="{x0+16}" y="{y0+h-12}">Synced writes go through the leader and do not grow with nodes.</text>')
+    return o
 
 
-def sqlite(t):
-    if not SQLITE:
-        return None
-    rows = {m["operation"]: m for m in SQLITE["plain"] + SQLITE["no_parity"]}
-    pairs = [(label, rows[p], rows[m]) for label, p, m in SQLITE_PAIRS if p in rows and m in rows]
-    W, rowh, L, R, T = 760, 62, 170, 150, 78
-    H = T + rowh * len(pairs) + 40
-    vmax = max(max(p["ops_per_s"], m["ops_per_s"]) for _, p, m in pairs)
-    Xw = lambda v: v / vmax * (W - L - R)
-    o = [f'<text x="24" y="30" font-size="17" font-weight="700" fill="{t["text"]}">Murmur runs at SQLite speed</text>',
-         f'<text x="24" y="50" font-size="12.5" fill="{t["muted"]}">Operations per second, one node, stray table without parity · same rows, same pragmas, same disk</text>',
-         f'<rect x="{L}" y="60" width="10" height="10" rx="2" fill="{t["gray"]}"/><text x="{L+16}" y="69" font-size="11.5" fill="{t["muted"]}">plain SQLite</text>',
-         f'<rect x="{L+110}" y="60" width="10" height="10" rx="2" fill="{t["s"][0]}"/><text x="{L+126}" y="69" font-size="11.5" fill="{t["muted"]}">Murmur</text>']
-    for i, (label, p, m) in enumerate(pairs):
-        y = T + i * rowh + 8
-        o.append(f'<text x="{L-14}" y="{y+22}" font-size="12.5" font-weight="600" text-anchor="end" fill="{t["text"]}">{esc(label)}</text>')
-        for j, (v, c) in enumerate([(p["ops_per_s"], t["gray"]), (m["ops_per_s"], t["s"][0])]):
-            by = y + j * 20
-            o.append(f'<rect x="{L}" y="{by}" width="{max(Xw(v),2):.1f}" height="16" rx="4" fill="{c}"/>')
-            o.append(f'<text x="{L+Xw(v)+8:.1f}" y="{by+12.5}" font-size="11.5" fill="{t["muted"]}">{fmt(v)}/s</text>')
-        ratio = m["ops_per_s"] / p["ops_per_s"]
-        o.append(f'<text x="{W-24}" y="{y+24}" font-size="15" font-weight="700" text-anchor="end" fill="{t["text"]}">{ratio:.0%}</text>')
-    return svg(W, H, t, "".join(o), "Murmur vs plain SQLite")
+def sqlite(x0, y0, w, h):
+    data = json.loads((BENCH / "vanilla-vs-murmur.json").read_text())
+    rows = {m["operation"]: m for m in data["plain"] + data["no_parity"]}
+    o = [f'<rect class="frame" x="{x0}" y="{y0}" width="{w}" height="{h}" rx="14"/>',
+         f'<text class="fl" x="{x0+16}" y="{y0+22}">ONE NODE · STRAY WITHOUT PARITY VS SQLITE</text>',
+         f'<rect class="sq" x="{x0+16}" y="{y0+36}" width="10" height="10" rx="2"/><text class="t" x="{x0+31}" y="{y0+45}">SQLite</text>',
+         f'<rect class="c1" x="{x0+84}" y="{y0+36}" width="10" height="10" rx="2"/><text class="t" x="{x0+99}" y="{y0+45}">Murmur</text>']
+    vmax = max(rows[p]["ops_per_s"] for _, p, _ in PAIRS)
+    bw = w - 32 - 120
+    for i, (label, p, m) in enumerate(PAIRS):
+        y = y0 + 68 + i * 72
+        pv, mv = rows[p]["ops_per_s"], rows[m]["ops_per_s"]
+        o.append(f'<text class="h" x="{x0+16}" y="{y+12}" style="font-size:13px">{label}</text>')
+        o.append(f'<text class="big" x="{x0+w-16}" y="{y+40}" text-anchor="end">{mv/pv:.0%}</text>')
+        for j, (v, c) in enumerate([(pv, "sq"), (mv, "c1")]):
+            by = y + 20 + j * 19
+            bwid = max(v / vmax * bw, 3)
+            o.append(f'<rect class="{c}" x="{x0+16}" y="{by}" width="{bwid:.1f}" height="14" rx="4"/>')
+            o.append(f'<text class="t" x="{x0+16+bwid+6:.1f}" y="{by+11}">{k(v)}/s</text>')
+    par = {m["operation"]: m for m in data["three_node_parity"]}
+    sw = par["Murmur single"]["ops_per_s"] / rows["plain single"]["ops_per_s"]
+    cw = par["Murmur concurrent 64"]["ops_per_s"] / rows["plain grouped 64"]["ops_per_s"]
+    o.append(f'<text class="t" x="{x0+16}" y="{y0+h-28}">With 3 copies the writer also ships them:</text>')
+    o.append(f'<text class="t" x="{x0+16}" y="{y0+h-12}">one by one {sw:.0%}, 64 at once {cw:.0%} of SQLite.</text>')
+    return o
 
-
-# (label, plain operation, Murmur operation) as named in vanilla-vs-murmur.json
-SQLITE_PAIRS = [
-    ("Read by id", "plain row get", "Murmur get"),
-    ("Write, one by one", "plain single", "Murmur single"),
-    ("Write, 64 at once", "plain grouped 64", "Murmur concurrent 64"),
-]
 
 if __name__ == "__main__":
-    for mode, t in THEMES.items():
-        (OUT / f"scaling-{mode}.svg").write_text(scaling(t))
-        s = sqlite(t)
-        if s:
-            (OUT / f"sqlite-{mode}.svg").write_text(s)
-    print("ok")
+    W, H = 946, 360
+    body = scaling(12, 12, 560, 336) + sqlite(584, 12, 350, 336)
+    alt = ("Left: stray rows with parity (2 copies) per second by node count, close to the linear guide: Hetzner 2.4k to 15.9k from 1 to 8 nodes, "
+           "local 3.5k to 21k, Lightsail 1.4k to 4.3k from 1 to 3. Synced writes go through the leader and do not grow with nodes. Right: one node, stray without parity, against plain SQLite: "
+           "read by id 92 %, single writes 86 %, 64 concurrent writes 73 %.")
+    OUT.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
+                   f'font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="{alt}">\n'
+                   f'{STYLE}\n{"".join(body)}\n</svg>\n')
+    print(OUT)

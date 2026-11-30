@@ -58,13 +58,11 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ### Performance
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/bench/scaling-dark.svg"><img src="docs/bench/scaling-light.svg" width="760" alt="Yos per second by number of nodes: Hetzner 2,398 to 15,874 from 1 to 8 nodes, local RAM disk 3,523 to 21,064, AWS Lightsail 1,353 to 4,332 from 1 to 3 nodes; all close to the dashed linear line."></picture>
+<img src="docs/performance.svg?v=affc9f85" width="946" alt="Left: stray rows with parity (2 copies, 2 zones) per second by node count, close to the linear guide: Hetzner 2.4k to 15.9k from 1 to 8 nodes, local 3.5k to 21k, Lightsail 1.4k to 4.3k from 1 to 3. Synced writes go through the leader and do not grow with nodes. Right: one node, stray without parity, against plain SQLite: read by id 92 %, single writes 86 %, 64 concurrent writes 73 %; with 3 copies 26 % and 62 %.">
 
-Each node adds about the same throughput: every write lands on one node, and its copies are spread by hash, so no node carries the others. Measured with the Yo hub (each message is a stray row with two copies) under a constant load per node, 0 errors in every point; the local 8-node point is limited by the load generator. Data and method: [docs/bench](docs/bench).
+What grows with nodes is **stray**: every write lands on one node and its copies are spread by hash, so each node adds about the same throughput. **Synced** writes all pass the leader and a majority, so more nodes do not make them faster; keep them for rare unique writes. On one node, stray without parity is one SQLite INSERT and costs little over plain SQLite; parity copies cost the writing node extra work.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/bench/sqlite-dark.svg"><img src="docs/bench/sqlite-light.svg" width="760" alt="One node, stray without parity, against plain SQLite: read by id 716k vs 782k per second (92 %), single writes 65k vs 76k (86 %), 64 concurrent writes 137k vs 187k with group commit (73 %)."></picture>
-
-A stray write on a node without copies is one SQLite INSERT; reads are a prepared SELECT on the node's own file. Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`; "64 at once" compares against 64 callers sharing one group-commit writer. Run it: `cargo test --release --test vanilla_vs_murmur -- --ignored --nocapture`.
+Left: the Yo hub, each message a stray row with 2 copies in 2 zones, constant load per node, 0 errors in every point; the local 8-node point is limited by the load generator. Right: same rows, WAL and `synchronous=NORMAL` on both sides; "64 at once" is 64 callers against one group-commit writer. Data, method and generator: [docs/bench](docs/bench); rerun with `cargo test --release --test vanilla_vs_murmur -- --ignored --nocapture`.
 
 ## Setup and configuration
 
