@@ -5,7 +5,7 @@ mod codec;
 mod config;
 mod events;
 mod relation;
-pub use events::{RowEvent, RowEventKind};
+pub use events::{RowEvent, RowEventKind, RowEvents};
 mod mesh;
 mod node;
 mod query;

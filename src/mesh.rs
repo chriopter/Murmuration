@@ -310,7 +310,7 @@ impl RaftNetworkFactory<C> for Links {
 }
 
 impl RaftNetworkV2<C> for Link {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = crate::synchronized::SnapshotImage;
     async fn append_entries(
         &mut self,
         r: AppendEntriesRequest<C>,
@@ -428,41 +428,38 @@ impl RaftNetworkV2<C> for Link {
     async fn full_snapshot(
         &mut self,
         v: VoteOf<C>,
-        s: SnapshotOf<C, Vec<u8>>,
+        s: SnapshotOf<C, Self::SnapshotData>,
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _: RPCOption,
     ) -> std::result::Result<SnapshotResponse<C>, StreamingError<C>> {
         let send = async {
-            let total = s.snapshot.len() as u64;
+            let source = s.snapshot.clone();
+            let image = tokio::task::spawn_blocking(move || source.file())
+                .await
+                .map_err(err)??;
+            let file = tokio::fs::File::open(&*image.path).await?;
+            let total = image.prefix.len() as u64 + file.metadata().await?.len();
             let header = Packet {
                 method: "snapshot".into(),
                 data: crate::codec::to_vec(&(v, s.meta, total))?,
             };
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
-            tx.send(header).await.map_err(err)?;
-            let bytes = s.snapshot;
-            tokio::spawn(async move {
-                for chunk in bytes.chunks(256 * 1024) {
-                    if tx
-                        .send(Packet {
-                            method: String::new(),
-                            data: chunk.to_vec(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+            use tokio::io::AsyncReadExt;
+            let body = std::io::Cursor::new(image.prefix).chain(file);
+            // A read error ends the stream short: the receiver will reject it.
+            let stream = futures_util::stream::once(async { header }).chain(
+                file_chunks(body)
+                    .take_while(|r| std::future::ready(r.is_ok()))
+                    .map(Result::unwrap),
+            );
             let mut client = self.bulk_client()?;
             self.note_rpc_start();
             let reply = client
-                .upload(tokio_stream::wrappers::ReceiverStream::new(rx))
+                .upload(stream)
                 .await
                 .map_err(|st| self.handle_status(st))?
                 .into_inner();
             self.note_success();
+            drop(s.snapshot);
             crate::codec::from_slice::<SnapshotResponse<C>>(&reply.data)
         };
         tokio::select! {

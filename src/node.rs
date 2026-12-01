@@ -73,6 +73,7 @@ enum ParityWrite {
 const ELECTION_MIN_MS: u64 = 2000;
 const ELECTION_MAX_MS: u64 = 4000;
 const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
+const REFRESH_BATCH_INTERVAL: Duration = Duration::from_millis(1250);
 const PING_BATCH: usize = 4;
 const FOLLOWER_APPLY_WAIT: Duration = Duration::from_secs(5);
 
@@ -528,7 +529,7 @@ impl Node {
 
     /// Receive committed row arrivals and removals on this node. On
     /// broadcast::error::RecvError::Lagged, re-query the table to recover missed changes.
-    pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
+    pub fn subscribe(&self, table: &str) -> crate::RowEvents {
         self.0.links.store.subscribe(table)
     }
     pub fn id(&self) -> u64 {
@@ -956,6 +957,7 @@ impl Node {
         let mut cursor = 0;
         loop {
             timer.tick().await;
+            let started = tokio::time::Instant::now();
             let roster = self.0.links.store.roster();
             let peers: Vec<_> = roster
                 .peers
@@ -963,10 +965,26 @@ impl Node {
                 .copied()
                 .filter(|p| *p != self.id())
                 .collect();
-            let fresh = Self::live_ttl(roster.peers.len()) / 2;
-            let batch = {
+            let ttl = Self::live_ttl(roster.peers.len());
+            let (batch, paced) = {
                 let seen = self.0.links.seen.lock().unwrap();
-                peers
+                // When a healthy roster ages together, four probes every
+                // half second bursts above the steady follower RPC budget.
+                // Start earlier and spread complete refreshes over the TTL.
+                // Discovery and recovery still use the fast tick.
+                let paced = peers.len() > 2 * PING_BATCH
+                    && peers
+                        .iter()
+                        .all(|p| seen.peers.get(p).is_some_and(|c| c.recent(ttl)));
+                let fresh = if paced {
+                    ttl.saturating_sub(
+                        REFRESH_BATCH_INTERVAL * peers.len().div_ceil(PING_BATCH) as u32
+                            + HEARTBEAT_TICK,
+                    )
+                } else {
+                    ttl / 2
+                };
+                let batch = peers
                     .iter()
                     .cycle()
                     .skip(cursor)
@@ -974,10 +992,14 @@ impl Node {
                     .filter(|p| seen.peers.get(p).is_none_or(|t| !t.recent(fresh)))
                     .take(PING_BATCH)
                     .copied()
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (batch, paced)
             };
             if let Some(last) = batch.last() {
                 cursor = (peers.iter().position(|p| p == last).unwrap() + 1) % peers.len();
+                if paced {
+                    timer.reset_at(started + REFRESH_BATCH_INTERVAL);
+                }
             }
             join_all(batch.into_iter().map(|id| async move {
                 if timeout(Duration::from_secs(1), async {
@@ -1449,6 +1471,9 @@ impl Node {
             .copied()
             .filter(|&peer| peer != self.id())
             .collect();
+        if live.len() == roster.peers.len() {
+            return (holders, deps);
+        }
         for peer in roster.peers.keys().filter(|p| !live.contains(p)) {
             let mut returned = live.to_vec();
             returned.push(*peer);
@@ -1672,6 +1697,9 @@ impl Node {
         let roster = self.0.links.store.roster();
         let live = self.live_in(&roster);
         for record in records {
+            // live_in filters this very Arc's unique roster keys. Contact
+            // changes and replacement rosters cannot introduce any other ID;
+            // equal lengths therefore imply equal sets in both helpers below.
             let (reply, rx) = tokio::sync::oneshot::channel();
             let (holders, dependencies) = self.holders_and_dependencies(&record, &live, &roster);
             let missing = self.missing_homes(&record, &roster, &live, &holders);
@@ -3975,4 +4003,84 @@ async fn control_ping_passes_a_throttled_and_stalled_bulk_connection() {
         peer.stop().await.unwrap();
     }
     source.stop().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_new_followers_stream_a_purged_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.cluster.voters = 1;
+    cfg.node.data_dir = dir.path().join("leader");
+    let leader = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    leader
+        .execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY, b BLOB)", &[])
+        .await
+        .unwrap();
+    for _ in 0..24 {
+        leader
+            .execute_synced("INSERT INTO account(b) VALUES(randomblob(262144))", &[])
+            .await
+            .unwrap();
+    }
+    let mut joining = Vec::new();
+    for i in 0..3 {
+        let mut cfg = cfg.clone();
+        cfg.node.id = format!("follower-{i}");
+        cfg.node.data_dir = dir.path().join(&cfg.node.id);
+        joining.push((cfg, leader.invite().await.unwrap()));
+    }
+    let raft = &leader.0.raft;
+    raft.trigger().snapshot().await.unwrap();
+    let id = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = raft.metrics().borrow_watched().snapshot {
+                break id;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    raft.trigger().purge_log(id.index).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while raft.metrics().borrow_watched().purged.is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let followers = join_all(
+        joining
+            .into_iter()
+            .map(|(cfg, token)| async move { Node::join(cfg, &token).await.unwrap() }),
+    )
+    .await;
+    for follower in followers {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let total = follower.connection().unwrap().query_row(
+                    "SELECT sum(length(b)) FROM account",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                );
+                if total.is_ok_and(|n| n == 24 * 262144) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a new follower needs the purged snapshot");
+        follower.stop().await.unwrap();
+    }
+    leader.stop().await.unwrap();
 }

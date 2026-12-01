@@ -432,7 +432,7 @@ impl Target {
                 deleted: None,
             }));
         };
-        self.record(row).map(Some)
+        self.record(row, None).map(Some)
     }
     // Ordinary unnamed, file-free rows written by a sole member have no
     // records slot. Their negative SQLite rowid encodes the original timestamp.
@@ -508,9 +508,9 @@ impl Target {
         lane: Option<Lane>,
     ) -> Result<(Vec<(i64, Record)>, bool)> {
         let sql = if lane.is_some() {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders FROM spread CROSS JOIN records USING(slot) WHERE lane=?3 AND spread.slot>?1 ORDER BY spread.slot LIMIT ?2"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,known_holders, (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=records.slot) FROM spread CROSS JOIN records USING(slot) WHERE lane=?3 AND spread.slot>?1 ORDER BY spread.slot LIMIT ?2"
         } else {
-            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL FROM records WHERE slot>?1 AND ?3 IS NULL ORDER BY slot LIMIT ?2"
+            "SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL, (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=records.slot) FROM records WHERE slot>?1 AND ?3 IS NULL ORDER BY slot LIMIT ?2"
         };
         let mut q = self.db.prepare_cached(sql).map_err(err)?;
         let mut rows = q
@@ -519,7 +519,8 @@ impl Target {
         let mut out = Vec::new();
         let mut bytes = 0;
         while let Some(row) = rows.next().map_err(err)? {
-            let record = self.record(row)?;
+            let aliases: String = row.get(9).map_err(err)?;
+            let record = self.record(row, Some(serde_json::from_str(&aliases).map_err(err)?))?;
             let size = record.wire_budget();
             if !out.is_empty() && bytes + size > 1 << 20 {
                 return Ok((out, true));
@@ -573,7 +574,7 @@ impl Target {
         tx.execute("DELETE FROM __murm_sweep", []).map_err(err)?;
         tx.commit().map_err(err)
     }
-    fn record(&self, r: &rusqlite::Row<'_>) -> Result<Record> {
+    fn record(&self, r: &rusqlite::Row<'_>, aliases: Option<Vec<String>>) -> Result<Record> {
         let slot: i64 = r.get(0).map_err(err)?;
         let path = r
             .get::<_, bool>(4)
@@ -596,7 +597,9 @@ impl Target {
             path,
             digest: None,
             has_nodes: r.get(7).map_err(err)?,
-            aliases: if r.get(7).map_err(err)? {
+            aliases: if let Some(aliases) = aliases {
+                aliases
+            } else if r.get(7).map_err(err)? {
                 self.aliases(slot)?
             } else {
                 Vec::new()
@@ -739,12 +742,15 @@ impl Target {
             .map_err(err)?
             .execute([slot])
             .map_err(err)?;
+        self.add_dependencies(slot, peers)
+    }
+    fn add_dependencies(&self, slot: i64, peers: &[u64]) -> Result<()> {
+        let mut insert = self
+            .db
+            .prepare_cached("INSERT OR IGNORE INTO __murm_dependencies(peer,slot) VALUES(?,?)")
+            .map_err(err)?;
         for peer in peers {
-            self.db
-                .prepare_cached("INSERT OR IGNORE INTO __murm_dependencies(peer,slot) VALUES(?,?)")
-                .map_err(err)?
-                .execute(params![*peer as i64, slot])
-                .map_err(err)?;
+            insert.execute(params![*peer as i64, slot]).map_err(err)?;
         }
         Ok(())
     }
@@ -825,7 +831,7 @@ impl Target {
         for &slot in slots {
             let mut found = q.query(params![slot, lane as i64]).map_err(err)?;
             if let Some(row) = found.next().map_err(err)? {
-                rows.push((slot, self.record(row)?));
+                rows.push((slot, self.record(row, None)?));
             }
         }
         Ok(rows)
@@ -1298,7 +1304,11 @@ impl Target {
         if !self.single_member
             && let Some((peers, missing)) = &write.dependencies
         {
-            self.dependencies(slot, peers)?;
+            if existing {
+                self.dependencies(slot, peers)?;
+            } else {
+                self.add_dependencies(slot, peers)?;
+            }
             self.remember_homes(slot, missing)?;
         }
         if write.parity && !self.single_member {

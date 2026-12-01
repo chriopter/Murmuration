@@ -24,22 +24,43 @@ pub struct RowEvent {
 
 #[derive(Clone, Default)]
 pub(crate) struct Events {
-    senders: Arc<Mutex<HashMap<String, broadcast::Sender<RowEvent>>>>,
+    senders: Arc<Mutex<HashMap<String, broadcast::Sender<Option<RowEvent>>>>>,
     registration: Arc<std::sync::RwLock<()>>,
+}
+
+/// A subscription to committed rows. `Lagged` means the table must be re-read;
+/// a failed snapshot diff counts as one missed batch.
+pub struct RowEvents(broadcast::Receiver<Option<RowEvent>>);
+
+impl RowEvents {
+    pub async fn recv(&mut self) -> Result<RowEvent, broadcast::error::RecvError> {
+        self.0
+            .recv()
+            .await?
+            .ok_or(broadcast::error::RecvError::Lagged(1))
+    }
+
+    pub fn try_recv(&mut self) -> Result<RowEvent, broadcast::error::TryRecvError> {
+        self.0
+            .try_recv()?
+            .ok_or(broadcast::error::TryRecvError::Lagged(1))
+    }
 }
 impl Events {
     // A subscriber registering during a batch can read its committed state on return.
     pub fn writing(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.registration.read().unwrap()
     }
-    pub fn subscribe(&self, table: &str) -> broadcast::Receiver<RowEvent> {
+    pub fn subscribe(&self, table: &str) -> RowEvents {
         let _registration = self.registration.write().unwrap();
-        self.senders
-            .lock()
-            .unwrap()
-            .entry(table.to_owned())
-            .or_insert_with(|| broadcast::channel(64).0)
-            .subscribe()
+        RowEvents(
+            self.senders
+                .lock()
+                .unwrap()
+                .entry(table.to_owned())
+                .or_insert_with(|| broadcast::channel(64).0)
+                .subscribe(),
+        )
     }
     pub fn watched_tables(&self) -> Vec<String> {
         self.senders
@@ -59,7 +80,12 @@ impl Events {
     }
     pub fn send(&self, event: RowEvent) {
         if let Some(s) = self.senders.lock().unwrap().get(&event.table) {
-            let _ = s.send(event);
+            let _ = s.send(Some(event));
+        }
+    }
+    pub fn resync(&self) {
+        for sender in self.senders.lock().unwrap().values() {
+            let _ = sender.send(None);
         }
     }
 }

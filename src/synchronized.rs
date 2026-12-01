@@ -64,6 +64,7 @@ pub struct Store {
     app: Arc<Mutex<Connection>>,
     app_path: PathBuf,
     snapshot_install: Arc<Mutex<()>>,
+    snapshot_cache: Arc<Mutex<Option<CachedSnapshot>>>,
     roster: Arc<RwLock<Arc<Roster>>>,
     events: crate::events::Events,
     applied_watch: Arc<watch::Sender<u64>>,
@@ -100,7 +101,7 @@ impl Store {
     pub fn events(&self) -> &crate::events::Events {
         &self.events
     }
-    pub fn subscribe(&self, table: &str) -> tokio::sync::broadcast::Receiver<crate::RowEvent> {
+    pub fn subscribe(&self, table: &str) -> crate::RowEvents {
         self.events().subscribe(table)
     }
     pub fn init_at(app_path: PathBuf, c: Connection, mut app: Connection) -> Result<Self> {
@@ -130,12 +131,19 @@ impl Store {
             // The image already carries the SQL index. After a crash publish it
             // only if the matching Raft metadata transaction committed.
             let pending = path.with_added_extension("pending");
+            let tmp = pending.with_added_extension("tmp");
+            match std::fs::remove_file(tmp) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
             if pending.exists() {
-                let source = memory(&std::fs::read(&pending)?)?;
+                let source =
+                    Connection::open_with_flags(&pending, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(err)?;
                 if database_index(&source)? == meta(&c, "sql_index")?.unwrap_or(0) {
                     copy_database(&source, &mut app)?;
                 }
-                std::fs::remove_file(pending)?;
+                remove_installed_image(&pending);
             }
         }
         let initial_roster: Roster = meta(&c, "roster")?.unwrap_or_default();
@@ -145,6 +153,7 @@ impl Store {
             app: Arc::new(Mutex::new(app)),
             app_path,
             snapshot_install: Default::default(),
+            snapshot_cache: Default::default(),
             roster: Arc::new(RwLock::new(Arc::new(initial_roster))),
             events: Default::default(),
             applied_watch: Arc::new(watch::Sender::new(initial_applied)),
@@ -455,29 +464,98 @@ impl Drop for Capture<'_> {
         unsafe { rusqlite::ffi::sqlite3session_delete(self.1) };
     }
 }
-fn memory(bytes: &[u8]) -> Result<Connection> {
-    let mut db = Connection::open_in_memory().map_err(err)?;
-    if bytes.is_empty() {
-        db.execute_batch("PRAGMA user_version=0").map_err(err)?;
-    } else {
-        db.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), false)
-            .map_err(err)?;
-    }
-    Ok(db)
-}
 fn copy_database(source: &Connection, app: &mut Connection) -> Result<()> {
     rusqlite::backup::Backup::new(source, app)
         .map_err(err)?
         .run_to_completion(1024, Duration::ZERO, None)
         .map_err(err)
 }
-fn snapshot_database(app: &Connection) -> Result<Vec<u8>> {
-    let mut db = memory(&[])?;
+// Keep the existing wire format: postcard (SnapshotHeader, length), followed
+// by the raw SQLite image. Only the roster and a transport frame live in RAM.
+#[derive(Clone)]
+pub(crate) struct SnapshotFile {
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) path: Arc<tempfile::TempPath>,
+}
+
+enum ImageSource {
+    Pinned {
+        db: Connection,
+        header: Box<SnapshotHeader>,
+        dir: PathBuf,
+    },
+    File(SnapshotFile),
+}
+
+struct CachedSnapshot {
+    key: Vec<u8>,
+    source: std::sync::Weak<Mutex<ImageSource>>,
+}
+
+#[derive(Clone)]
+pub struct SnapshotImage(Arc<Mutex<ImageSource>>);
+impl SnapshotImage {
+    pub(crate) fn received(prefix: Vec<u8>, path: tempfile::TempPath) -> Self {
+        Self(Arc::new(Mutex::new(ImageSource::File(SnapshotFile {
+            prefix,
+            path: Arc::new(path),
+        }))))
+    }
+
+    // Building the transfer file is transport work. ENOSPC here propagates
+    // through full_snapshot's retryable error path, not OpenRaft's SM worker.
+    pub(crate) fn file(&self) -> Result<SnapshotFile> {
+        let mut source = self.0.lock().unwrap();
+        if let ImageSource::Pinned { db, header, dir } = &*source {
+            let path = snapshot_database(db, dir)?;
+            let prefix = crate::codec::to_vec(&(header, path.metadata()?.len()))?;
+            *source = ImageSource::File(SnapshotFile {
+                prefix,
+                path: Arc::new(path),
+            });
+        }
+        match &*source {
+            ImageSource::File(file) => Ok(file.clone()),
+            ImageSource::Pinned { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn prefix_len(bytes: &[u8]) -> Result<Option<(usize, u64)>> {
+        match postcard::take_from_bytes::<(SnapshotHeader, u64)>(bytes) {
+            Ok(((_, len), rest)) => Ok(Some((bytes.len() - rest.len(), len))),
+            Err(postcard::Error::DeserializeUnexpectedEnd) => Ok(None),
+            Err(e) => Err(err(e)),
+        }
+    }
+}
+
+fn snapshot_scratch(data_dir: &std::path::Path) -> Result<tempfile::NamedTempFile> {
+    // Target::open reclaims incoming files after SIGKILL.
+    let dir = data_dir.join("blobs");
+    std::fs::create_dir_all(&dir)?;
+    tempfile::Builder::new()
+        .prefix("incoming-snapshot-")
+        .tempfile_in(dir)
+}
+fn snapshot_database(app: &Connection, dir: &std::path::Path) -> Result<tempfile::TempPath> {
+    let path = snapshot_scratch(dir)?.into_temp_path();
+    let mut db = Connection::open(&path).map_err(err)?;
+    #[cfg(test)]
+    if let Some(pages) = SNAPSHOT_PAGE_LIMIT.get() {
+        db.pragma_update(None, "max_page_count", pages)
+            .map_err(err)?;
+    }
     copy_database(app, &mut db)?;
-    let mut bytes = db.serialize(rusqlite::MAIN_DB).map_err(err)?.to_vec();
-    // Deserialized databases run without a WAL file.
-    bytes[18..20].fill(1);
-    Ok(bytes)
+    // Ship a standalone database readable without a WAL or shared memory file.
+    db.execute_batch("PRAGMA journal_mode=DELETE")
+        .map_err(err)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Fault injection on this transfer's thread without exhausting the host.
+    static SNAPSHOT_PAGE_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 fn event_id(keys: Vec<crate::Value>) -> Result<String> {
@@ -497,14 +575,14 @@ fn event_id(keys: Vec<crate::Value>) -> Result<String> {
 
 // A snapshot replaces the entire database. Compare only subscribed tables,
 // and notify after the SQLite backup has committed the replacement.
-fn snapshot_rows(
+fn visit_snapshot_rows(
     db: &Connection,
     table: &str,
-) -> Result<std::collections::BTreeMap<String, crate::RowEvent>> {
+    mut visit: impl FnMut(crate::RowEvent) -> Result<()>,
+) -> Result<()> {
     use crate::{RowEvent, RowEventKind, relation::ident};
-    let mut events = std::collections::BTreeMap::new();
     if !db.table_exists(None, table).map_err(err)? {
-        return Ok(events);
+        return Ok(());
     }
     let mut keys: Vec<String> = db
         .prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk")
@@ -539,17 +617,102 @@ fn snapshot_rows(
             .map(|(i, k)| Ok((k.clone(), row.get(i + keys.len())?)))
             .collect::<rusqlite::Result<_>>()
             .map_err(err)?;
-        events.insert(
-            id.clone(),
-            RowEvent {
-                table: table.into(),
-                id,
-                kind: RowEventKind::Inserted,
-                columns,
-            },
-        );
+        visit(RowEvent {
+            table: table.into(),
+            id,
+            kind: RowEventKind::Inserted,
+            columns,
+        })?;
     }
-    Ok(events)
+    Ok(())
+}
+
+fn snapshot_rows(
+    db: &Connection,
+    table: &str,
+) -> Result<std::collections::BTreeMap<String, crate::RowEvent>> {
+    let mut rows = std::collections::BTreeMap::new();
+    visit_snapshot_rows(db, table, |row| {
+        rows.insert(row.id.clone(), row);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+// Compare by the API's event ID even if the snapshot changed a table's keys
+// or columns. This disk-only index bounds scratch memory to a row and SQLite's
+// page cache; DELETE events need no copy of their former payload.
+fn publish_snapshot_changes(
+    data_dir: &std::path::Path,
+    before: &Connection,
+    after: &Connection,
+    events: &crate::events::Events,
+) -> Result<()> {
+    let tables = events.watched_tables();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let scratch = snapshot_scratch(data_dir)?;
+    let mut spool = Connection::open(scratch.path()).map_err(err)?;
+    spool
+        .execute_batch(
+            "PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF;
+        CREATE TABLE diff(t TEXT,id TEXT,old BLOB,new BLOB,PRIMARY KEY(t,id)) WITHOUT ROWID",
+        )
+        .map_err(err)?;
+    let tx = spool.transaction().map_err(err)?;
+    for table in &tables {
+        for (db, sql) in [
+            (
+                before,
+                "INSERT INTO diff(t,id,old) VALUES(?,?,?) ON CONFLICT(t,id) DO UPDATE SET old=excluded.old",
+            ),
+            (
+                after,
+                "INSERT INTO diff(t,id,new) VALUES(?,?,?) ON CONFLICT(t,id) DO UPDATE SET new=excluded.new",
+            ),
+        ] {
+            let mut insert = tx.prepare_cached(sql).map_err(err)?;
+            visit_snapshot_rows(db, table, |event| {
+                let cols: Vec<_> = event
+                    .columns
+                    .into_iter()
+                    .map(|(name, v)| (name, crate::value::Bound(v)))
+                    .collect();
+                insert
+                    .execute(params![table, event.id, crate::codec::to_vec(&cols)?])
+                    .map_err(err)?;
+                Ok(())
+            })?;
+        }
+    }
+    tx.commit().map_err(err)?;
+    let mut q = spool.prepare("SELECT t,id,new FROM diff WHERE t=? AND (new IS NULL)=? AND old IS NOT new ORDER BY id").map_err(err)?;
+    for table in tables {
+        for deleted in [false, true] {
+            let mut rows = q.query(params![table, deleted]).map_err(err)?;
+            while let Some(row) = rows.next().map_err(err)? {
+                let new: Option<Vec<u8>> = row.get(2).map_err(err)?;
+                let (kind, columns) = if let Some(bytes) = new {
+                    let cols: Vec<(String, crate::value::Bound)> =
+                        crate::codec::from_slice(&bytes)?;
+                    (
+                        crate::RowEventKind::Inserted,
+                        cols.into_iter().map(|(k, v)| (k, v.0)).collect(),
+                    )
+                } else {
+                    (crate::RowEventKind::Deleted, Vec::new())
+                };
+                events.send(crate::RowEvent {
+                    table: row.get(0).map_err(err)?,
+                    id: row.get(1).map_err(err)?,
+                    kind,
+                    columns,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 type WatchedRows =
@@ -670,6 +833,12 @@ fn database_index(db: &Connection) -> Result<u64> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(err)?;
     Ok(u64::from(high as u32) << 32 | u64::from(low as u32))
+}
+
+fn remove_installed_image(pending: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(pending) {
+        tracing::warn!(%error, path = %pending.display(), "installed snapshot; recovery image retained");
+    }
 }
 
 fn pin_database(path: &std::path::Path) -> Result<Connection> {
@@ -909,28 +1078,44 @@ fn applied(c: &Connection) -> Result<Applied> {
 }
 
 impl RaftSnapshotBuilder<C> for Store {
-    type SnapshotData = Vec<u8>;
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, Vec<u8>>> {
+    type SnapshotData = SnapshotImage;
+    async fn build_snapshot(&mut self) -> Result<SnapshotOf<C, SnapshotImage>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             // Serialize the pin with snapshot installation, whose database copy runs off meta.
-            let install = store.snapshot_install.lock().unwrap();
+            let _install = store.snapshot_install.lock().unwrap();
             let c = store.meta.lock().unwrap();
             let (last_log_id, last_membership) = applied(&c)?;
             let header = SnapshotHeader {
                 sql_index: meta(&c, "sql_index")?.unwrap_or(0),
                 roster: meta(&c, "roster")?,
             };
-            let ro = pin_database(&store.app_path)?;
-            drop(c);
-            drop(install);
-            let database = snapshot_database(&ro)?;
+            let meta = SnapshotMeta {
+                last_log_id,
+                last_membership,
+            };
+            let key = crate::codec::to_vec(&(&meta, &header))?;
+            let mut cache = store.snapshot_cache.lock().unwrap();
+            let source = if let Some(existing) = cache.as_ref()
+                && existing.key == key
+                && let Some(source) = existing.source.upgrade()
+            {
+                source
+            } else {
+                let source = Arc::new(Mutex::new(ImageSource::Pinned {
+                    db: pin_database(&store.app_path)?,
+                    header: Box::new(header),
+                    dir: store.app_path.parent().unwrap().into(),
+                }));
+                *cache = Some(CachedSnapshot {
+                    key,
+                    source: Arc::downgrade(&source),
+                });
+                source
+            };
             Ok(Snapshot {
-                meta: SnapshotMeta {
-                    last_log_id,
-                    last_membership,
-                },
-                snapshot: crate::codec::to_vec(&(&header, &database))?,
+                meta,
+                snapshot: SnapshotImage(source),
             })
         })
         .await
@@ -939,7 +1124,7 @@ impl RaftSnapshotBuilder<C> for Store {
 }
 
 impl RaftStateMachine<C> for Store {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = SnapshotImage;
     type SnapshotBuilder = Self;
     async fn applied_state(&mut self) -> Result<Applied> {
         let meta_db = self.meta.clone();
@@ -1082,30 +1267,41 @@ impl RaftStateMachine<C> for Store {
     async fn get_snapshot_builder(&mut self) -> Self {
         self.clone()
     }
-    async fn install_snapshot(&mut self, m: &SnapshotMetaOf<C>, bytes: Vec<u8>) -> Result<()> {
+    async fn install_snapshot(
+        &mut self,
+        m: &SnapshotMetaOf<C>,
+        image: SnapshotImage,
+    ) -> Result<()> {
         let store = self.clone();
         let m = m.clone();
         tokio::task::spawn_blocking(move || {
-            let (header, db_bytes): (SnapshotHeader, &[u8]) = crate::codec::from_slice(&bytes)?;
-            // Validate and load incoming SQLite bytes off all Store locks.
-            if !db_bytes.starts_with(b"SQLite format 3\0") {
-                return Err(err("invalid SQLite snapshot"));
+            let image = image.file()?;
+            let (header, len): (SnapshotHeader, u64) = crate::codec::from_slice(&image.prefix)?;
+            if len < 100 || image.path.metadata()?.len() != len {
+                return Err(err("invalid SQLite snapshot length"));
             }
-            let source = memory(db_bytes)?;
+            let source =
+                Connection::open_with_flags(&*image.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(err)?;
             if database_index(&source)? != header.sql_index {
                 return Err(err("snapshot SQL index mismatch"));
             }
             let _install = store.snapshot_install.lock().unwrap();
+            store.snapshot_cache.lock().unwrap().take();
             let pending = store.app_path.with_added_extension("pending");
-            {
-                use std::io::Write;
-                let tmp = pending.with_added_extension("tmp");
-                let mut staged = std::fs::File::create(&tmp)?;
-                staged.write_all(db_bytes)?;
-                staged.sync_all()?;
-                std::fs::rename(tmp, &pending)?;
-                std::fs::File::open(pending.parent().unwrap())?.sync_all()?;
+            // Keep the recovery image until both the metadata and the live DB
+            // have committed. Install also works for a snapshot on another mount.
+            let tmp = tempfile::TempPath::try_from_path(pending.with_added_extension("tmp"))?;
+            match std::fs::hard_link(&*image.path, &tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                    std::fs::copy(&*image.path, &tmp)?;
+                }
+                Err(e) => return Err(e),
             }
+            std::fs::File::open(&tmp)?.sync_all()?;
+            tmp.persist(&pending).map_err(|e| e.error)?;
+            std::fs::File::open(pending.parent().unwrap())?.sync_all()?;
             let mut c = store.meta.lock().unwrap();
             let mut app = store.app.lock().unwrap();
             {
@@ -1127,14 +1323,22 @@ impl RaftStateMachine<C> for Store {
                 }
             }
             drop(c);
-            let before = pin_database(&store.app_path)?;
+            let _subscriptions = store.events.writing();
+            let before = pin_database(&store.app_path);
             copy_database(&source, &mut app)?;
             drop(app);
-            let pending_events = diff_rows(watched_rows(&before, &store.events)?, &source)?;
-            std::fs::remove_file(pending)?;
-            for event in pending_events {
-                store.events.send(event);
+            if let Err(error) = before.and_then(|before| {
+                publish_snapshot_changes(
+                    store.app_path.parent().unwrap(),
+                    &before,
+                    &source,
+                    &store.events,
+                )
+            }) {
+                tracing::warn!(%error, "installed snapshot; subscribers must resync");
+                store.events.resync();
             }
+            remove_installed_image(&pending);
             if let Some(id) = m.last_log_id {
                 store.applied_watch.send_replace(id.index);
             }
@@ -1143,7 +1347,7 @@ impl RaftStateMachine<C> for Store {
         .await
         .map_err(err)?
     }
-    async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C, Vec<u8>>>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C, SnapshotImage>>> {
         if self.applied_state().await?.0.is_none() {
             Ok(None)
         } else {
@@ -1176,11 +1380,20 @@ impl Roster {
         self.peers.insert(peer.id, peer);
     }
 
+    // Decimal successor keys sort before all "name:" and "was:" bindings.
+    fn has_successors(&self) -> bool {
+        self.aliases
+            .first_key_value()
+            .is_some_and(|(key, _)| key.starts_with(|c: char| c.is_ascii_digit()))
+    }
     pub fn is_retired(&self, id: u64) -> bool {
-        self.aliases.contains_key(&id.to_string())
+        self.has_successors() && self.aliases.contains_key(&id.to_string())
     }
 
     pub fn placement_members(&self) -> usize {
+        if !self.has_successors() {
+            return self.peers.len();
+        }
         self.peers
             .keys()
             .filter(|&&id| !self.is_retired(id))
@@ -1201,7 +1414,9 @@ impl Roster {
     }
 
     pub fn resolve_id(&self, mut id: u64) -> Option<u64> {
-        while let Some(&heir) = self.aliases.get(&id.to_string()) {
+        while self.has_successors()
+            && let Some(&heir) = self.aliases.get(&id.to_string())
+        {
             id = heir;
         }
         self.peers.contains_key(&id).then_some(id)
@@ -1286,6 +1501,157 @@ impl Store {
 }
 
 #[tokio::test]
+async fn snapshot_install_resyncs_when_diff_spool_is_unwritable() {
+    let open = |dir: &std::path::Path| {
+        let path = dir.join("app.db");
+        Store::init_at(
+            path.clone(),
+            Connection::open_in_memory().unwrap(),
+            Connection::open(path).unwrap(),
+        )
+        .unwrap()
+    };
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let mut source = open(src.path());
+    source
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TABLE things(k INTEGER PRIMARY KEY); INSERT INTO things VALUES (7)")
+        .unwrap();
+    let snapshot = source.build_snapshot().await.unwrap();
+    let mut follower = open(dst.path());
+    let mut events = follower.subscribe("things");
+    // ENOTDIR works regardless of the account running this test.
+    std::fs::write(dst.path().join("blobs"), b"not a directory").unwrap();
+    follower
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        follower
+            .app
+            .lock()
+            .unwrap()
+            .query_row("SELECT k FROM things", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    assert!(!dst.path().join("app.db.pending").exists());
+}
+
+#[tokio::test]
+async fn snapshot_install_finishes_if_pending_unlink_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        path.clone(),
+        Connection::open_in_memory().unwrap(),
+        Connection::open(&path).unwrap(),
+    )
+    .unwrap();
+    store
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TABLE expected(id)")
+        .unwrap();
+    let snap = store.build_snapshot().await.unwrap();
+    snap.snapshot.file().unwrap();
+    store
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE expected")
+        .unwrap();
+    let pending = path.with_added_extension("pending");
+    let meta = store.meta.clone();
+    let (ready, locked) = tokio::sync::oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _lock = meta.lock().unwrap();
+        ready.send(()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !pending.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "snapshot did not reach metadata commit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Make unlink return EISDIR independently of uid or permissions.
+        std::fs::remove_file(&pending).unwrap();
+        std::fs::create_dir(&pending).unwrap();
+    });
+    locked.await.unwrap();
+    store
+        .install_snapshot(&snap.meta, snap.snapshot)
+        .await
+        .unwrap();
+    blocker.await.unwrap();
+    assert!(
+        store
+            .app
+            .lock()
+            .unwrap()
+            .table_exists(None, "expected")
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn snapshot_transfer_failure_is_retryable_and_crash_debris_is_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let open = || {
+        Store::init_at(
+            path.clone(),
+            Connection::open_in_memory().unwrap(),
+            Connection::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    let blobs = dir.path().join("blobs");
+    store
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TABLE payload(b); INSERT INTO payload VALUES(zeroblob(65536))")
+        .unwrap();
+    std::fs::write(&blobs, b"cannot create transfer file").unwrap();
+    let snap = store.build_snapshot().await.unwrap();
+    assert!(snap.snapshot.file().is_err());
+    std::fs::remove_file(&blobs).unwrap();
+    SNAPSHOT_PAGE_LIMIT.set(Some(1));
+    let failed = snap.snapshot.file();
+    SNAPSHOT_PAGE_LIMIT.set(None);
+    assert!(failed.err().unwrap().to_string().contains("full"));
+    assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 0);
+    let file = snap.snapshot.file().unwrap();
+    // Leave precisely the on-disk state a killed process leaves, without
+    // running TempPath's unlink. The node's normal startup opens both stores.
+    let abandoned = file.path.to_path_buf();
+    drop(snap);
+    Arc::try_unwrap(file.path).unwrap().keep().unwrap();
+    let staging = path.with_added_extension("pending.tmp");
+    std::fs::hard_link(&abandoned, &staging).unwrap();
+    drop(store);
+    let reopened = open();
+    crate::stray::Target::open(
+        dir.path().into(),
+        &Default::default(),
+        reopened.events.clone(),
+    )
+    .unwrap();
+    assert!(!abandoned.exists() && !staging.exists());
+}
+
+#[tokio::test]
 async fn snapshot_events_describe_committed_differences() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::init_at(
@@ -1343,10 +1709,11 @@ async fn disk_snapshot_builds_from_readonly_connection_without_json_bloat() {
         .unwrap();
     let snapshot = store.build_snapshot().await.unwrap();
     // Raw SQLite bytes + tiny header must be well under JSON's ~3.5x expansion.
+    let file = snapshot.snapshot.file().unwrap();
     assert!(
-        snapshot.snapshot.len() < 128 * 1024,
+        file.path.metadata().unwrap().len() + (file.prefix.len() as u64) < 128 * 1024,
         "snapshot was {} bytes",
-        snapshot.snapshot.len()
+        file.path.metadata().unwrap().len() + file.prefix.len() as u64
     );
     // Verify install works on a fresh disk store.
     let dir2 = tempfile::tempdir().unwrap();
@@ -1404,9 +1771,11 @@ async fn disk_snapshot_builds_cleanly_during_concurrent_writes() {
     }
     writer.await.unwrap();
     for snap in snapshots {
-        let (_hdr, db_bytes): (SnapshotHeader, &[u8]) =
-            crate::codec::from_slice(&snap.snapshot).unwrap();
-        let mem = memory(db_bytes).unwrap();
+        let mem = Connection::open_with_flags(
+            &*snap.snapshot.file().unwrap().path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
         let count: i64 = mem
             .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
             .unwrap();
@@ -1431,9 +1800,9 @@ fn restart_publishes_only_a_committed_snapshot() {
     source
         .execute_batch("PRAGMA user_version=7; CREATE TABLE installed(id)")
         .unwrap();
-    let image = snapshot_database(&source).unwrap();
+    let image = snapshot_database(&source, dir.path()).unwrap();
     for committed in [false, true] {
-        std::fs::write(path.with_added_extension("pending"), &image).unwrap();
+        std::fs::copy(&image, path.with_added_extension("pending")).unwrap();
         if committed {
             set(&store.meta.lock().unwrap(), "sql_index", &7).unwrap();
         }
@@ -1497,5 +1866,86 @@ fn replay_skips_all_sql_in_a_committed_app_batch() {
         app.query_row("SELECT count(*) FROM replay", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_snapshots_keep_large_images_on_disk() {
+    fn open(dir: &std::path::Path) -> Store {
+        let path = dir.join("app.db");
+        Store::init_at(
+            path.clone(),
+            Connection::open(dir.join("meta.db")).unwrap(),
+            Connection::open(path).unwrap(),
+        )
+        .unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = open(dir.path());
+    source
+        .app
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE payload(id INTEGER PRIMARY KEY, b BLOB);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+        INSERT INTO payload SELECT i, randomblob(8192) FROM n;",
+        )
+        .unwrap();
+    let snapshots = futures_util::future::join_all((0..3).map(|_| {
+        let mut source = source.clone();
+        async move {
+            let snap = source.build_snapshot().await.unwrap();
+            let image = snap.snapshot.clone();
+            tokio::task::spawn_blocking(move || image.file())
+                .await
+                .unwrap()
+                .unwrap();
+            snap
+        }
+    }))
+    .await;
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("blobs"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("incoming-snapshot-")
+                && e.metadata().unwrap().len() > 16 << 20)
+            .count(),
+        1,
+        "concurrent transfers of one snapshot should share the leader image"
+    );
+    futures_util::future::join_all(snapshots.into_iter().map(|snap| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut follower = open(dir.path());
+        let mut changes = follower.subscribe("payload");
+        follower
+            .install_snapshot(&snap.meta, snap.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            follower
+                .app
+                .lock()
+                .unwrap()
+                .query_row("SELECT sum(length(b)) FROM payload", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            16 << 20
+        );
+        assert!(matches!(
+            changes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(1984))
+        ));
+        let event = changes.try_recv().unwrap();
+        assert_eq!(event.kind, crate::RowEventKind::Inserted);
+    }))
+    .await;
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+        0
     );
 }

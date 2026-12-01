@@ -129,16 +129,43 @@ impl Mesh for Node {
         if header.method == "snapshot" {
             let (v, meta, expected): (VoteOf<C>, SnapshotMetaOf<C>, u64) =
                 crate::codec::from_slice(&header.data).map_err(invalid)?;
-            let mut snapshot = Vec::with_capacity(expected.min(64 * 1024 * 1024) as usize);
+            use crate::synchronized::SnapshotImage;
+            use tokio::io::AsyncWriteExt;
+            let (path, mut file) = self.incoming_file().await.map_err(failed)?;
+            let mut prefix = Vec::new();
+            let mut parsed = false;
+            let mut remaining = expected;
             while let Some(chunk) = stream.message().await? {
-                if (snapshot.len() as u64).saturating_add(chunk.data.len() as u64) > expected {
-                    return Err(invalid("snapshot length exceeded"));
+                remaining = remaining
+                    .checked_sub(chunk.data.len() as u64)
+                    .ok_or_else(|| invalid("snapshot length exceeded"))?;
+                if parsed {
+                    file.write_all(&chunk.data).await.map_err(failed)?;
+                } else {
+                    prefix.extend_from_slice(&chunk.data);
+                    if let Some((offset, len)) =
+                        SnapshotImage::prefix_len(&prefix).map_err(invalid)?
+                    {
+                        if expected.checked_sub(offset as u64) != Some(len) {
+                            return Err(invalid("invalid snapshot length"));
+                        }
+                        file.write_all(&prefix[offset..]).await.map_err(failed)?;
+                        prefix.truncate(offset);
+                        parsed = true;
+                    } else if prefix.len() >= 4 << 20 {
+                        return Err(invalid("snapshot metadata exceeds RPC limit"));
+                    }
                 }
-                snapshot.extend_from_slice(&chunk.data);
             }
-            if snapshot.len() as u64 != expected {
+            if remaining != 0 || !parsed {
                 return Err(invalid("incomplete snapshot"));
             }
+            file.flush().await.map_err(failed)?;
+            // Report delayed allocation/writeback failures to the sender
+            // before passing a supposedly complete image to the Raft worker.
+            file.sync_all().await.map_err(failed)?;
+            drop(file);
+            let snapshot = SnapshotImage::received(prefix, path);
             let resp = self
                 .0
                 .raft
