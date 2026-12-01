@@ -76,6 +76,7 @@ const HEARTBEAT_TICK: Duration = Duration::from_millis(500);
 const REFRESH_BATCH_INTERVAL: Duration = Duration::from_millis(1250);
 const PING_BATCH: usize = 4;
 const FOLLOWER_APPLY_WAIT: Duration = Duration::from_secs(5);
+const SQL_GROUP_SIZE: usize = 64;
 
 #[derive(Debug, PartialEq)]
 pub struct StrayQueryResult {
@@ -109,6 +110,7 @@ struct Inner {
     bootstrap: bool,
     sql_queue: tokio::sync::Mutex<std::collections::VecDeque<SqlRequest>>,
     sql_work: tokio::sync::Notify,
+    slow_local_write: std::sync::atomic::AtomicU64,
     membership_lock: tokio::sync::Mutex<()>,
     handoff_complete: tokio::sync::OnceCell<()>,
     links: Links,
@@ -436,6 +438,7 @@ impl Node {
             bootstrap,
             sql_queue: Default::default(),
             sql_work: Default::default(),
+            slow_local_write: Default::default(),
             membership_lock: Default::default(),
             repair_offers: Default::default(),
             copy_count: Default::default(),
@@ -2370,17 +2373,38 @@ impl Node {
             let leader = self.leader();
             let response = match leader {
                 Some(id) if id == self.id() => self.write_sql(statements.clone()).await,
-                Some(id) => self.0.links.get(id)?.call("write", &statements).await,
+                Some(id) => {
+                    if self.0.links.store.applied_index()
+                        < self
+                            .0
+                            .slow_local_write
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(not_connected("home is catching up to a committed write"));
+                    }
+                    self.0.links.get(id)?.call("write", &statements).await
+                }
                 None => Err(retry_write("leader election in progress")),
             };
             match response {
                 Ok((results, index)) => {
                     if leader != Some(self.id()) {
-                        self.0
-                            .links
-                            .store
-                            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
-                            .await?;
+                        let mut stop = self.0.stop.subscribe();
+                        let applied =
+                            self.0
+                                .links
+                                .store
+                                .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut stop);
+                        tokio::pin!(applied);
+                        tokio::select! {
+                            result = &mut applied => result?,
+                            _ = sleep(Duration::from_secs(1)) => {
+                                // This request still waits for its own commit. Subsequent
+                                // requests can be refused before modifying the leader.
+                                self.0.slow_local_write.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+                                applied.await?;
+                            }
+                        }
                     }
                     return Ok(results);
                 }
@@ -2389,6 +2413,16 @@ impl Node {
                 {
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_millis(250));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy
+                    ) =>
+                {
+                    // Election retries expired or the leader refused admission.
+                    // Report unavailability only at the application boundary.
+                    return Err(not_connected(e));
                 }
                 Err(e) => return Err(e),
             }
@@ -2427,10 +2461,23 @@ impl Node {
     ) -> Result<(crate::value::Results, u64)> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let mut stopped = self.0.stop.subscribe();
-        self.0.sql_queue.lock().await.push_back(SqlRequest {
-            statements: Arc::new(statements),
-            reply,
-        });
+        {
+            let mut queue = self.0.sql_queue.lock().await;
+            // At most one group waiting behind the group being committed.
+            if queue.len() >= SQL_GROUP_SIZE {
+                queue.retain(|r| !r.reply.is_closed());
+                if queue.len() >= SQL_GROUP_SIZE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ResourceBusy,
+                        "leader write queue full",
+                    ));
+                }
+            }
+            queue.push_back(SqlRequest {
+                statements: Arc::new(statements),
+                reply,
+            });
+        }
         self.0.sql_work.notify_one();
         tokio::select! {
             res=rx=>res.map_err(err)?,
@@ -2442,7 +2489,7 @@ impl Node {
             self.0.sql_work.notified().await;
             loop {
                 let mut queue = self.0.sql_queue.lock().await;
-                let len = queue.len().min(64);
+                let len = queue.len().min(SQL_GROUP_SIZE);
                 if len == 0 {
                     break;
                 }
@@ -3284,6 +3331,70 @@ async fn wan_cluster_configured(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exhausted_election_retries_report_service_unavailable() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader.stop().await.unwrap();
+    followers[0].stop().await.unwrap();
+    let isolated = &followers[1];
+    isolated.0.raft.trigger().elect(false).await.unwrap();
+    timeout(Duration::from_secs(12), async {
+        while isolated.leader().is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("isolated voter still reports the stopped leader");
+    let e = isolated
+        .execute_synced("CREATE TABLE absent(id INTEGER)", &[])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("leader election"), "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
+    isolated.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applying_sql_survives_a_brief_competing_wal_writer() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let home = &followers[1];
+    home.execute_synced("CREATE TABLE contended(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let writer = Connection::open(dir.path().join("slow/app.db")).unwrap();
+    // A RESTART checkpoint likewise holds the writer slot while waiting for readers.
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (_, index) = leader
+        .write_sql(vec![("INSERT INTO contended VALUES(42)".into(), vec![])])
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(350)).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    let applied = home
+        .0
+        .links
+        .store
+        .wait_applied(index, Duration::from_secs(2), &mut home.0.stop.subscribe())
+        .await;
+    assert!(
+        applied.is_ok(),
+        "apply={applied:?}, raft={:?}",
+        home.0.raft.metrics().borrow_watched().running_state
+    );
+    assert_eq!(
+        home.connection()
+            .unwrap()
+            .query_row("SELECT id FROM synchronized.contended", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    for n in followers {
+        n.stop().await.unwrap();
+    }
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coalesced_peer_return_and_roster_removal_wake_a_parked_copy() {
     let (_dir, leader, followers) = wan_cluster().await;
     let far = &followers[1];
@@ -3430,8 +3541,123 @@ async fn concurrent_synced_writes_append_once_and_apply_on_lagging_far_follower(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_home_refuses_new_work_until_its_confirmed_write_applies() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let home = &followers[1];
+    home.execute_synced("CREATE TABLE lagged(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let link = leader.0.links.get(home.id()).unwrap();
+    link.append_delay_ms
+        .store(2600, std::sync::atomic::Ordering::Relaxed);
+    let first = tokio::spawn({
+        let home = home.clone();
+        async move {
+            home.execute_synced("INSERT INTO lagged VALUES(1)", &[])
+                .await
+        }
+    });
+    timeout(Duration::from_secs(3), async {
+        while !leader
+            .connection()
+            .unwrap()
+            .prepare("SELECT 1 FROM synchronized.lagged WHERE id=1")
+            .unwrap()
+            .exists([])
+            .unwrap()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(1250)).await;
+    let error = timeout(
+        Duration::from_millis(350),
+        home.execute_synced("INSERT INTO lagged VALUES(2)", &[]),
+    )
+    .await
+    .expect("lagging home forwarded another write")
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+    assert!(
+        !leader
+            .connection()
+            .unwrap()
+            .prepare("SELECT 1 FROM synchronized.lagged WHERE id=2")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    link.append_delay_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    first.await.unwrap().unwrap();
+    home.execute_synced("INSERT INTO lagged VALUES(2)", &[])
+        .await
+        .unwrap();
+    for n in followers {
+        n.stop().await.unwrap();
+    }
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_sql_queue_refuses_excess_writes_before_proposing_them() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE busy(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    for follower in &followers {
+        leader
+            .0
+            .links
+            .get(follower.id())
+            .unwrap()
+            .append_delay_ms
+            .store(180, std::sync::atomic::Ordering::Relaxed);
+    }
+    let writes = (0..256).map(|id| {
+        let leader = &leader;
+        async move {
+            let result = leader
+                .execute_synced("INSERT INTO busy VALUES(?)", &[crate::Value::Integer(id)])
+                .await;
+            (id, result)
+        }
+    });
+    let mut rejected = Vec::new();
+    for (id, result) in join_all(writes).await {
+        if let Err(e) = result {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
+            assert!(e.to_string().contains("write queue full"));
+            rejected.push(id);
+        }
+    }
+    assert!(
+        !rejected.is_empty(),
+        "all 256 writes entered the unbounded queue"
+    );
+    let db = leader.connection().unwrap();
+    for id in rejected {
+        assert!(
+            !db.prepare_cached("SELECT 1 FROM synchronized.busy WHERE id=?")
+                .unwrap()
+                .exists([id])
+                .unwrap()
+        );
+    }
+    for n in followers {
+        n.stop().await.unwrap();
+    }
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_registrations_at_wan_rtt_confirm_and_read_locally() {
-    let (_dir, leader, followers) = wan_cluster_with(&["fsn", "ash", "hil", "sin"]).await;
+    let names: Vec<_> = (1..16).map(|i| format!("home-{i}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let (_dir, leader, followers) = wan_cluster_with(&names).await;
     leader
         .execute_synced(
             "CREATE TABLE registrations(name TEXT PRIMARY KEY,device BLOB NOT NULL); CREATE TABLE prekeys(name TEXT, kind INTEGER, n INTEGER, data BLOB, PRIMARY KEY(name,kind,n))",
@@ -3461,7 +3687,7 @@ async fn concurrent_registrations_at_wan_rtt_confirm_and_read_locally() {
     };
     let before = applied();
     let registrations = (0..64).map(|i| {
-        let n = &followers[i % 4];
+        let n = &followers[i % followers.len()];
         async move {
             let name = format!("name-{i}");
             let mut registration = vec![(
@@ -3526,6 +3752,27 @@ async fn replication_reads_a_byte_limited_prefix_including_an_oversized_entry() 
         .await
         .unwrap();
     let mut indices = vec![];
+    for _ in 0..4 {
+        let (_, index) = leader
+            .write_sql(vec![(
+                "INSERT INTO pages(data) VALUES(zeroblob(57000))".to_owned(),
+                vec![],
+            )])
+            .await
+            .unwrap();
+        indices.push(index);
+    }
+    let mut store = leader.0.links.store.clone();
+    let registrations = store
+        .limited_get_log_entries(indices[0], indices[3] + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        registrations.len(),
+        4,
+        "registration catch-up issued one durable append per account"
+    );
+    indices.clear();
     for size in [700000, 700000, 1500000] {
         let (_, index) = leader
             .write_sql(vec![(
@@ -3536,7 +3783,6 @@ async fn replication_reads_a_byte_limited_prefix_including_an_oversized_entry() 
             .unwrap();
         indices.push(index);
     }
-    let mut store = leader.0.links.store.clone();
     let end = indices.last().unwrap() + 1;
     for index in indices {
         assert_eq!(

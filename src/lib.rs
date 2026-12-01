@@ -48,6 +48,7 @@ pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
         Code::DeadlineExceeded => ErrorKind::TimedOut,
         Code::Unavailable | Code::Cancelled => ErrorKind::NotConnected,
         Code::Aborted => ErrorKind::WouldBlock,
+        Code::ResourceExhausted => ErrorKind::ResourceBusy,
         _ => ErrorKind::Other,
     };
     std::io::Error::new(kind, status.to_string())
@@ -55,6 +56,7 @@ pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
 pub(crate) fn io_to_status(e: std::io::Error) -> tonic::Status {
     match e.kind() {
         std::io::ErrorKind::WouldBlock => tonic::Status::aborted(e.to_string()),
+        std::io::ErrorKind::ResourceBusy => tonic::Status::resource_exhausted(e.to_string()),
         std::io::ErrorKind::NotFound => tonic::Status::not_found(e.to_string()),
         std::io::ErrorKind::TimedOut => tonic::Status::deadline_exceeded(e.to_string()),
         std::io::ErrorKind::NotConnected

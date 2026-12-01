@@ -469,7 +469,7 @@ impl RaftNetworkV2<C> for Link {
     }
 }
 
-const APPEND_FRAME: usize = 256 << 10;
+pub(crate) const APPEND_FRAME: usize = 256 << 10;
 
 fn append_frames(packet: Packet) -> impl Stream<Item = Packet> {
     futures_util::stream::unfold((packet.data, 0), |(data, offset)| async move {

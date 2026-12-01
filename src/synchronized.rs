@@ -160,6 +160,10 @@ impl Store {
         })
     }
 
+    pub fn applied_index(&self) -> u64 {
+        *self.applied_watch.borrow()
+    }
+
     pub async fn wait_applied(
         &self,
         index: u64,
@@ -195,7 +199,7 @@ impl Store {
             let base = meta(&meta_db, "sql_index")?.unwrap_or(0);
             let mut app = store.app.lock().unwrap();
             drop(meta_db);
-            app.execute_batch("BEGIN").map_err(err)?;
+            app.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
             let mut commands = Vec::new();
             let mut replies = Vec::new();
             let mut bytes = 0;
@@ -955,7 +959,8 @@ impl RaftLogReader<C> for Store {
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> Result<Vec<EntryOf<C>>> {
         // A stream can pipeline pages. Keep a large changeset on its own
         // rather than making the next application wait behind a megabyte.
-        self.log_entries(start..end, 64 << 10).await
+        self.log_entries(start..end, crate::mesh::APPEND_FRAME)
+            .await
     }
     async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>> {
         let meta_db = self.meta.clone();
@@ -1146,8 +1151,13 @@ impl RaftStateMachine<C> for Store {
                 let mut c = store.meta.lock().unwrap();
                 let mut app = store.app.lock().unwrap();
                 let _subscriptions = store.events.writing();
-                let tx = c.transaction().map_err(err)?;
-                let app_tx = app.transaction().map_err(err)?;
+                // RESTART checkpoints can briefly hold either WAL's writer lock.
+                // A deferred read-to-write upgrade can fail immediately with BUSY,
+                // which Raft treats as a fatal apply error. Reserve both slots in
+                // the same order as the connection locks, before reading.
+                let immediate = rusqlite::TransactionBehavior::Immediate;
+                let tx = c.transaction_with_behavior(immediate).map_err(err)?;
+                let app_tx = app.transaction_with_behavior(immediate).map_err(err)?;
                 let mut updated_roster = None;
                 let mut pending = Vec::new();
                 let mut replies = Vec::new();
