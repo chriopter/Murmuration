@@ -331,6 +331,8 @@ impl Node {
         }
         .validate()
         .map_err(err)?;
+        let (stop, mut rx) = watch::channel(false);
+        store.wait_for_writers_until_stop(&rx)?;
         let raft = Group::new(
             peer.id,
             Arc::new(settings),
@@ -340,7 +342,6 @@ impl Node {
         )
         .await
         .map_err(err)?;
-        let (stop, mut rx) = watch::channel(false);
         target.draining = roster.is_retired(peer.id);
         let relations = target.tables.clone();
         let target = Arc::new(Mutex::new(target));
@@ -3355,6 +3356,16 @@ async fn exhausted_election_retries_report_service_unavailable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn applying_sql_survives_a_brief_competing_wal_writer() {
+    apply_after_competing_writer(Duration::from_millis(350)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applying_sql_recovers_after_a_long_competing_wal_writer() {
+    apply_after_competing_writer(Duration::from_millis(5600)).await;
+}
+
+#[cfg(test)]
+async fn apply_after_competing_writer(hold: Duration) {
     let (dir, leader, followers) = wan_cluster().await;
     let home = &followers[1];
     home.execute_synced("CREATE TABLE contended(id INTEGER PRIMARY KEY)", &[])
@@ -3367,7 +3378,14 @@ async fn applying_sql_survives_a_brief_competing_wal_writer() {
         .write_sql(vec![("INSERT INTO contended VALUES(42)".into(), vec![])])
         .await
         .unwrap();
-    sleep(Duration::from_millis(350)).await;
+    sleep(hold).await;
+    assert!(home.0.links.store.applied_index() < index);
+    assert_eq!(
+        writer
+            .query_row("SELECT count(*) FROM contended", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     writer.execute_batch("ROLLBACK").unwrap();
     let applied = home
         .0
@@ -3388,6 +3406,9 @@ async fn applying_sql_survives_a_brief_competing_wal_writer() {
             .unwrap(),
         42
     );
+    home.execute_synced("INSERT INTO contended VALUES(43)", &[])
+        .await
+        .unwrap();
     for n in followers {
         n.stop().await.unwrap();
     }

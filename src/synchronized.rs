@@ -160,6 +160,26 @@ impl Store {
         })
     }
 
+    /// Once Raft is running, a busy writer is a stall, not a storage failure.
+    /// SQLite runs this on the blocking storage thread, before it acquires
+    /// the lock. Never re-run a partially applied batch or its responders.
+    pub fn wait_for_writers_until_stop(&self, stop: &watch::Receiver<bool>) -> Result<()> {
+        for db in [&self.meta, &self.app] {
+            let stop = stop.clone();
+            db.lock()
+                .unwrap()
+                .busy_handler(Some(move |attempt: i32| {
+                    if *stop.borrow() || stop.has_changed().is_err() {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis((attempt as u64 + 1).min(50)));
+                    true
+                }))
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub fn applied_index(&self) -> u64 {
         *self.applied_watch.borrow()
     }
@@ -1150,7 +1170,6 @@ impl RaftStateMachine<C> for Store {
             tokio::task::spawn_blocking(move || {
                 let mut c = store.meta.lock().unwrap();
                 let mut app = store.app.lock().unwrap();
-                let _subscriptions = store.events.writing();
                 // RESTART checkpoints can briefly hold either WAL's writer lock.
                 // A deferred read-to-write upgrade can fail immediately with BUSY,
                 // which Raft treats as a fatal apply error. Reserve both slots in
@@ -1158,6 +1177,7 @@ impl RaftStateMachine<C> for Store {
                 let immediate = rusqlite::TransactionBehavior::Immediate;
                 let tx = c.transaction_with_behavior(immediate).map_err(err)?;
                 let app_tx = app.transaction_with_behavior(immediate).map_err(err)?;
+                let _subscriptions = store.events.writing();
                 let mut updated_roster = None;
                 let mut pending = Vec::new();
                 let mut replies = Vec::new();
