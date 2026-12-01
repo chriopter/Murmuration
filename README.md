@@ -153,6 +153,54 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 - **Remove:** `murmur remove <id>`.
 - **Update:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
 
+#### What is not protected
+
+- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and invite or remove nodes. Encrypt and sign what must survive that in your app.
+
+</details>
+
+<details>
+<summary><b>Sync service</b></summary>
+
+What travels between the nodes, all of it over the one mutual-TLS port.
+
+#### Synced tables: to every node, through the leader
+
+| Field | What it is |
+|---|---|
+| log position | leader term and index: the one order every node applies |
+| SQL base | the SQL index a write was prepared on; if another write came first, it is prepared again |
+| schema change | the SQL text of `CREATE`, `ALTER`, `DROP` |
+| row change | a SQLite changeset. Insert and delete: all columns. Update: the primary key and, for each changed column, its old and new value |
+
+A node that is too far behind gets a snapshot instead: the whole `app.db`, its SQL index and the member list.
+
+#### Stray tables: only to the nodes that hold the row
+
+| Field | What it is |
+|---|---|
+| id | table and row id, never reused |
+| value | the row's columns as JSON |
+| file | the row's file, streamed after the row (only if it has one) |
+| nodes | the node ids the app named, or none: then the holders follow from a hash of the row id |
+| written | time of the write |
+| deleted | time of the delete. The value and the file are removed, the rest stays as a tombstone |
+
+A repair sends only id and deleted first; the other node asks for what it does not have.
+
+#### Member list: to every node, through the leader
+
+| Field | What it is |
+|---|---|
+| member | id, name, zone, address, public key |
+| removed keys | keys of removed nodes; they need a new invite to come back |
+| invites | public key and expiry of every open invite |
+| heirs and names | which node took over a removed node's rows, and which node a name means |
+
+#### Not synced
+
+Local tables (`local.db`), each node's private key and its config file. A node also keeps its own notes on which copies it still owes.
+
 </details>
 
 <details>
