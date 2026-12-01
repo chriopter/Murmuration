@@ -16,7 +16,7 @@ I needed a distributed SQLite for the messenger Yo. Messages should go straight 
 <p align="center"><img src="docs/modes.svg?v=008eb3a7" width="770" alt="synced: the writing node sends to the leader, the leader to all nodes. stray: the writing node keeps it, parity copies it to some nodes, files included. local: stays on the writing node."></p>
 
 - 👑 **Synced:** Raft-agreed by all nodes. Unique, slower; scales reads. E.g. user names.
-- 🕊️ **Stray:** write-once, instant local write, background copies; scales linearly with parity, reads without. E.g. messages.
+- 🕊️ **Stray:** write-once, instant local write, background copies; scales with parity (measured below), reads without. E.g. messages.
   - ⚖️ **Parity:** `parity.nodes` / `parity.share` (0.3 = 30 %), higher wins; round robin; default all nodes
   - 📍 **Placement:** `parity.zones` (eu, us); the app names nodes per write, e.g. the recipient's
   - 🔎 **Reads:** Murmur finds any record in one hop, wherever it is placed
@@ -58,9 +58,27 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 ### Performance
 
-<img src="docs/performance.svg?v=c6310351" width="878" alt="stray with parity (2 copies, 2 zones): rows per second grow with nodes, 2.4k on 1 node to 30k on 16 (Hetzner). stray on one node without parity against plain SQLite: read by id 92 %, writes one by one 86 %, 64 at once 73 %. synced: agreed via the leader, more nodes do not make these writes faster.">
+<img src="docs/hammer.svg?v=138b1112" width="946" alt="Hammer on 16 Hetzner nodes with two kill -9. Murmur 6699dd1, clean links: accepted 1,111,276, lost 0, failed sends 22,651, worst p99 516.1 ms, most copies owed by one node 196. Murmur 9078f29, clean links: accepted 1,111,316, lost 0, failed sends 22,662, worst p99 529.5 ms, most copies owed by one node 13,612. Murmur 9078f29, lossy link: accepted 1,110,711, lost 0, failed sends 22,680, worst p99 6,654.0 ms, most copies owed by one node 391. Rows per second on 6699dd1, two passes: 7,009 and 6,876 on 4 nodes, 13,366 and 13,243 on 8, 17,654 and 17,619 on 12, 22,373 and 22,130 on 16, below the linear line.">
 
-Only **stray** grows with nodes: a write lands on one node and its copies follow in the background, so each node adds about the same throughput and the write never waits for a copy. **Synced** writes all pass the leader, so more nodes do not make them faster. Measured with the Yo hub, each message a stray row with 2 copies in 2 zones, constant load per node, 0 errors in every point. Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`; "64 at once" is 64 callers against one group-commit writer. Data and generator: [docs/bench](docs/bench); rerun with `cargo test --release --test vanilla_vs_murmur -- --ignored --nocapture`.
+16 Hetzner nodes (2 vCPU) in six places ran the Yo hub on Murmur. Four load hosts sent 45 messages per second on each of 28 routes for 15 minutes, 2 copies per message. `kill -9` hit one node in Ashburn, then the leader in Falkenstein; both restarted after a minute. Three runs on two Murmur commits:
+
+| | 6699dd1, clean links | 9078f29, clean links | 9078f29, lossy link |
+|---|---:|---:|---:|
+| accepted / **lost** / received twice | 1,111,276 / **0** / 0 | 1,111,316 / **0** / 0 | 1,110,711 / **0** / 0 |
+| failed sends, all through the killed nodes | 22,651 | 22,662 | 22,680 |
+| skipped by the load host (late, or 16 sends open) | 73 | 22 | 609 |
+| worst route p99 | 516.1 ms | 529.5 ms | 6,654 ms |
+| slowest message, through a killed node | 62.3 s | 62.3 s | 62.3 s |
+| most copies owed by one node | 196 | 13,612 | 391 |
+
+- **Links:** 400 pings each from one Hillsboro node to five others, before and after. Clean: 0 % lost. Lossy: 8.25 % and 5.5 % to Singapore. Loss during the test was not measured.
+- **Backlog:** the 13,612 is one sample, 8 s after the leader's restart; the next was 17. Cause unknown. Nodes were sampled every 9 to 12 s, so shorter spikes may be missing.
+- **Received twice** is counted until the run's drain ended; a later repeat would not show.
+- **Scaling is sublinear:** about **3.2x the rows on 4x the nodes** (6699dd1, two passes: 7,009 and 6,876 rows/s on 4 nodes, 22,373 and 22,130 on 16; 0 errors). Send-only, 60 s per step, each load host sends only within its region, and the machine mix changes with size. The lossy run has only its 4-node steps: at 8 a CPU sample was missing.
+
+<img src="docs/performance.svg?v=99572d34" width="878" alt="stray on one node without parity against plain SQLite: read by id 92 %, writes one by one 86 %, 64 at once 73 %. synced: agreed via the leader, more nodes do not make these writes faster.">
+
+**Synced** writes all pass the leader, so more nodes do not make them faster. Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`. Data and generators: [docs/bench](docs/bench).
 
 ## Setup and configuration
 
