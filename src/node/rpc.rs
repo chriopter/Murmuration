@@ -579,6 +579,16 @@ impl Node {
                 reply!(())
             }
             "ping" => reply!(()),
+            // Only the leader names a read point; a follower asked sends the caller on.
+            "read_index" => {
+                if self.leader() != Some(self.id()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "forward to leader: not the leader",
+                    ));
+                }
+                reply!(self.read_point().await?)
+            }
             "staying" => reply!(!self.0.departing.load(std::sync::atomic::Ordering::SeqCst)),
             "probe" => reply!(self.witness(arg!()).await?),
             "append" => {

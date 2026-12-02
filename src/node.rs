@@ -117,6 +117,10 @@ struct Inner {
     handoff_complete: tokio::sync::OnceCell<()>,
     // Why it stopped on its own; set once.
     fault: std::sync::OnceLock<String>,
+    // Read points: one round at a time; whoever arrives while one runs shares the next.
+    read_rounds: tokio::sync::Mutex<()>,
+    read_started: std::sync::atomic::AtomicU64,
+    read_done: Mutex<ReadDone>,
     // Told by a member that the mesh has removed this node.
     removed: std::sync::atomic::AtomicBool,
     departing: std::sync::atomic::AtomicBool,
@@ -542,6 +546,9 @@ impl Node {
             copy_count: Default::default(),
             handoff_complete: Default::default(),
             fault: Default::default(),
+            read_rounds: Default::default(),
+            read_started: Default::default(),
+            read_done: Mutex::new((0, Ok(0))),
             removed: Default::default(),
             departing: Default::default(),
             links,
@@ -658,6 +665,91 @@ impl Node {
         sync_io(|| attached(&self.0.cfg.node.data_dir))
     }
     /// Retired from the mesh (a leave under way): its synced copy no longer follows, so its reads are stale.
+    /// A linearizable read point, on any member, without a log entry. Once it returns, every write confirmed
+    /// anywhere before it was called is applied here, so a read on this node that follows sees it. The leader
+    /// confirms its office with a majority (Raft ReadIndex) and names its commit index; this node waits until it has
+    /// applied that index. Fails like a write when no majority answers the leader (`TimedOut`, after 4 s) or no
+    /// leader is reachable (`NotConnected`), and with `NotConnected` when this node cannot catch up within 5 s.
+    /// Callers that arrive while a round runs share the next one.
+    pub async fn read_barrier(&self) -> Result<()> {
+        self.read_point().await.map(|_| ())
+    }
+    pub(super) async fn read_point(&self) -> Result<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A round that began before this call may have taken its index before a write this caller saw confirmed:
+        // only a round that begins after it counts.
+        let wanted = self.0.read_started.load(SeqCst) + 1;
+        let _round = self.0.read_rounds.lock().await;
+        {
+            let (round, result) = &*self.0.read_done.lock().unwrap();
+            if *round >= wanted {
+                return result
+                    .clone()
+                    .map_err(|(kind, text)| std::io::Error::new(kind, text));
+            }
+        }
+        let round = self.0.read_started.fetch_add(1, SeqCst) + 1;
+        let result = self.read_round().await;
+        *self.0.read_done.lock().unwrap() = (
+            round,
+            result
+                .as_ref()
+                .copied()
+                .map_err(|e| (e.kind(), e.to_string())),
+        );
+        result
+    }
+    async fn read_round(&self) -> Result<u64> {
+        let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS + 1000);
+        loop {
+            let leader = self.leader();
+            let index = match leader {
+                Some(id) if id == self.id() => self.leader_read_index().await,
+                Some(id) => {
+                    let link = self.0.links.get(id)?;
+                    let ask = link.call::<_, u64>("read_index", &());
+                    match tokio::time::timeout_at(deadline.into(), ask).await {
+                        Ok(answer) => answer,
+                        Err(_) => Err(timed_out("the leader gave no read point in time")),
+                    }
+                }
+                None => Err(retry_write("leader election in progress")),
+            };
+            match index {
+                Ok(index) => {
+                    if leader != Some(self.id()) {
+                        self.0
+                            .links
+                            .store
+                            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+                            .await?;
+                    }
+                    return Ok(index);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(not_connected(format!("no leader gives a read point: {e}")));
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // The leader's commit index, once a majority confirmed that it still leads, and applied here.
+    pub(super) async fn leader_read_index(&self) -> Result<u64> {
+        use openraft::error::{LinearizableReadError, RaftError};
+        tokio::select! {
+            read = self.0.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex) => match read {
+                Ok(read) => Ok(read.log_id().index),
+                Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
+                    Err(retry_write(format!("forward to leader: {f}")))
+                }
+                Err(e) => Err(not_connected(e)),
+            },
+            e = self.lost_majority() => Err(e),
+        }
+    }
     /// Why this node stopped on its own while it ran; `None` while it runs, and after `stop()`. Once set it stays
     /// set, and its kind is `PermissionDenied`: starting the same data dir again is refused too. The cases: its
     /// data dir turned out to be an older copy (the text is the one start gives), or it was removed from the mesh
@@ -3149,6 +3241,9 @@ fn sync_io<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+// The last read round: its number, and the index it gave or why it failed.
+type ReadDone = (u64, std::result::Result<u64, (std::io::ErrorKind, String)>);
+
 fn retry_write(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string())
 }
@@ -4564,6 +4659,158 @@ async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
         started.elapsed()
     );
     leader.stop().await.unwrap();
+}
+
+// Requests and replies from one node to another that never arrive (per mille).
+#[cfg(test)]
+fn cut(from: &Node, to: &Node, rate: u64) {
+    let link = from.0.links.get(to.id()).unwrap();
+    link.lost[0].store(rate, std::sync::atomic::Ordering::Relaxed);
+    link.lost[1].store(rate, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_passes_the_read_barrier_only_after_it_applied_what_was_confirmed() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let behind = &followers[0];
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    behind.read_barrier().await.unwrap();
+    // Held on a thread of its own, so that no lock is held across an await here.
+    let hold = {
+        let store = behind.0.links.store.clone();
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        std::thread::spawn(move || {
+            let _apply = store.hold_apply();
+            held.0.send(()).unwrap();
+            let _ = release.1.recv();
+        });
+        held.1.recv().unwrap();
+        release.0
+    };
+    leader
+        .execute_synced("INSERT INTO t VALUES(1)", &[])
+        .await
+        .unwrap();
+    let barrier = behind.read_barrier();
+    tokio::pin!(barrier);
+    assert!(
+        timeout(Duration::from_secs(1), &mut barrier).await.is_err(),
+        "passed the barrier before it applied a confirmed write"
+    );
+    drop(hold);
+    timeout(Duration::from_secs(5), barrier)
+        .await
+        .expect("barrier hangs")
+        .unwrap();
+    let rows: i64 = behind
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_cannot_pass_the_read_barrier() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    leader.read_barrier().await.unwrap();
+    for f in &followers {
+        cut(&leader, f, 1000);
+        cut(f, &leader, 1000);
+    }
+    // The others elect a leader and confirm a write the old one cannot see.
+    let other = timeout(Duration::from_secs(15), async {
+        loop {
+            for f in &followers {
+                if f.leader() == Some(f.id())
+                    && f.execute_synced("INSERT INTO t VALUES(1)", &[])
+                        .await
+                        .is_ok()
+                {
+                    return f;
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no new leader");
+    assert!(other.id() != leader.id());
+    let started = Instant::now();
+    let passed = leader.read_barrier().await;
+    let error = passed.expect_err("a cut-off leader passed the barrier on its old copy");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::NotConnected
+        ),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_cut_off_from_its_leader_fails_the_read_barrier_in_time() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let away = &followers[0];
+    away.read_barrier().await.unwrap();
+    cut(away, &leader, 1000);
+    cut(&leader, away, 1000);
+    let started = Instant::now();
+    let error = away
+        .read_barrier()
+        .await
+        .expect_err("passed without its leader");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::NotConnected
+        ),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_that_arrive_together_share_one_read_round() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (_dir, leader, followers) = wan_cluster().await;
+    for node in [&followers[0], &leader] {
+        node.read_barrier().await.unwrap();
+        let before = node.0.read_started.load(SeqCst);
+        let all = join_all((0..20).map(|_| node.read_barrier())).await;
+        assert!(all.iter().all(Result::is_ok), "{all:?}");
+        let rounds = node.0.read_started.load(SeqCst) - before;
+        // The first caller's round, and the one that all others share.
+        assert!(rounds <= 2, "{rounds} rounds for 20 callers");
+    }
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

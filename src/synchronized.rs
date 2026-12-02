@@ -189,6 +189,12 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps this store from applying anything while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_apply(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.meta.lock().unwrap()
+    }
+
     pub fn applied_index(&self) -> u64 {
         *self.applied_watch.borrow()
     }

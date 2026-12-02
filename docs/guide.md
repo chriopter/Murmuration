@@ -190,6 +190,7 @@ Use it to wake long polls when a row arrives on this node.
 ```rust
 node.id();            // this node
 node.leader();        // current leader, if any
+node.read_barrier().await?; // every synced write confirmed before is visible to local reads now
 node.members();       // every node: id, name, zone, live
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
