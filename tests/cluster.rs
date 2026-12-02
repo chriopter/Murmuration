@@ -2989,10 +2989,10 @@ async fn a_tombstone_outlives_members_that_are_away_and_just_back() {
         &c,
         "UPDATE stray.records SET deleted=1 WHERE deleted IS NOT NULL",
     );
-    let _ = c.nodes[..2].iter().try_for_each(|n| {
+    for n in &c.nodes[..2] {
         let aged = "UPDATE stray.__murm_contact SET clear=0";
-        n.connection().unwrap().execute(aged, []).map(|_| ())
-    });
+        assert_eq!(n.connection().unwrap().execute(aged, []).unwrap(), 2);
+    }
     sleep(Duration::from_secs(6)).await;
     assert_eq!(tombstones(&c), 2, "expired while a member was away");
     c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
@@ -3007,19 +3007,15 @@ async fn a_tombstone_outlives_members_that_are_away_and_just_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_removed_a_day_ago_may_not_bring_its_rows_back() {
     let mut c = Cluster::configured(4, TWO_COPY_MAIL).await;
-    for hours in [1, 25] {
+    // Just before and just after the end of the 23 hours, by the removal time every member shares.
+    for hours in [22, 24] {
         c.nodes[3].stop().await.unwrap();
         c.nodes[0].remove("peer-3").await.unwrap();
-        let aged = format!(
-            "UPDATE stray.__murm_contact SET gone=gone-{} WHERE gone IS NOT NULL",
-            hours * 3600
-        );
-        let _ = c.nodes[0].connection().unwrap().execute(&aged, []);
-        sleep(Duration::from_secs(3)).await;
+        age_removals(&mut c, hours * 3600).await;
         let token = c.nodes[0].invite().await.unwrap();
         let joined = Node::join(c.cfg[3].clone(), &token).await;
         match (hours, joined) {
-            (1, joined) => {
+            (22, joined) => {
                 c.nodes[3] = joined.unwrap();
                 eventually(|| c.nodes[3].leader().is_some()).await;
             }
@@ -3028,6 +3024,42 @@ async fn a_node_removed_a_day_ago_may_not_bring_its_rows_back() {
         }
     }
     c.finish().await;
+}
+
+// Sets every removal time in the member list of the first three nodes `secs` back (they restart for it).
+async fn age_removals(c: &mut Cluster, secs: u64) {
+    for n in &c.nodes[..3] {
+        n.stop().await.unwrap();
+    }
+    let mut aged = 0;
+    for cfg in &c.cfg[..3] {
+        let db = rusqlite::Connection::open(cfg.node.data_dir.join("synchronized.db")).unwrap();
+        let data: Vec<u8> = db
+            .query_row("SELECT value FROM raft_meta WHERE key='roster'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut roster: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        for (key, at) in roster["aliases"].as_object_mut().unwrap().iter_mut() {
+            if key.starts_with("removed at:") {
+                *at = (at.as_u64().unwrap() - secs).into();
+                aged += 1;
+            }
+        }
+        let data = serde_json::to_vec(&roster).unwrap();
+        db.execute("UPDATE raft_meta SET value=? WHERE key='roster'", [data])
+            .unwrap();
+    }
+    assert!(aged >= 3, "no removal time to age");
+    let started = join_all(c.cfg[..3].iter().map(|cfg| Node::start(cfg.clone()))).await;
+    for (i, n) in started.into_iter().enumerate() {
+        c.nodes[i] = n.unwrap();
+    }
+    eventually(|| {
+        let leader = c.nodes[0].leader();
+        leader.is_some() && c.nodes[..3].iter().all(|n| n.leader() == leader)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

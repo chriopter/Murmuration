@@ -127,6 +127,18 @@ pub(crate) type RepairDelta<'a> =
 const TOMBSTONE: i64 = 24 * 60 * 60;
 const RETURN_MIN: i64 = 60;
 const RETURN_MAX: i64 = 12 * 60 * 60;
+// A removed node may come back with its data dir, or hand over what it holds, this long after its removal; and
+// every tombstone stays this long after a removal, which leaves what it handed over a day to reach its holders.
+const MAY_RETURN: i64 = 23 * 60 * 60;
+const REMOVAL_HOLD: i64 = 48 * 60 * 60;
+
+/// Whether a removed member may still bring back what it held: every row deleted since still has its tombstone.
+/// `removals` are the leader's times of them, the same on every member.
+pub(crate) fn may_return(removals: &BTreeMap<u64, i64>, peer: u64) -> bool {
+    removals
+        .get(&peer)
+        .is_some_and(|at| now() - at < MAY_RETURN)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -149,6 +161,8 @@ pub(crate) struct Target {
     pub single_member: bool,
     // Members reachable when last asked.
     present: std::collections::BTreeSet<u64>,
+    // The wall clock at the last look at the members, with the monotonic clock then: a jump between them shows.
+    clock: Option<(i64, std::time::Instant)>,
     last_group: Option<std::time::Instant>,
     // Lowest committed queue slot touched since the lane last woke.
     pub dirty: std::sync::Arc<[std::sync::atomic::AtomicI64; 2]>,
@@ -287,6 +301,7 @@ impl Target {
         Ok(Self {
             single_member: false,
             present: Default::default(),
+            clock: None,
             last_group: None,
             dirty: std::sync::Arc::new([i64::MAX.into(), i64::MAX.into()]),
             draining: false,
@@ -347,6 +362,7 @@ impl Target {
         Ok(Self {
             single_member: false,
             present: Default::default(),
+            clock: None,
             last_group: None,
             dirty: self.dirty.clone(),
             draining: false,
@@ -1444,11 +1460,10 @@ impl Target {
         let (slot, failed) = self.handover()?;
         let mut rest: u64 = self
             .db
-            .query_row(
-                "SELECT count(*) FROM records WHERE deleted IS NULL AND slot>?",
-                [slot],
-                |r| r.get::<_, i64>(0).map(|n| n as u64),
-            )
+            // Tombstones too: a delete confirmed here while cut off is handed over like a row.
+            .query_row("SELECT count(*) FROM records WHERE slot>?", [slot], |r| {
+                r.get::<_, i64>(0).map(|n| n as u64)
+            })
             .map_err(err)?;
         for relation in self.tables.values().filter(|t| t.compact) {
             let sql = format!("SELECT count(*) FROM {} WHERE _rowid_ < ?", relation.table);
@@ -1463,11 +1478,14 @@ impl Target {
     }
     /// Only a tombstone keeps a copy that comes back from being taken for a row. A member out of reach may bring
     /// one, so none expires meanwhile, nor for as long again after its return (the copies come back first), nor
-    /// for a day after a member was removed, which is how long it may join again with its data dir.
+    /// for two days after a member was removed: it may join again with its data dir, or hand over what it holds,
+    /// for 23 hours, and what it hands over gets another day to reach the holders. The removal times are the
+    /// leader's, from the log: every member judges by the same ones, also one that was away or joined later.
     fn all_copies_seen(
         &self,
         present: &std::collections::BTreeSet<u64>,
         members: &[u64],
+        removals: &BTreeMap<u64, i64>,
         now: i64,
     ) -> Result<bool> {
         let saved = self
@@ -1501,8 +1519,11 @@ impl Target {
             let (last, clear) = match saved.get(&peer) {
                 Some(&(last, clear, None)) => (last, clear),
                 // Joined, or joined again with what it held when it was removed.
-                known => {
-                    let wait = if known.is_some() {
+                _ => {
+                    let wait = if removals
+                        .get(&peer)
+                        .is_some_and(|at| now - at < REMOVAL_HOLD)
+                    {
                         RETURN_MAX
                     } else {
                         RETURN_MIN
@@ -1526,49 +1547,53 @@ impl Target {
                 seen &= clear <= now;
             }
         }
-        for (&peer, &(last, clear, gone)) in &saved {
-            if members.contains(&peer) {
-                continue;
-            }
-            match gone {
-                None => {
-                    save(peer, last, clear, Some(now))?;
-                    seen = false;
-                }
-                Some(gone) if now - gone < TOMBSTONE => seen = false,
-                Some(_) => {
-                    self.db
-                        .prepare_cached("DELETE FROM __murm_contact WHERE peer=?")
-                        .map_err(err)?
-                        .execute([peer as i64])
-                        .map_err(err)?;
-                }
+        // A member no more: the removal times hold its tombstones (the column `gone` is no longer written).
+        for &peer in saved.keys() {
+            if !members.contains(&peer) {
+                self.db
+                    .prepare_cached("DELETE FROM __murm_contact WHERE peer=?")
+                    .map_err(err)?
+                    .execute([peer as i64])
+                    .map_err(err)?;
             }
         }
+        seen &= removals.values().all(|at| now - at >= REMOVAL_HOLD);
         Ok(seen)
     }
-    /// Whether every row deleted since this member was removed still has its tombstone. An hour is left for nodes
-    /// that noticed the removal at another time.
-    pub fn may_return(&self, peer: u64) -> Result<bool> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __murm_contact WHERE peer=? AND coalesce(gone,?2)>?2-?3)",
-                params![peer as i64, now(), TOMBSTONE - 3600],
-                |r| r.get(0),
-            )
-            .map_err(err)
-    }
-    /// `members` and `live` without this node.
-    pub fn note_members(&mut self, members: &[u64], live: &[u64]) -> Result<bool> {
+    /// `members` and `live` without this node; `removals` from the roster.
+    pub fn note_members(
+        &mut self,
+        members: &[u64],
+        live: &[u64],
+        removals: &BTreeMap<u64, i64>,
+    ) -> Result<bool> {
+        let now = now();
+        // A wall clock set forward makes every tombstone look older than it is: count every member as just back,
+        // which holds them for as long as the jump (up to 12 hours).
+        if let Some((wall, mono)) = self.clock
+            && now - wall > mono.elapsed().as_secs() as i64 + RETURN_MIN
+        {
+            tracing::warn!(
+                jump = now - wall,
+                "the clock was set forward; tombstones are kept longer"
+            );
+            self.present.clear();
+        }
+        self.clock = Some((now, std::time::Instant::now()));
         let present = live.iter().copied().collect();
         let tx = self.db.unchecked_transaction().map_err(err)?;
-        let seen = self.all_copies_seen(&present, members, now())?;
+        let seen = self.all_copies_seen(&present, members, removals, now)?;
         tx.commit().map_err(err)?;
         self.present = present;
         Ok(seen)
     }
-    pub fn expire(&mut self, members: &[u64], live: &[u64]) -> Result<()> {
-        if !self.note_members(members, live)? {
+    pub fn expire(
+        &mut self,
+        members: &[u64],
+        live: &[u64],
+        removals: &BTreeMap<u64, i64>,
+    ) -> Result<()> {
+        if !self.note_members(members, live, removals)? {
             return Ok(());
         }
         let tx = self.db.transaction().map_err(err)?;
@@ -2113,4 +2138,42 @@ fn sigkill_preserves_home_work_across_completion_and_wake() {
             2
         );
     }
+}
+
+#[test]
+fn tombstones_wait_for_removals_and_for_a_clock_set_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let none = BTreeMap::new();
+    let clear = |t: &Target, peer: i64| {
+        t.db.query_row(
+            "SELECT clear-? FROM __murm_contact WHERE peer=?",
+            [now(), peer],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    // Member 1 is new, then in reach for long enough.
+    assert!(!t.note_members(&[1], &[1], &none).unwrap());
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    assert!(t.note_members(&[1], &[1], &none).unwrap());
+    // Member 9 was removed: two days by the leader's time, whenever this node heard of it.
+    let removed = |hours: i64| BTreeMap::from([(9, now() - hours * 3600)]);
+    assert!(!t.note_members(&[1], &[1], &removed(47)).unwrap());
+    assert!(t.note_members(&[1], &[1], &removed(49)).unwrap());
+    // Member 9 back with its data dir: the wait of a returning member, not of a new one.
+    assert!(!t.note_members(&[1, 9], &[1, 9], &removed(1)).unwrap());
+    assert!(clear(&t, 9) > 11 * 3600);
+    t.db.execute("DELETE FROM __murm_contact WHERE peer=9", [])
+        .unwrap();
+    // As if the wall clock had jumped a day ahead since the last look, in no time.
+    let (wall, mono) = t.clock.unwrap();
+    t.clock = Some((wall - 86_400, mono));
+    t.db.execute("UPDATE __murm_contact SET last=last-86400", [])
+        .unwrap();
+    assert!(
+        !t.note_members(&[1], &[1], &none).unwrap(),
+        "tombstones may expire right after the clock jumped"
+    );
+    assert!(clear(&t, 1) > 11 * 3600, "{}", clear(&t, 1));
 }

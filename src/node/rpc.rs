@@ -517,12 +517,10 @@ impl Node {
         roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
     }
     async fn require_may_return(&self, id: u64) -> std::result::Result<(), Status> {
-        match self.with_target(move |t| t.may_return(id)).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(failed(
-                "removed more than 23 hours ago: rows deleted since then would come back",
-            )),
-            Err(e) => Err(io_to_status(e)),
+        if crate::stray::may_return(&self.0.links.store.roster().removals(), id) {
+            Ok(())
+        } else {
+            Err(failed(super::TOO_LATE))
         }
     }
     async fn salvage(&self, records: Vec<Record>) -> Result<Vec<std::result::Result<(), String>>> {

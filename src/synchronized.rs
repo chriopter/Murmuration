@@ -39,6 +39,11 @@ pub enum Command {
         heir: u64,
     },
     SqlNext(Vec<Operation>),
+    /// A removal that carries the leader's time of it, so that every member counts from the same moment.
+    Removal {
+        id: u64,
+        at: u64,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
@@ -50,7 +55,7 @@ impl std::fmt::Display for Command {
         f.write_str(match self {
             Self::Sql { .. } | Self::SqlNext(_) => "synced SQL",
             Self::Admit { .. } => "admit",
-            Self::Remove(_) => "remove",
+            Self::Remove(_) | Self::Removal { .. } => "remove",
             Self::Retire { .. } => "retire",
             Self::Invite { .. } => "invite",
         })
@@ -1224,6 +1229,7 @@ impl RaftStateMachine<C> for Store {
                             cmd @ (Command::Invite { .. }
                             | Command::Admit { .. }
                             | Command::Remove(_)
+                            | Command::Removal { .. }
                             | Command::Retire { .. }),
                         ) => {
                             if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
@@ -1240,6 +1246,13 @@ impl RaftStateMachine<C> for Store {
                                     Command::Remove(id) => {
                                         r.peers.remove(&id).is_some_and(|peer| {
                                             r.removed.insert(peer.key);
+                                            true
+                                        })
+                                    }
+                                    Command::Removal { id, at } => {
+                                        r.peers.remove(&id).is_some_and(|peer| {
+                                            r.removed.insert(peer.key);
+                                            r.removed_at(id, at);
                                             true
                                         })
                                     }
@@ -1427,6 +1440,8 @@ pub(crate) struct Roster {
 const VERSION: &str = "version:";
 /// How long after its admission a join without a data dir may be repeated with the same invite.
 pub(crate) const JOIN_RETRY_SECS: u64 = 300;
+// Also there: "removed at:<id>" -> the leader's time of that removal.
+const REMOVED_AT: &str = "removed at:";
 impl Roster {
     /// The log index of the last change of the members: the same list has the same version everywhere.
     pub fn version(&self) -> u64 {
@@ -1459,6 +1474,30 @@ impl Roster {
                 .aliases
                 .get(&format!("admitted at:{id}"))
                 .is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_SECS)
+    }
+    /// When each recently removed member was removed, by the clock of the leader that removed it: the same for
+    /// every member, also for one that was away or joined later.
+    pub fn removals(&self) -> std::collections::BTreeMap<u64, i64> {
+        self.aliases
+            .range(REMOVED_AT.to_string()..)
+            .take_while(|(k, _)| k.starts_with(REMOVED_AT))
+            .filter_map(|(k, &at)| Some((k[REMOVED_AT.len()..].parse().ok()?, at as i64)))
+            .collect()
+    }
+    // Removals a week older than this one matter to nobody any more; dropping them by the log's own time keeps
+    // every member's list the same.
+    fn removed_at(&mut self, id: u64, at: u64) {
+        let old: Vec<String> = self
+            .aliases
+            .range(REMOVED_AT.to_string()..)
+            .take_while(|(k, _)| k.starts_with(REMOVED_AT))
+            .filter(|(_, then)| then.saturating_add(7 * 86400) < at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in old {
+            self.aliases.remove(&k);
+        }
+        self.aliases.insert(format!("{REMOVED_AT}{id}"), at);
     }
     pub fn register(&mut self, peer: crate::Peer) {
         // A name taken again keeps its former nodes: rows addressed to the name before stay findable by it.

@@ -1487,8 +1487,11 @@ impl Node {
                 _ => {}
             }
             if last_expire.elapsed() >= Duration::from_secs(2) {
-                let (members, live) = self.other_members();
-                if let Err(e) = self.with_target(move |t| t.expire(&members, &live)).await {
+                let (members, live, removals) = self.other_members();
+                if let Err(e) = self
+                    .with_target(move |t| t.expire(&members, &live, &removals))
+                    .await
+                {
                     tracing::error!(%e, "expire failed");
                 }
                 last_expire = Instant::now();
@@ -1661,12 +1664,14 @@ impl Node {
             }
         }
     }
-    fn other_members(&self) -> (Vec<u64>, Vec<u64>) {
+    // The other members, those of them in reach, and when members were removed.
+    fn other_members(&self) -> (Vec<u64>, Vec<u64>, BTreeMap<u64, i64>) {
         let roster = self.0.links.store.roster();
         let mut live = self.live_in(&roster);
         live.retain(|id| *id != self.id());
         let members = roster.peers.keys().copied();
-        (members.filter(|id| *id != self.id()).collect(), live)
+        let members = members.filter(|id| *id != self.id()).collect();
+        (members, live, roster.removals())
     }
     async fn index_standalone_rows(&self) -> Result<()> {
         for (table, relation) in self.0.relations.iter() {
@@ -3292,6 +3297,8 @@ pub(crate) const OLD_COPY: &str = "this data dir is an older copy of this node's
 // A copy of the data dir taken while the node ran is found out once the others have heard of a later mark.
 const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
+// A member's refusal of what a node removed too long ago still holds.
+const TOO_LATE: &str = "removed more than 23 hours ago: rows deleted since then would come back";
 /// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
 // Within JOIN_RETRY_SECS, so that the same invite still admits a join tried again after this.
 const JOIN_PATIENCE: Duration = Duration::from_secs(60);
@@ -3529,10 +3536,9 @@ impl Node {
                 ));
             }
         }
-        let id = peer.id;
         if !fresh
             && roster.removed.contains(&peer.key)
-            && !self.with_target(move |t| t.may_return(id)).await?
+            && !crate::stray::may_return(&roster.removals(), peer.id)
         {
             return Err(refused(
                 "removed more than 23 hours ago: rows deleted since then would come back with this data dir; join with an empty one and a new key",
@@ -3578,8 +3584,8 @@ impl Node {
         {
             return Err(err("invalid invite or existing member"));
         }
-        let (members, live) = self.other_members();
-        self.with_target(move |t| t.note_members(&members, &live))
+        let (members, live, removals) = self.other_members();
+        self.with_target(move |t| t.note_members(&members, &live, &removals))
             .await?;
         self.0.membership_work.notify_one();
         tracing::info!("member joined");
@@ -3789,13 +3795,18 @@ impl Node {
             )
             .await
             .map_err(err)?;
-        let removed = self.client_write_classified(Command::Remove(id)).await?;
+        let removed = self
+            .client_write_classified(Command::Removal {
+                id,
+                at: crate::auth::now(),
+            })
+            .await?;
         if !removed.data {
             return Err(err("member already removed"));
         }
         // From now on its copies are those of a removed node.
-        let (members, live) = self.other_members();
-        self.with_target(move |t| t.note_members(&members, &live))
+        let (members, live, removals) = self.other_members();
+        self.with_target(move |t| t.note_members(&members, &live, &removals))
             .await?;
         self.0.links.evict(id);
         self.0.links.reset_channel(id);
@@ -4208,7 +4219,8 @@ async fn remove_quietly(leader: &Node, gone: &Node, heir: &Node, by_log: bool) -
     }
     let heir = heir.id();
     assert!(leader.write(Command::Retire { id, heir }).await.unwrap());
-    assert!(leader.write(Command::Remove(id)).await.unwrap());
+    let at = crate::auth::now();
+    assert!(leader.write(Command::Removal { id, at }).await.unwrap());
     leader.0.links.evict(id);
     leader.0.links.reset_channel(id);
     if !by_log {
@@ -4336,6 +4348,91 @@ async fn removed_and_alive(by_log: bool) {
         .unwrap();
     back.stop().await.unwrap();
     for n in held() {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joined_after_a_removal_counts_from_the_same_time() {
+    // `d` joins after `z` was removed and never saw `z`. It must keep tombstones for that removal, and give `z`,
+    // back with its data dir, the long wait of a member that returns: as the members that saw the removal do.
+    let (dir, leader, followers) = wan_cluster_with(&["a", "z"]).await;
+    let z = &followers[1];
+    let mut z_cfg = z.0.cfg.clone();
+    z_cfg.node.listen = z.0.peer.addr;
+    let z_id = z.id();
+    z.stop().await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.live_members().contains(&z_id) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    leader.remove("z").await.unwrap();
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "d".into();
+    cfg.node.data_dir = dir.path().join("d");
+    let d = Node::join(cfg, &leader.invite().await.unwrap())
+        .await
+        .unwrap();
+    let db = d.connection().unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap();
+    // d has met the other two members.
+    timeout(Duration::from_secs(20), async {
+        while count("SELECT count(*) FROM stray.__murm_contact") != 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("d never looked at the members");
+    leader
+        .put_stray("news", test_row("old"), &[])
+        .await
+        .unwrap();
+    leader.delete_stray("news", "old").await.unwrap();
+    let tombstones = "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL";
+    timeout(Duration::from_secs(10), async {
+        while count(tombstones) != 1 || count("SELECT count(*) FROM stray.spread") != 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("d got no settled tombstone");
+    // As far as d can tell, the delete is a day old and every member has long been in reach.
+    db.execute_batch(
+        "UPDATE stray.records SET deleted=1 WHERE deleted IS NOT NULL;
+         UPDATE stray.__murm_contact SET clear=0",
+    )
+    .unwrap();
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        count(tombstones),
+        1,
+        "a member that joined later dropped a tombstone the removal still needs"
+    );
+    let back = Node::join(z_cfg, &leader.invite().await.unwrap())
+        .await
+        .unwrap_or_else(|e| panic!("removed a minute ago, refused: {e}"));
+    let wait = || {
+        db.query_row(
+            "SELECT clear - strftime('%s','now') FROM stray.__murm_contact WHERE peer=?",
+            [z_id as i64],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    timeout(Duration::from_secs(10), async {
+        while wait().is_err() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("d never saw z back");
+    assert!(
+        wait().unwrap() > 11 * 3600,
+        "z came back with its data dir, but d waits for it as for a new node"
+    );
+    for n in [&back, &d, &followers[0], &leader] {
         n.stop().await.unwrap();
     }
 }
