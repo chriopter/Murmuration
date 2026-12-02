@@ -82,7 +82,7 @@ Murmur is a Rust library; your app runs the node in its own process.
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
 2. **Configure:** one `murmur.toml` per server, see below
 3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart one.
-4. **Grow:** `murmur invite` on any node, `murmur leave` before an update, `murmur remove <id>` for a dead node
+4. **Grow:** `murmur invite` on any node, `murmur leave` before a restart, `murmur remove <id>` for a dead node
 
 ### murmur.toml
 
@@ -142,7 +142,7 @@ node.put_stray("message", murmur::Row {
 ```sh
 cargo install --git https://github.com/chriopter/murmur
 murmur invite          # on any node: a token for the next one (single use, 24 h)
-murmur leave           # before an update: hands over leadership and its copies
+murmur leave           # before a restart: hands over leadership and its copies
 murmur remove <id>     # retire a dead node
 ```
 
@@ -163,8 +163,8 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 #### Membership
 
 - **Add:** `murmur invite` on any node, then `murmur join <token>` on the new node. The leader signs the new key into the member list.
-- **Remove:** `murmur remove <id>`.
-- **Update:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
+- **Remove:** `murmur remove <id>`. Refused when the voters that answer would no longer be a majority.
+- **Restart:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
 
 #### What is not protected
 
@@ -206,7 +206,7 @@ A repair sends only id and deleted first; the other node asks for what it does n
 | Field | What it is |
 |---|---|
 | member | id, name, zone, address, public key |
-| removed keys | keys of removed nodes; they need a new invite to come back |
+| removed keys | keys of removed nodes and when they were removed; they need a new invite to come back, and after 23 hours a new key |
 | invites | public key and expiry of every open invite |
 | heirs and names | which node took over a removed node's rows, and which node a name means |
 
@@ -225,6 +225,18 @@ Local tables (`local.db`), each node's private key and its config file. A node a
 - **Power loss:** SQLite runs in WAL mode with `synchronous=NORMAL`; a crashed process loses nothing, but a power cut can drop a node's last commits. Synced data survives as long as a majority of voters kept it.
 - **Stray parity follows the write:** if a node dies in the moment before its new rows are copied, those rows are lost. Use synced where that is not acceptable.
 - **Placement is the app's call:** Murmur places rows where the app says; moving them when users move is up to the app. Reads by id still find rows on other nodes; a lookup without a hint asks at most 8 nodes and otherwise reports it as incomplete.
+
+Operational rules:
+
+- **One version:** every member runs the same Murmur version. Mixed versions are not supported, so there are no rolling updates: a new version goes on all nodes together.
+- **Lost disk or backup:** a node that lost its data dir, or whose data dir was restored from a backup or VM snapshot, cannot come back as itself. Run `murmur remove <id>`, then join it with a new key and an empty data dir. Its key alone is of no use.
+- **Founder backup:** a copy of the first node, taken while it was the only member, cannot be detected. Started, it runs a second mesh of its own. Never start one.
+- **Unknown outcome:** a synced write that fails with `TimedOut` may have run. Send it again only if it is idempotent, or after a read shows it did not run. `NotConnected` and `WouldBlock` mean it did not run.
+- **Local reads can lag:** a read sees what this node has applied. Call `read_barrier()` first when it must see every write confirmed anywhere.
+- **Refused for good:** `start` and `join` return `PermissionDenied` when no retry can help (older copy, removed node, lost disk). Do not restart in a loop; tell the operator. `Node::fault()` says why a running node stopped on its own.
+- **Removed nodes:** tombstones stay 48 hours after a removal. A removed node may come back with its data dir for 23 hours; after that only with a new key and an empty data dir.
+- **Majority first:** `remove` and `leave` of a voter are refused when the voters that answer would be no majority.
+- **Failure detection:** every node suspected a dead member after 2.6–3.3 s, measured in one process on one machine with 20 and 40 members; not yet measured in the cloud. Suspicion only changes the order in which reads and copies try members, never membership or copies.
 
 </details>
 

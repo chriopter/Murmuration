@@ -51,10 +51,14 @@ parity.zones = 2         # in at least 2 zones
 | First node | new server | `murmur start --new-mesh` (becomes leader) |
 | Invite | any node | `murmur invite` prints a token: single use, valid 24 h |
 | Join | new server | `murmur join <token>`; it catches up on its own |
-| Update a node | that node | `murmur leave`, update, `murmur start` |
+| Restart a node | that node | `murmur leave`, then `murmur start` |
+| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates |
 | Retire a dead node | any node | `murmur remove <id>` |
+| Replace a lost or restored disk | any node, then that server | `murmur remove <id>`, then `murmur join <token>` with a new key and an empty `data_dir` |
 
 `invite`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`.
+
+`remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may join again with its data dir, or hand over what it holds, for 23 hours. After that it needs a new key and an empty data dir. Tombstones stay 48 hours after a removal.
 
 ### Network
 
@@ -70,9 +74,9 @@ parity.zones = 2         # in at least 2 zones
 | `stray.db` | stray rows and their bookkeeping |
 | `local.db` | local tables |
 | Raft log | the synced write log |
-| `node.key` | the node's private key; keep it, back it up |
+| `node.key` | the node's private key; it belongs to this data dir |
 
-Do not restore a data dir from a backup or snapshot: once the members have heard of a later state of the node, the old copy is refused ("older copy"). Remove the member and join with an empty data dir and a new key. Above all, never start a copy of the first node taken before others joined: it knows no other member, so nothing can refuse it, and it runs a second mesh of its own with its own writes, which cannot be merged back.
+Do not restore a data dir from a backup or snapshot: once the members have heard of a later state of the node, the old copy is refused ("older copy"). Remove the member and join with an empty data dir and a new key. The same holds for a lost disk: the old key without its data dir is refused, except to repeat its own join within 5 minutes. Above all, never start a copy of the first node taken before others joined: it knows no other member, so nothing can refuse it, and it runs a second mesh of its own with its own writes, which cannot be merged back.
 
 All SQLite files run in WAL mode. They can be opened read-only with `sqlite3` for debugging.
 
@@ -89,7 +93,7 @@ let node = Node::found(cfg).await?;        // First node of a new mesh
 
 Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart a node with its saved roster.
 
-All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run: send it again only if running it twice does no harm, or check first. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone): a service manager should not restart then, but tell the operator.
+All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run: send it again only if running it twice does no harm, or check first. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone, a removal more than 23 hours ago, an invite from a leader this data dir does not know): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
 
 ### Synced: unique and ordered
 
@@ -184,6 +188,15 @@ while let Ok(e) = events.recv().await {
 ```
 
 Use it to wake long polls when a row arrives on this node.
+
+### Reads that must see everything
+
+A local read sees what this node has applied, which may be behind. When it must see every synced write confirmed anywhere, call `read_barrier()` first. It writes nothing to the log and fails like a write: `TimedOut` or `NotConnected`.
+
+```rust
+node.read_barrier().await?;
+let n: i64 = node.connection()?.query_row("SELECT count(*) FROM synchronized.account", [], |r| r.get(0))?;
+```
 
 ### Mesh state
 
