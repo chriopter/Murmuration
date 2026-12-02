@@ -352,9 +352,16 @@ impl Node {
         live: Vec<u64>,
     ) -> Result<bool> {
         // A receiver that named newer members judged these copies by them: an acknowledgement of a removed node
-        // must not stand in for that of its successor. Deliver again once this node has the list too.
-        if self.0.links.store.newer_than(roster.version()).is_some() {
-            sleep(Duration::from_millis(250)).await;
+        // must not stand in for that of its successor. Deliver again once this node has the list too, and not
+        // before: while the list cannot be fetched, deliveries would only repeat.
+        let store = &self.0.links.store;
+        if store.newer_than(roster.version()).is_some() {
+            let started = Instant::now();
+            while store.newer_than(store.roster().version()).is_some()
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                sleep(Duration::from_millis(100)).await;
+            }
             return Ok(true);
         }
         let mut retry_soon = false;
@@ -375,6 +382,10 @@ impl Node {
                 if let Err(e) = self
                     .parity_write(move |t| {
                         let roster = node.0.links.store.roster();
+                        // Heard of meanwhile: checked again where the copy goes.
+                        if node.0.links.store.newer_than(roster.version()).is_some() {
+                            return Err(retry_write("a member named newer members"));
+                        }
                         let (current, _) =
                             node.holders_and_dependencies(&r, &node.live_in(&roster), &roster);
                         if current.len() == dest.len()
@@ -407,6 +418,9 @@ impl Node {
                     // Revalidate placement under the writer lock without ranking every row again.
                     if !Arc::ptr_eq(&roster, &node.0.links.store.roster()) {
                         return Err(retry_write("membership changed during parity"));
+                    }
+                    if node.0.links.store.newer_than(roster.version()).is_some() {
+                        return Err(retry_write("a member named newer members"));
                     }
                     let current = node.live_in(&roster);
                     let mut skipped = false;
@@ -676,6 +690,129 @@ mod tests {
         .await
         .unwrap();
         recovered.stop().await.unwrap();
+        for p in peers {
+            p.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn newer_members_named_while_a_copy_completes_count_too() {
+        // The acknowledgements were counted by the old member list; a member names a newer one after the first
+        // check but before the copy is completed or let go: the copy must not be completed.
+        let (_dir, source, peers) = wan_cluster_configured(
+            &["far", "home"],
+            "[tables.mail]\ntype='stray'\nparity.nodes=2",
+        )
+        .await;
+        let roster = source.0.links.store.roster();
+        let workers: Vec<_> = source.0.tasks.lock().unwrap().drain(2..5).collect();
+        for job in workers {
+            job.abort();
+            let _ = job.await;
+        }
+        let db = source.connection().unwrap();
+        let reader = source
+            .with_target({
+                let p = source.0.cfg.node.data_dir.join("stray.db");
+                move |t| t.reader(&p)
+            })
+            .await
+            .unwrap();
+        let mut planner = Planner::open(reader).unwrap();
+        // Placed by the member list: the rows written here are held here and at one other member.
+        for i in 0..20 {
+            source
+                .put_stray(
+                    "mail",
+                    crate::Row {
+                        id: format!("row-{i}"),
+                        value: "live".into(),
+                        blob: None,
+                    },
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        let mut step = planner
+            .step(&source, Lane::Fresh, vec![], vec![], true)
+            .unwrap();
+        let mut complete = Vec::new();
+        timeout(Duration::from_secs(10), async {
+            while complete.is_empty() {
+                let mut feedback = Vec::new();
+                for page in std::mem::take(&mut step.pages) {
+                    let refs = page.records.iter().map(|r| &r.1).collect::<Vec<_>>();
+                    let rows = source
+                        .copy_to_peer(page.peer, &refs)
+                        .await
+                        .into_iter()
+                        .map(|(i, a)| (page.records[i].0, a))
+                        .collect();
+                    feedback.push(Feedback::Copied(Replies {
+                        peer: page.peer,
+                        rows,
+                    }));
+                }
+                step = planner
+                    .step(&source, Lane::Fresh, feedback, step.retry.clone(), false)
+                    .unwrap();
+                complete.append(&mut step.complete);
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the copies never complete");
+        let live = step.live.clone();
+        let slots: Vec<i64> = complete.iter().map(|c| c.0).collect();
+        // Hold the stray writer, so that the completion waits behind its first check.
+        let (held, hold) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let source = source.clone();
+            async move {
+                source
+                    .parity_write(move |_| {
+                        held.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        tokio::task::spawn_blocking(move || hold.recv().unwrap())
+            .await
+            .unwrap();
+        let finish = tokio::spawn({
+            let source = source.clone();
+            let roster = roster.clone();
+            async move {
+                source
+                    .finish_parity_page(Lane::Fresh, complete, roster, live)
+                    .await
+            }
+        });
+        sleep(Duration::from_millis(300)).await;
+        let mut newer = tonic::codegen::http::HeaderMap::new();
+        newer.insert("roster", (roster.version() + 1).into());
+        source.0.links.store.note(peers[0].id(), &newer);
+        go.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let retry = finish.await.unwrap().unwrap();
+        for slot in slots {
+            let queued = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM stray.spread WHERE slot=?)",
+                    [slot],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap();
+            assert!(
+                retry && queued,
+                "slot {slot} completed by the old member list after a newer one was named"
+            );
+        }
+        source.stop().await.unwrap();
         for p in peers {
             p.stop().await.unwrap();
         }
