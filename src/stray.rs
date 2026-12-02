@@ -123,6 +123,11 @@ struct MergeEffects {
 pub(crate) type RepairDelta<'a> =
     dyn Fn(i64, &str, Option<&[String]>, &str) -> (Option<Vec<u64>>, Option<Vec<u64>>) + 'a;
 
+// How long a tombstone stays at least, and the shortest and longest wait after a member's return (seconds).
+const TOMBSTONE: i64 = 24 * 60 * 60;
+const RETURN_MIN: i64 = 60;
+const RETURN_MAX: i64 = 12 * 60 * 60;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
     Repair = 0,
@@ -142,6 +147,8 @@ pub(crate) struct ParityCompletion {
 pub(crate) struct Target {
     pub draining: bool,
     pub single_member: bool,
+    // Members reachable when last asked.
+    present: std::collections::BTreeSet<u64>,
     last_group: Option<std::time::Instant>,
     // Lowest committed queue slot touched since the lane last woke.
     pub dirty: std::sync::Arc<[std::sync::atomic::AtomicI64; 2]>,
@@ -180,6 +187,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_repair_view(id INTEGER PRIMARY KEY, view BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
             ").map_err(err)?;
@@ -278,6 +286,7 @@ impl Target {
         }
         Ok(Self {
             single_member: false,
+            present: Default::default(),
             last_group: None,
             dirty: std::sync::Arc::new([i64::MAX.into(), i64::MAX.into()]),
             draining: false,
@@ -337,6 +346,7 @@ impl Target {
             .map_err(err)?;
         Ok(Self {
             single_member: false,
+            present: Default::default(),
             last_group: None,
             dirty: self.dirty.clone(),
             draining: false,
@@ -1451,9 +1461,118 @@ impl Target {
         }
         Ok(rest + failed)
     }
-    pub fn expire(&mut self) -> Result<()> {
+    /// Only a tombstone keeps a copy that comes back from being taken for a row. A member out of reach may bring
+    /// one, so none expires meanwhile, nor for as long again after its return (the copies come back first), nor
+    /// for a day after a member was removed, which is how long it may join again with its data dir.
+    fn all_copies_seen(
+        &self,
+        present: &std::collections::BTreeSet<u64>,
+        members: &[u64],
+        now: i64,
+    ) -> Result<bool> {
+        let saved = self
+            .db
+            .prepare_cached("SELECT peer,last,clear,gone FROM __murm_contact")
+            .map_err(err)?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    (
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ),
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            .map_err(err)?;
+        let mut seen = true;
+        let save = |peer: u64, last: i64, clear: i64, gone: Option<i64>| {
+            self.db
+                .prepare_cached("REPLACE INTO __murm_contact VALUES(?,?,?,?)")
+                .map_err(err)?
+                .execute(params![peer as i64, last, clear, gone])
+                .map_err(err)
+        };
+        for &peer in members {
+            let here = present.contains(&peer);
+            seen &= here;
+            let (last, clear) = match saved.get(&peer) {
+                Some(&(last, clear, None)) => (last, clear),
+                // Joined, or joined again with what it held when it was removed.
+                known => {
+                    let wait = if known.is_some() {
+                        RETURN_MAX
+                    } else {
+                        RETURN_MIN
+                    };
+                    save(peer, now, now + wait, None)?;
+                    seen = false;
+                    continue;
+                }
+            };
+            let returned = here && !self.present.contains(&peer);
+            if returned || (here && !(0..RETURN_MIN).contains(&(now - last))) {
+                let away = (now - last).clamp(RETURN_MIN, RETURN_MAX);
+                let clear = if returned {
+                    clear.max(now + away)
+                } else {
+                    clear
+                };
+                save(peer, now, clear, None)?;
+                seen &= clear <= now;
+            } else {
+                seen &= clear <= now;
+            }
+        }
+        for (&peer, &(last, clear, gone)) in &saved {
+            if members.contains(&peer) {
+                continue;
+            }
+            match gone {
+                None => {
+                    save(peer, last, clear, Some(now))?;
+                    seen = false;
+                }
+                Some(gone) if now - gone < TOMBSTONE => seen = false,
+                Some(_) => {
+                    self.db
+                        .prepare_cached("DELETE FROM __murm_contact WHERE peer=?")
+                        .map_err(err)?
+                        .execute([peer as i64])
+                        .map_err(err)?;
+                }
+            }
+        }
+        Ok(seen)
+    }
+    /// Whether every row deleted since this member was removed still has its tombstone. An hour is left for nodes
+    /// that noticed the removal at another time.
+    pub fn may_return(&self, peer: u64) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __murm_contact WHERE peer=? AND coalesce(gone,?2)>?2-?3)",
+                params![peer as i64, now(), TOMBSTONE - 3600],
+                |r| r.get(0),
+            )
+            .map_err(err)
+    }
+    /// `members` and `live` without this node.
+    pub fn note_members(&mut self, members: &[u64], live: &[u64]) -> Result<bool> {
+        let present = live.iter().copied().collect();
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        let seen = self.all_copies_seen(&present, members, now())?;
+        tx.commit().map_err(err)?;
+        self.present = present;
+        Ok(seen)
+    }
+    pub fn expire(&mut self, members: &[u64], live: &[u64]) -> Result<()> {
+        if !self.note_members(members, live)? {
+            return Ok(());
+        }
         let tx = self.db.transaction().map_err(err)?;
-        let cutoff = now().saturating_sub(24 * 60 * 60);
+        let cutoff = now().saturating_sub(TOMBSTONE);
         {
             let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due)").map_err(err)?;
             for id in stmt

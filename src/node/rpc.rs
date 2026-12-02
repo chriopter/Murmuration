@@ -175,6 +175,9 @@ impl Mesh for Node {
         if member == (header.method == "salvage") {
             return Err(Status::permission_denied("unknown member"));
         }
+        if !member {
+            self.require_may_return(sender).await?;
+        }
         if header.method == "handoff" {
             self.0.links.seen.lock().unwrap().leave(sender);
         } else if member {
@@ -404,6 +407,7 @@ impl Mesh for Node {
         }
         let roster = self.0.links.store.roster();
         if p.method == "salvage" && self.removed_member(&key) {
+            self.require_may_return(crate::auth::node_id(&key)).await?;
             let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
             let taken = self.salvage(records).await.map_err(io_to_status)?;
             return Ok(Response::new(Packet {
@@ -451,6 +455,15 @@ impl Node {
     fn removed_member(&self, key: &Vec<u8>) -> bool {
         let roster = self.0.links.store.roster();
         roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
+    }
+    async fn require_may_return(&self, id: u64) -> std::result::Result<(), Status> {
+        match self.with_target(move |t| t.may_return(id)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(failed(
+                "removed more than 23 hours ago: rows deleted since then would come back",
+            )),
+            Err(e) => Err(io_to_status(e)),
+        }
     }
     async fn salvage(&self, records: Vec<Record>) -> Result<Vec<std::result::Result<(), String>>> {
         if records.len() > PARITY_PAGE {

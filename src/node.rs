@@ -1312,7 +1312,8 @@ impl Node {
                 _ => {}
             }
             if last_expire.elapsed() >= Duration::from_secs(2) {
-                if let Err(e) = self.with_target(|t| t.expire()).await {
+                let (members, live) = self.other_members();
+                if let Err(e) = self.with_target(move |t| t.expire(&members, &live)).await {
                     tracing::error!(%e, "expire failed");
                 }
                 last_expire = Instant::now();
@@ -1481,6 +1482,13 @@ impl Node {
                 _ => {}
             }
         }
+    }
+    fn other_members(&self) -> (Vec<u64>, Vec<u64>) {
+        let roster = self.0.links.store.roster();
+        let mut live = self.live_in(&roster);
+        live.retain(|id| *id != self.id());
+        let members = roster.peers.keys().copied();
+        (members.filter(|id| *id != self.id()).collect(), live)
     }
     async fn index_standalone_rows(&self) -> Result<()> {
         for (table, relation) in self.0.relations.iter() {
@@ -3226,6 +3234,15 @@ impl Node {
                 ));
             }
         }
+        let id = peer.id;
+        if !fresh
+            && roster.removed.contains(&peer.key)
+            && !self.with_target(move |t| t.may_return(id)).await?
+        {
+            return Err(err(
+                "removed more than 23 hours ago: rows deleted since then would come back with this data dir; join with an empty one and a new key",
+            ));
+        }
         // Admitted already (a join tried again after its answer was lost, or a node started again with a new
         // invite): the same answer as the first time.
         if roster.peers.get(&peer.id).is_some_and(|member| {
@@ -3266,6 +3283,9 @@ impl Node {
         {
             return Err(err("invalid invite or existing member"));
         }
+        let (members, live) = self.other_members();
+        self.with_target(move |t| t.note_members(&members, &live))
+            .await?;
         self.0.membership_work.notify_one();
         tracing::info!("member joined");
         self.0.links.store.admission_async().await
@@ -3368,6 +3388,10 @@ impl Node {
         if !removed.data {
             return Err(err("member already removed"));
         }
+        // From now on its copies are those of a removed node.
+        let (members, live) = self.other_members();
+        self.with_target(move |t| t.note_members(&members, &live))
+            .await?;
         self.0.links.evict(id);
         self.0.links.reset_channel(id);
         Ok(removed.log_id.index)

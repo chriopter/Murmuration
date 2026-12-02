@@ -245,6 +245,13 @@ async fn local_sql_and_tombstone_expiry() {
         })
     })
     .await;
+    // Each has met the others already.
+    eventually(|| {
+        c.nodes
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM stray.__murm_contact") == 2)
+    })
+    .await;
     // Age the persisted markers instead of making the suite wait out the grace.
     for n in &c.nodes {
         n.connection()
@@ -253,6 +260,11 @@ async fn local_sql_and_tombstone_expiry() {
                 "UPDATE stray.records SET deleted=1 WHERE deleted IS NOT NULL",
                 [],
             )
+            .unwrap();
+        // As if every member had been in contact for long.
+        n.connection()
+            .unwrap()
+            .execute("UPDATE stray.__murm_contact SET clear=0", [])
             .unwrap();
     }
     eventually(|| {
@@ -2865,6 +2877,76 @@ async fn a_copy_taken_while_the_node_ran_is_found_out_too() {
     let error = Node::start(c.cfg[1].clone()).await.err();
     let error = error.expect("an old copy started");
     assert!(error.to_string().contains("older copy"), "{error}");
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tombstone_outlives_members_that_are_away_and_just_back() {
+    let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
+    let homes = ["peer-0", "peer-1"];
+    c.nodes[0].put_stray("mail", row(1), &homes).await.unwrap();
+    let settled = |c: &Cluster| {
+        c.nodes[..2]
+            .iter()
+            .all(|n| count(n, "SELECT count(*) FROM stray.spread") == 0)
+    };
+    eventually(|| count(&c.nodes[1], "SELECT count(*) FROM stray.mail") == 1 && settled(&c)).await;
+    // It may hold a copy nobody here knows of: it was a substitute while others were away.
+    c.nodes[2].stop().await.unwrap();
+    eventually(|| c.nodes[..2].iter().all(|n| n.live_members().len() == 2)).await;
+    c.nodes[0].delete_stray("mail", &row(1).id).await.unwrap();
+    let tombstones = |c: &Cluster| {
+        let sql = "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL";
+        c.nodes[..2].iter().map(|n| count(n, sql)).sum::<usize>()
+    };
+    eventually(|| tombstones(&c) == 2 && settled(&c)).await;
+    let set = |c: &Cluster, sql: &str| {
+        for n in &c.nodes[..2] {
+            n.connection().unwrap().execute(sql, []).unwrap();
+        }
+    };
+    set(
+        &c,
+        "UPDATE stray.records SET deleted=1 WHERE deleted IS NOT NULL",
+    );
+    let _ = c.nodes[..2].iter().try_for_each(|n| {
+        let aged = "UPDATE stray.__murm_contact SET clear=0";
+        n.connection().unwrap().execute(aged, []).map(|_| ())
+    });
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(tombstones(&c), 2, "expired while a member was away");
+    c.nodes[2] = Node::start(c.cfg[2].clone()).await.unwrap();
+    eventually(|| c.nodes.iter().all(|n| n.live_members().len() == 3)).await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(tombstones(&c), 2, "expired before its copies were back");
+    set(&c, "UPDATE stray.__murm_contact SET clear=0");
+    eventually(|| tombstones(&c) == 0).await;
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_removed_a_day_ago_may_not_bring_its_rows_back() {
+    let mut c = Cluster::configured(4, TWO_COPY_MAIL).await;
+    for hours in [1, 25] {
+        c.nodes[3].stop().await.unwrap();
+        c.nodes[0].remove("peer-3").await.unwrap();
+        let aged = format!(
+            "UPDATE stray.__murm_contact SET gone=gone-{} WHERE gone IS NOT NULL",
+            hours * 3600
+        );
+        let _ = c.nodes[0].connection().unwrap().execute(&aged, []);
+        sleep(Duration::from_secs(3)).await;
+        let token = c.nodes[0].invite().await.unwrap();
+        let joined = Node::join(c.cfg[3].clone(), &token).await;
+        match (hours, joined) {
+            (1, joined) => {
+                c.nodes[3] = joined.unwrap();
+                eventually(|| c.nodes[3].leader().is_some()).await;
+            }
+            (_, Err(e)) => assert!(e.to_string().contains("23 hours"), "{e}"),
+            (_, Ok(_)) => panic!("joined with rows whose tombstones are gone"),
+        }
+    }
     c.finish().await;
 }
 
