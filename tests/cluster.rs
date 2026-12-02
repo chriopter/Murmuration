@@ -2795,6 +2795,52 @@ async fn a_member_that_lost_its_disk_cannot_join_again_with_its_old_key() {
     c.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_voter_without_its_disk_cannot_join_after_a_change_of_leader() {
+    // A new leader has not replicated to it yet: that must not make its old key look unused.
+    let mut c = Cluster::start(5).await;
+    c.nodes[0]
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let cfg = c.cfg[4].clone();
+    eventually(|| {
+        count(
+            &c.nodes[4],
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE name='t'",
+        ) == 1
+    })
+    .await;
+    let key = std::fs::read(cfg.node.data_dir.join(&cfg.node.key)).unwrap();
+    c.nodes.remove(4).stop().await.unwrap();
+    std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
+    std::fs::create_dir_all(&cfg.node.data_dir).unwrap();
+    std::fs::write(cfg.node.data_dir.join(&cfg.node.key), &key).unwrap();
+    // A restarted leader process, re-elected or not, starts with no replication state either.
+    c.nodes.remove(0).stop().await.unwrap();
+    c.nodes
+        .insert(0, Node::start(c.cfg[0].clone()).await.unwrap());
+    eventually(|| {
+        let leader = c.nodes[1].leader();
+        leader.is_some() && c.nodes.iter().all(|n| n.leader() == leader)
+    })
+    .await;
+    let mut token = c.nodes[1].invite().await;
+    for _ in 0..20 {
+        if token.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+        token = c.nodes[1].invite().await;
+    }
+    let error = Node::join(cfg, &token.unwrap())
+        .await
+        .err()
+        .expect("a non-voter without its disk joined with its old key");
+    assert!(error.to_string().contains("new key"), "{error}");
+    c.finish().await;
+}
+
 #[cfg(test)]
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);

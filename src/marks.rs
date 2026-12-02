@@ -103,6 +103,9 @@ impl Marks {
         }
         tx.commit().map_err(err)
     }
+    pub fn knows(&self, peer: u64) -> bool {
+        self.peers.contains_key(&peer)
+    }
     pub fn stamp(&self, peer: u64, headers: &mut HeaderMap) {
         let mut set = |name, value: String| {
             headers.insert(name, value.parse().expect("hexadecimal header"));

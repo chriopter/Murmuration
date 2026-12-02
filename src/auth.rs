@@ -200,7 +200,7 @@ impl ClientCertVerifier for Verifier {
             .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
         if !matches!(self,Self::Members(s) if {
             let r = s.roster();
-            r.peers.values().any(|p| p.key == pubkey) || r.removed.contains(&pubkey) || r.valid_invite(&pubkey,now.as_secs())
+            r.peers.values().any(|p| p.key == pubkey) || r.removed.contains(&pubkey) || r.valid_invite(&pubkey,now.as_secs()) || r.admitted_with(&pubkey,now.as_secs())
         }) {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,

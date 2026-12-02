@@ -3339,8 +3339,22 @@ impl Node {
     ) -> Result<(crate::synchronized::Roster, u64)> {
         let _guard = self.0.membership_lock.lock().await;
         let roster = self.0.links.store.roster();
-        // Raft counts on the log and the vote of everyone who ever took part. A join tried again after a lost
-        // answer has not: it is no voter and no replication has reached it.
+        // Raft counts on the log and the vote of everyone who ever took part. The only member that may come back
+        // without a data dir is one whose join is being tried again after a lost answer: the same invite, within
+        // minutes, and nobody here has heard it run. Replication and voters are only further evidence: they
+        // reset with a change of leader.
+        if fresh
+            && roster
+                .peers
+                .get(&peer.id)
+                .is_some_and(|m| m.key == peer.key)
+            && (!roster.same_admission(peer.id, &secret, crate::auth::now())
+                || self.0.links.store.has_run(peer.id))
+        {
+            return Err(err(
+                "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
+            ));
+        }
         if fresh {
             let (voter, replicated) = {
                 let metrics = self.0.raft.metrics();
@@ -4420,6 +4434,38 @@ async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
         assert!(is_transport_error(&error), "{error:?}");
     }
     leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_whose_answer_was_lost_is_answered_again_with_its_spent_invite() {
+    use base64::Engine;
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    let (inviter, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
+    let identity = crate::auth::Identity::open(&dir.path().join("joiner.key")).unwrap();
+    let key = identity.key();
+    let peer = crate::Peer {
+        id: crate::auth::node_id(&key),
+        name: "joiner".into(),
+        zone: String::new(),
+        addr: "127.0.0.1:1".parse().unwrap(),
+        key,
+    };
+    let request = (peer.clone(), identity.sign(&peer).unwrap(), true);
+    let invite = crate::auth::Identity::from_der(secret).unwrap();
+    // The first answer is lost; the joiner, which never started, asks again with the same request.
+    for attempt in 0..2 {
+        let link = Link::new(&inviter, &invite).unwrap();
+        let answer: Result<(Roster, u64)> = link.call("join", &request).await;
+        let (roster, _) = answer.unwrap_or_else(|e| panic!("attempt {attempt}: {e}"));
+        assert!(roster.peers.contains_key(&peer.id));
+    }
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

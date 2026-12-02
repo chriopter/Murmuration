@@ -1260,6 +1260,7 @@ impl RaftStateMachine<C> for Store {
                                             r.invites.retain(|(k, _)| *k != token);
                                             r.aliases.remove(&peer.id.to_string());
                                             r.removed.remove(&peer.key);
+                                            r.admitted(peer.id, &token, admitted);
                                             r.register(peer);
                                             true
                                         } else {
@@ -1410,10 +1411,40 @@ pub(crate) struct Roster {
 }
 // In the alias table, so that rosters saved or snapshotted before it had one read the same.
 const VERSION: &str = "version:";
+/// How long after its admission a join without a data dir may be repeated with the same invite.
+pub(crate) const JOIN_RETRY_SECS: u64 = 300;
 impl Roster {
     /// The log index of the last change of the members: the same list has the same version everywhere.
     pub fn version(&self) -> u64 {
         self.aliases.get(VERSION).copied().unwrap_or(0)
+    }
+    // Which invite admitted a member, and when: a join tried again after a lost answer repeats them.
+    fn admitted(&mut self, id: u64, token: &[u8], at: u64) {
+        let tag = u64::from_be_bytes(crate::auth::hash(token)[..8].try_into().unwrap());
+        self.aliases.insert(format!("admitted:{id}"), tag);
+        self.aliases.insert(format!("admitted at:{id}"), at);
+    }
+    /// Whether this invite admitted a member shortly before: its join may be tried again.
+    pub fn admitted_with(&self, token: &[u8], now: u64) -> bool {
+        let tag = u64::from_be_bytes(crate::auth::hash(token)[..8].try_into().unwrap());
+        self.aliases
+            .range("admitted:".to_string().."admitted;".to_string())
+            .any(|(k, t)| {
+                *t == tag
+                    && self
+                        .aliases
+                        .get(&format!("admitted at:{}", &k["admitted:".len()..]))
+                        .is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_SECS)
+            })
+    }
+    /// Whether this is the join that admitted the member, tried again shortly after.
+    pub fn same_admission(&self, id: u64, token: &[u8], now: u64) -> bool {
+        let tag = u64::from_be_bytes(crate::auth::hash(token)[..8].try_into().unwrap());
+        self.aliases.get(&format!("admitted:{id}")) == Some(&tag)
+            && self
+                .aliases
+                .get(&format!("admitted at:{id}"))
+                .is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_SECS)
     }
     pub fn register(&mut self, peer: crate::Peer) {
         // A name taken again keeps its former nodes: rows addressed to the name before stay findable by it.
@@ -1527,6 +1558,10 @@ impl Store {
         tokio::task::spawn_blocking(move || store.admission())
             .await
             .map_err(err)?
+    }
+    /// Whether this node has heard a mark of the member: it ran with a data dir.
+    pub(crate) fn has_run(&self, peer: u64) -> bool {
+        self.marks.lock().unwrap().knows(peer)
     }
     pub(crate) fn stale(&self) -> bool {
         self.marks.lock().unwrap().stale
