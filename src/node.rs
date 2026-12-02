@@ -2856,19 +2856,28 @@ impl Node {
     async fn client_write_classified(
         &self,
         cmd: Command,
-    ) -> Result<openraft::raft::ClientWriteResponse<C>> {
-        use openraft::errors::RaftError;
-        let answer = tokio::select! {
-            answer = self.0.raft.client_write(cmd) => answer,
-            e = self.lost_majority() => return Err(e),
+    ) -> Result<openraft::raft::WriteResponse<C>> {
+        let answer = async {
+            // An error here: the Raft core never took the entry.
+            let mut answers = self
+                .0
+                .raft
+                .client_write_many([cmd], Default::default())
+                .await
+                .map_err(not_connected)?;
+            match answers.next().await {
+                Some(Ok(answer)) => answer.map_err(write_refused),
+                // Taken, then the Raft core stopped: the entry may be in the log.
+                Some(Err(_)) | None => Err(interrupted()),
+            }
         };
-        answer.map_err(|e| match e {
-            RaftError::APIError(e) => write_refused(e),
-            RaftError::Fatal(f) => not_connected(f),
-        })
+        tokio::select! {
+            answer = answer => answer,
+            e = self.lost_majority() => Err(e),
+        }
     }
     async fn write(&self, cmd: Command) -> Result<bool> {
-        Ok(self.client_write_classified(cmd).await?.data)
+        Ok(self.client_write_classified(cmd).await?.response)
     }
     pub async fn execute_synced(
         &self,
@@ -2929,6 +2938,8 @@ impl Node {
             match response {
                 Ok((results, index)) => {
                     if leader != Some(self.id()) {
+                        // Confirmed by the leader: from here on the write has run, whatever happens on this node.
+                        let unapplied = |e: std::io::Error| confirmed_unapplied(index, e);
                         let mut stop = self.0.stop.subscribe();
                         let applied =
                             self.0
@@ -2937,12 +2948,12 @@ impl Node {
                                 .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut stop);
                         tokio::pin!(applied);
                         tokio::select! {
-                            result = &mut applied => result?,
+                            result = &mut applied => result.map_err(unapplied)?,
                             _ = sleep(Duration::from_secs(1)) => {
                                 // This request still waits for its own commit. Subsequent
                                 // requests can be refused before modifying the leader.
                                 self.0.slow_local_write.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
-                                applied.await?;
+                                applied.await.map_err(unapplied)?;
                             }
                         }
                     }
@@ -3001,6 +3012,7 @@ impl Node {
     ) -> Result<(crate::value::Results, u64)> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let mut stopped = self.0.stop.subscribe();
+        let statements = Arc::new(statements);
         {
             let mut queue = self.0.sql_queue.lock().await;
             // At most one group waiting behind the group being committed.
@@ -3014,15 +3026,31 @@ impl Node {
                 }
             }
             queue.push_back(SqlRequest {
-                statements: Arc::new(statements),
+                statements: statements.clone(),
                 reply,
             });
         }
         self.0.sql_work.notify_one();
         tokio::select! {
-            res=rx=>res.map_err(err)?,
-            _=stopped.wait_for(|v|*v)=>Err(not_connected("node stopped")),
-            e=self.lost_majority()=>Err(e),
+            res = rx => return res.unwrap_or_else(|_| Err(interrupted())),
+            _ = stopped.wait_for(|v| *v) => {}
+            e = self.lost_majority() => return Err(e),
+        }
+        Err(self.withdraw_sql(&statements).await)
+    }
+    // A write that still waits in the queue never went out and may be sent again; once the committer took it, it
+    // may be in the log.
+    async fn withdraw_sql(&self, statements: &Arc<crate::value::Statements>) -> std::io::Error {
+        let mut queue = self.0.sql_queue.lock().await;
+        match queue
+            .iter()
+            .position(|r| Arc::ptr_eq(&r.statements, statements))
+        {
+            Some(waiting) => {
+                queue.remove(waiting);
+                not_connected("node stopped before the write was proposed")
+            }
+            None => interrupted(),
         }
     }
     // Resolves once a call has waited the election retry budget and for as long no majority has answered this
@@ -3109,26 +3137,38 @@ impl Node {
             let _ = batch.remove(0).reply.send(result.map(|rows| (rows, 0)));
             return Ok(());
         }
+        // An error here: the Raft core took none of the group, every write of it may be sent again.
         let mut applied = self
             .0
             .raft
             .client_write_many(commands, Default::default())
             .await
             .map_err(not_connected)?;
+        // Once the core stopped answering, every write of the group it took may be in the log.
+        let mut cut_off = false;
         for result in results {
             let answer = match result {
-                Ok(rows) => {
-                    let response = applied
-                        .next()
-                        .await
-                        .ok_or_else(|| not_connected("SQL group interrupted"))?
-                        .map_err(not_connected)?
-                        .map_err(write_refused)?;
-                    if !response.response {
-                        break;
+                Ok(_) if cut_off => Err(interrupted()),
+                Ok(rows) => match applied.next().await {
+                    Some(Ok(Ok(response))) => {
+                        if !response.response {
+                            break;
+                        }
+                        Ok((rows, response.log_id.index))
                     }
-                    Ok((rows, response.log_id.index))
-                }
+                    Some(Ok(Err(refusal))) => {
+                        let e = write_refused(refusal);
+                        // The core admits a group as a whole: refused, none of it was appended.
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            return Err(e);
+                        }
+                        Err(e)
+                    }
+                    Some(Err(_)) | None => {
+                        cut_off = true;
+                        Err(interrupted())
+                    }
+                },
                 Err(e) => Err(e),
             };
             let _ = batch.remove(0).reply.send(answer);
@@ -3328,6 +3368,20 @@ type ReadDone = (u64, std::result::Result<u64, (std::io::ErrorKind, String)>);
 
 fn retry_write(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string())
+}
+
+// The Raft core stopped (the node stops, leaves, or found it is an older copy) after it took the entry.
+fn interrupted() -> std::io::Error {
+    timed_out(
+        "the node stopped while the write was being committed; its outcome is unknown, it may be committed",
+    )
+}
+
+// The leader confirmed it; this node did not apply it in time. Not to be sent again: it ran.
+fn confirmed_unapplied(index: u64, e: std::io::Error) -> std::io::Error {
+    timed_out(format!(
+        "confirmed at log index {index}, but not applied on this node yet ({e}); it ran, do not send it again: a read here sees it after read_barrier succeeds"
+    ))
 }
 
 // Only a proposal refused before its entry was appended is tried again. An entry discarded later (its log taken
@@ -3578,7 +3632,8 @@ impl Node {
         if leader == self.id() {
             self.issue_invite().await
         } else {
-            self.0.links.get(leader)?.call("invite", &()).await
+            // Taken by the leader, an invite is in the log: a lost answer is TimedOut.
+            self.0.links.get(leader)?.call_once("invite", &()).await
         }
     }
     async fn issue_invite(&self) -> Result<String> {
@@ -3702,13 +3757,14 @@ impl Node {
         if leader == self.id() {
             self.remove_member(name).await?;
         } else {
-            let index = self.0.links.get(leader)?.call("remove", &name).await?;
+            let index = self.0.links.get(leader)?.call_once("remove", &name).await?;
             if name != self.0.peer.name {
                 self.0
                     .links
                     .store
                     .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
-                    .await?;
+                    .await
+                    .map_err(|e| confirmed_unapplied(index, e))?;
             }
         }
         Ok(())
@@ -3728,7 +3784,7 @@ impl Node {
         let response = self
             .client_write_classified(Command::Retire { id, heir })
             .await?;
-        if !response.data {
+        if !response.response {
             return Err(retry_write("membership changed during retirement"));
         }
         Ok(response.log_id.index)
@@ -3954,7 +4010,7 @@ impl Node {
                 at: crate::auth::now(),
             })
             .await?;
-        if !removed.data {
+        if !removed.response {
             return Err(err("member already removed"));
         }
         // From now on its copies are those of a removed node.
@@ -5668,6 +5724,7 @@ async fn a_forwarded_write_whose_leader_broke_off_after_taking_it_has_an_unknown
         .await
         .unwrap();
     asking.read_barrier().await.unwrap();
+    rpc::HELD_WRITE.store(false, std::sync::atomic::Ordering::SeqCst);
     rpc::HOLD_WRITE_ANSWERS.lock().unwrap().insert(leader.id());
     let write = asking.execute_synced("INSERT INTO t VALUES(1)", &[]);
     tokio::pin!(write);
@@ -5740,6 +5797,127 @@ async fn a_forwarded_write_that_never_left_may_be_sent_again() {
         std::io::ErrorKind::NotConnected,
         "a write that never left is said to have an unknown outcome: {error}"
     );
+    for n in followers.iter() {
+        n.stop().await.unwrap();
+    }
+}
+
+// Held on a thread of its own: this node applies nothing until the sender is dropped.
+#[cfg(test)]
+fn hold_apply_of(node: &Node) -> std::sync::mpsc::Sender<()> {
+    let store = node.0.links.store.clone();
+    let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    std::thread::spawn(move || {
+        let _apply = store.hold_apply();
+        held.0.send(()).unwrap();
+        let _ = release.1.recv();
+    });
+    held.1.recv().unwrap();
+    release.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_that_cannot_apply_a_confirmed_write_in_time_does_not_call_it_unsent() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let behind = &followers[0];
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    behind.read_barrier().await.unwrap();
+    let hold = hold_apply_of(behind);
+    let error = timeout(
+        Duration::from_secs(15),
+        behind.execute_synced("INSERT INTO t VALUES(1)", &[]),
+    )
+    .await
+    .expect("write hangs")
+    .expect_err("returned before this node applied it");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a write the leader confirmed is said to be safe to send again: {error}"
+    );
+    drop(hold);
+    // It ran: sending it again would have run it twice.
+    leader.read_barrier().await.unwrap();
+    let rows: i64 = leader
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+// A write and an invite on a leader that no follower hears, until both are in its log.
+#[cfg(test)]
+async fn proposed_on_a_cut_off_leader(
+    leader: &Node,
+    followers: &[Node],
+) -> (
+    tokio::task::JoinHandle<Result<crate::WriteResult>>,
+    tokio::task::JoinHandle<Result<String>>,
+) {
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let before = leader.0.raft.metrics().borrow_watched().last_log_index;
+    for f in followers {
+        cut(leader, f, 1000);
+        cut(f, leader, 1000);
+    }
+    let writer = leader.clone();
+    let write =
+        tokio::spawn(async move { writer.execute_synced("INSERT INTO t VALUES(1)", &[]).await });
+    let inviter = leader.clone();
+    let invite = tokio::spawn(async move { inviter.invite().await });
+    timeout(Duration::from_secs(3), async {
+        while leader.0.raft.metrics().borrow_watched().last_log_index < before.map(|i| i + 2) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the leader did not take both entries");
+    (write, invite)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_stops_while_committing_says_the_outcome_is_unknown() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (write, invite) = proposed_on_a_cut_off_leader(&leader, &followers).await;
+    leader.stop().await.unwrap();
+    let write = write.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(
+        write.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a write that is in the log is said to be safe to send again: {write}"
+    );
+    let invite = invite.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(invite.kind(), std::io::ErrorKind::TimedOut, "{invite}");
+    for n in followers.iter() {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_whose_raft_stops_while_committing_says_the_outcome_is_unknown() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (write, invite) = proposed_on_a_cut_off_leader(&leader, &followers).await;
+    // Raft alone stops (as on a storage error), the node does not.
+    leader.0.raft.shutdown().await.unwrap();
+    let write = write.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(
+        write.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a write that is in the log is said to be safe to send again: {write}"
+    );
+    let invite = invite.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(invite.kind(), std::io::ErrorKind::TimedOut, "{invite}");
+    let _ = leader.stop().await;
     for n in followers.iter() {
         n.stop().await.unwrap();
     }
