@@ -133,9 +133,49 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-fn holder_score(id: &str, member: &str) -> Vec<u8> {
-    // Keep the existing wire-independent score for tables addressed by ID.
-    crate::auth::hash(&serde_json::to_vec(&([id], member)).expect("string tuple"))
+type Score = [u8; 32];
+// Keep the existing wire-independent score for tables addressed by ID: the hash of
+// the JSON tuple ([id], member). The part every member shares is written once.
+fn holder_scores(id: &str) -> impl FnMut(&str) -> Score {
+    let mut json = vec![b'['];
+    serde_json::to_writer(&mut json, &[id]).expect("string");
+    json.push(b',');
+    let shared = json.len();
+    move |member| {
+        json.truncate(shared);
+        serde_json::to_writer(&mut json, member).expect("string");
+        json.push(b']');
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &json);
+        digest.as_ref().try_into().expect("SHA-256")
+    }
+}
+
+type Scored = (std::cmp::Reverse<Score>, u64);
+// Take the best candidate, one scan per copy still needed. A copy that must open a
+// new zone comes from the zones not covered yet, if there are any.
+fn select_spares<'a>(
+    mut candidates: Vec<Scored>,
+    required: usize,
+    zones: usize,
+    zone: impl Fn(u64) -> &'a str,
+    covered: &mut BTreeSet<&'a str>,
+    dest: &mut Vec<u64>,
+) {
+    while dest.len() < required || covered.len() < zones {
+        let missing = zones.saturating_sub(covered.len());
+        let spread = missing > 0 && required.saturating_sub(dest.len()) <= missing;
+        let best = |new_zone: bool| {
+            (0..candidates.len())
+                .filter(|&i| !new_zone || !covered.contains(zone(candidates[i].1)))
+                .min_by(|&a, &b| candidates[a].cmp(&candidates[b]))
+        };
+        let Some(index) = spread.then(|| best(true)).flatten().or_else(|| best(false)) else {
+            break;
+        };
+        let (_, id) = candidates.swap_remove(index);
+        covered.insert(zone(id));
+        dest.push(id);
+    }
 }
 
 impl Node {
@@ -718,26 +758,21 @@ impl Node {
         if dest.len() >= required && covered.len() >= zones {
             return dest;
         }
-        candidates.sort_by_cached_key(|peer| {
-            let name = peers.get(peer).map_or("", |p| p.name.as_str());
-            (std::cmp::Reverse(holder_score(id, name)), *peer)
-        });
-        while !candidates.is_empty() && (dest.len() < required || covered.len() < zones) {
-            let index = if required.saturating_sub(dest.len())
-                <= zones.saturating_sub(covered.len())
-                && covered.len() < zones
-            {
-                candidates
-                    .iter()
-                    .position(|id| !covered.contains(zone(*id)))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let id = candidates.remove(index);
-            covered.insert(zone(id));
-            dest.push(id);
-        }
+        let mut score = holder_scores(id);
+        select_spares(
+            candidates
+                .into_iter()
+                .map(|peer| {
+                    let name = peers.get(&peer).map_or("", |p| p.name.as_str());
+                    (std::cmp::Reverse(score(name)), peer)
+                })
+                .collect(),
+            required,
+            zones,
+            zone,
+            &mut covered,
+            &mut dest,
+        );
         dest
     }
     /// Store an immutable row. With parity configured, prefer the named nodes
@@ -3671,13 +3706,110 @@ fn liveness_budget_counts_parallel_ping_batches() {
 }
 
 #[test]
+fn one_pass_spares_equal_the_sorted_selection() {
+    // The function this replaced, kept verbatim as the oracle.
+    fn sorted<'a>(
+        mut candidates: Vec<Scored>,
+        required: usize,
+        zones: usize,
+        zone: impl Fn(u64) -> &'a str,
+        covered: &mut BTreeSet<&'a str>,
+        dest: &mut Vec<u64>,
+    ) {
+        candidates.sort();
+        let mut candidates: Vec<_> = candidates.into_iter().map(|c| c.1).collect();
+        while !candidates.is_empty() && (dest.len() < required || covered.len() < zones) {
+            let index = if required.saturating_sub(dest.len())
+                <= zones.saturating_sub(covered.len())
+                && covered.len() < zones
+            {
+                candidates
+                    .iter()
+                    .position(|id| !covered.contains(zone(*id)))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let id = candidates.remove(index);
+            covered.insert(zone(id));
+            dest.push(id);
+        }
+    }
+    let mut state = 1u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n
+    };
+    let names = ["", "a", "b", "c", "d", "e", "f", "g"];
+    let mut spread = 0;
+    for case in 0..200_000 {
+        // Small rosters and few score values make ties, missing zones and
+        // impossible rules common; the last bits of a score decide otherwise.
+        let n = next(if case % 8 == 0 { 101 } else { 12 });
+        let zones_there = 1 + next(names.len());
+        let place: BTreeMap<u64, &str> = (0..n as u64 + 2)
+            .map(|id| (id, names[next(zones_there)]))
+            .collect();
+        let zone = |id: u64| place.get(&id).copied().unwrap_or("");
+        let values = 1 + next(300);
+        let mut pool: Vec<u64> = (0..n as u64).collect();
+        for i in (1..pool.len()).rev() {
+            pool.swap(i, next(i + 1));
+        }
+        let candidates: Vec<Scored> = pool
+            .iter()
+            .map(|&id| {
+                let mut score = [0; 32];
+                score[30..].copy_from_slice(&(next(values) as u16).to_be_bytes());
+                (std::cmp::Reverse(score), id)
+            })
+            .collect();
+        let required = next(n + 3);
+        let zones = next(names.len() + 2);
+        // Homes already chosen.
+        let homes: Vec<u64> = (0..next(3) as u64).map(|i| n as u64 + i).collect();
+        let covered: BTreeSet<&str> = homes.iter().map(|&h| zone(h)).collect();
+        let (mut c1, mut c2) = (covered.clone(), covered);
+        let (mut d1, mut d2) = (homes.clone(), homes);
+        sorted(candidates.clone(), required, zones, zone, &mut c1, &mut d1);
+        select_spares(candidates, required, zones, zone, &mut c2, &mut d2);
+        assert_eq!((&d1, &c1), (&d2, &c2), "case {case}");
+        spread += usize::from(c1.len() > 1 && zones > 1);
+    }
+    assert!(spread > 10_000, "rules that spread over zones: {spread}");
+}
+
+#[test]
+fn scores_equal_the_hash_of_the_json_tuple() {
+    let odd = [
+        "",
+        "a",
+        "p10",
+        "quote\"",
+        "back\\slash",
+        "\n\u{1}\0",
+        "ü\u{10ffff}",
+    ];
+    for id in odd {
+        let mut score = holder_scores(id);
+        // One scorer serves a whole roster: longer and shorter names alternate.
+        for member in odd.iter().chain(odd.iter().rev()) {
+            let json = serde_json::to_vec(&([id], member)).unwrap();
+            assert_eq!(score(member).to_vec(), crate::auth::hash(&json));
+        }
+    }
+}
+
+#[test]
 fn extra_holder_distribution() {
     let candidates = ["peer-1", "peer-2", "peer-3"];
     let mut counts = [0; 3];
     for i in 0u32..12_000 {
         let id = format!("{:x?}", crate::auth::hash(&i.to_le_bytes()));
         let winner = (0..3)
-            .max_by_key(|&n| holder_score(&id, candidates[n]))
+            .max_by_key(|&n| holder_scores(&id)(candidates[n]))
             .unwrap();
         counts[winner] += 1;
     }
