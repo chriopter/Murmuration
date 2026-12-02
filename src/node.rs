@@ -2846,20 +2846,14 @@ impl Node {
         &self,
         cmd: Command,
     ) -> Result<openraft::raft::ClientWriteResponse<C>> {
-        use openraft::errors::{ClientWriteError, RaftError};
+        use openraft::errors::RaftError;
         let answer = tokio::select! {
             answer = self.0.raft.client_write(cmd) => answer,
             e = self.lost_majority() => return Err(e),
         };
         answer.map_err(|e| match e {
-            RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
-                retry_write(format!("forward to leader: {fwd}"))
-            }
-            RaftError::APIError(ClientWriteError::LogEntryDiscarded(fwd)) => {
-                retry_write(format!("log entry discarded: {fwd}"))
-            }
+            RaftError::APIError(e) => write_refused(e),
             RaftError::Fatal(f) => not_connected(f),
-            other => err(other),
         })
     }
     async fn write(&self, cmd: Command) -> Result<bool> {
@@ -3106,7 +3100,7 @@ impl Node {
                         .await
                         .ok_or_else(|| not_connected("SQL group interrupted"))?
                         .map_err(not_connected)?
-                        .map_err(retry_write)?;
+                        .map_err(write_refused)?;
                     if !response.response {
                         break;
                     }
@@ -3311,6 +3305,20 @@ type ReadDone = (u64, std::result::Result<u64, (std::io::ErrorKind, String)>);
 
 fn retry_write(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, e.to_string())
+}
+
+// Only a proposal refused before its entry was appended is tried again. An entry discarded later (its log taken
+// over by another leader's, or by a snapshot) may be committed already, or still be: running it again could run
+// it twice, so its outcome is unknown, as after a lost majority.
+fn write_refused(e: openraft::errors::ClientWriteError<C>) -> std::io::Error {
+    use openraft::errors::ClientWriteError;
+    match e {
+        ClientWriteError::ForwardToLeader(fwd) => retry_write(format!("forward to leader: {fwd}")),
+        ClientWriteError::LogEntryDiscarded(fwd) => timed_out(format!(
+            "log entry discarded on leader change; the outcome is unknown, it may be committed: {fwd}"
+        )),
+        other => err(other),
+    }
 }
 
 fn attached(dir: &Path) -> Result<Connection> {
@@ -4988,6 +4996,17 @@ async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
         assert!(is_transport_error(&error), "{error:?}");
     }
     leader.stop().await.unwrap();
+}
+
+#[test]
+fn a_write_whose_entry_was_discarded_is_not_run_again() {
+    use openraft::errors::{ClientWriteError, ForwardToLeader};
+    // Refused before it entered the log: the write is tried again (with the next leader).
+    let before = write_refused(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+    assert_eq!(before.kind(), std::io::ErrorKind::WouldBlock);
+    // In the log and then discarded: another leader may have committed it.
+    let after = write_refused(ClientWriteError::LogEntryDiscarded(ForwardToLeader::empty()));
+    assert_eq!(after.kind(), std::io::ErrorKind::TimedOut, "{after}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
