@@ -4065,6 +4065,52 @@ async fn a_removed_node_s_acknowledgement_replaces_neither_copy_nor_delete() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_follows_a_leader_that_is_not_in_its_member_list() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let behind = &followers[1];
+    // What it knew before the leader joined, as if it had been cut off since.
+    let mut old = (*behind.0.links.store.roster()).clone();
+    old.peers.remove(&leader.id());
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "joined".into();
+    cfg.node.data_dir = leader.0.cfg.node.data_dir.with_file_name("joined");
+    let token = leader.invite().await.unwrap();
+    let joined = Node::join(cfg, &token).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while behind.0.links.store.roster().peers.len() != 4 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    behind.0.links.store.seed(old, None).unwrap();
+    leader
+        .execute_synced("CREATE TABLE while_away(id)", &[])
+        .await
+        .unwrap();
+    let caught_up = timeout(Duration::from_secs(15), async {
+        loop {
+            let db = behind.connection().unwrap();
+            let sql = "SELECT 1 FROM synchronized.sqlite_schema WHERE name='while_away'";
+            if db.prepare(sql).unwrap().exists([]).unwrap() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(caught_up.is_ok(), "never caught up");
+    assert_eq!(behind.0.links.store.roster().peers.len(), 4);
+    behind
+        .execute_synced("INSERT INTO while_away VALUES(1)", &[])
+        .await
+        .unwrap();
+    for n in followers.iter().chain([&leader, &joined]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn applying_sql_survives_a_brief_competing_wal_writer() {
     apply_after_competing_writer(Duration::from_millis(350)).await;
 }
