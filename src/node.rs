@@ -3040,6 +3040,17 @@ impl Node {
             sleep(Duration::from_millis(100)).await;
         }
     }
+    // Work that needs the voters, given up like a write when no majority answers this leader. What it proposed
+    // may still be committed.
+    async fn bounded_by_majority<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::select! {
+            done = work => done,
+            e = self.lost_majority() => Err(e),
+        }
+    }
     async fn commit_sql_groups(&self) {
         loop {
             self.0.sql_work.notified().await;
@@ -3575,7 +3586,10 @@ impl Node {
         secret: Vec<u8>,
         fresh: bool,
     ) -> Result<(crate::synchronized::Roster, u64)> {
-        let _guard = self.0.membership_lock.lock().await;
+        // The lock may be held by a membership change that waits for voters that are gone.
+        let _guard = self
+            .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
+            .await?;
         let roster = self.0.links.store.roster();
         // Raft counts on the log and the vote of everyone who ever took part. The only member that may come back
         // without a data dir is one whose join is being tried again after a lost answer: the same invite, within
@@ -3721,7 +3735,9 @@ impl Node {
             }
             self.require_majority_without(peer.id, true, true).await?;
         }
-        let _guard = self.0.membership_lock.lock().await;
+        let _guard = self
+            .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
+            .await?;
         let peer = self
             .0
             .links
@@ -3900,20 +3916,26 @@ impl Node {
                 .voter_ids()
                 .filter(|voter| *voter != id)
                 .collect();
+            self.bounded_by_majority(async {
+                self.0
+                    .raft
+                    .change_membership(voters, false)
+                    .await
+                    .map_err(err)
+            })
+            .await?;
+        }
+        self.bounded_by_majority(async {
             self.0
                 .raft
-                .change_membership(voters, false)
+                .change_membership(
+                    openraft::impls::ChangeMembers::RemoveNodes(BTreeSet::from([id])),
+                    false,
+                )
                 .await
-                .map_err(err)?;
-        }
-        self.0
-            .raft
-            .change_membership(
-                openraft::impls::ChangeMembers::RemoveNodes(BTreeSet::from([id])),
-                false,
-            )
-            .await
-            .map_err(err)?;
+                .map_err(err)
+        })
+        .await?;
         let removed = self
             .client_write_classified(Command::Removal {
                 id,
@@ -4995,6 +5017,43 @@ async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
         let error = answer.expect("confirmed without a majority");
         assert!(is_transport_error(&error), "{error:?}");
     }
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_behind_a_stuck_membership_change_fails_in_time() {
+    use base64::Engine;
+    let (_dir, leader, followers) = wan_cluster().await;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(leader.invite().await.unwrap())
+        .unwrap();
+    let (_, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&token).unwrap();
+    // What the join request carries: the invite's key, and the new node.
+    let invite = crate::auth::Identity::from_der(secret).unwrap().key();
+    let key = crate::auth::Identity::from_der(crate::auth::invite_key().unwrap())
+        .unwrap()
+        .key();
+    let peer = crate::Peer {
+        zone: String::new(),
+        id: crate::auth::node_id(&key),
+        name: "late".into(),
+        addr: "127.0.0.1:9".parse().unwrap(),
+        key,
+    };
+    for n in &followers {
+        n.stop().await.unwrap();
+    }
+    // As a membership change that waits for the voters that are gone.
+    let held = leader.0.membership_lock.lock().await;
+    let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
+    let answer = timeout(limit, leader.admit(peer, invite, true))
+        .await
+        .expect("admission hangs");
+    let Err(error) = answer else {
+        panic!("admitted without a majority")
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    drop(held);
     leader.stop().await.unwrap();
 }
 
