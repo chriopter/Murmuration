@@ -3296,9 +3296,18 @@ impl Node {
         }
         self.handoff().await?;
         // The hand-over can take long, and the voters were counted before it: asked again right before this one
-        // goes. Refused, it keeps running as a retired voter, and a later leave goes on from here.
-        self.require_majority_without(self.id(), false, true)
-            .await?;
+        // goes. Refused, it keeps running as a retired voter, and a later leave goes on from here. The voters are
+        // those the leader has: this node may not have a change of them yet that a majority already took, so it
+        // catches up with the leader first. A leader that no longer knows this node has removed it, and took it
+        // out of the voters before that: nothing of the mesh counts on it.
+        match self.read_barrier().await {
+            Ok(()) => {
+                self.require_majority_without(self.id(), false, true)
+                    .await?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
         self.stop().await
     }
     async fn wait_for_retirement(&self, index: u64) -> Result<()> {
@@ -5289,6 +5298,110 @@ async fn an_admission_behind_a_stuck_membership_change_fails_in_time() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     drop(held);
     leader.stop().await.unwrap();
+}
+
+// The voters as this node has them.
+#[cfg(test)]
+fn voter_set(n: &Node) -> BTreeSet<u64> {
+    n.0.raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect()
+}
+// Until every follower is in the leader's Raft membership (a learner at least).
+#[cfg(test)]
+async fn all_in_raft(leader: &Node, followers: &[Node]) {
+    timeout(Duration::from_secs(15), async {
+        while followers.iter().any(|f| {
+            leader
+                .0
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .membership()
+                .get_node(&f.id())
+                .is_none()
+        }) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("not all followers are in the membership");
+}
+// Holds a node's stray store until the returned sender is used or dropped: a drain waits meanwhile.
+#[cfg(test)]
+async fn hold_store(n: &Node) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (taken, take) = tokio::sync::oneshot::channel();
+    let target = n.0.target.clone();
+    let holder = std::thread::spawn(move || {
+        let _store = target.lock().unwrap();
+        taken.send(()).unwrap();
+        let _ = held.recv();
+    });
+    take.await.unwrap();
+    (release, holder)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaving_voter_counts_the_voters_the_leader_has() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c"]).await;
+    all_in_raft(&leader, &followers).await;
+    let voters = voter_set(&leader);
+    let (mut voting, others): (Vec<&Node>, Vec<&Node>) =
+        followers.iter().partition(|n| voters.contains(&n.id()));
+    let (leaving, kept, learner) = (voting.remove(0), voting.remove(0), others[0]);
+    // Its hand-over waits for its store, held here until the voters have changed behind its back.
+    let (release, holder) = hold_store(leaving).await;
+    let left = {
+        let n = leaving.clone();
+        tokio::spawn(async move { n.leave().await })
+    };
+    timeout(Duration::from_secs(20), async {
+        while !leaving.leaving() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("not retired");
+    // From now on it hears nothing from the leader, and does not learn that the learner takes the place of the
+    // other voter, which stays a member and answers.
+    let lost = |rate| {
+        leader.0.links.get(leaving.id()).unwrap().lost[0]
+            .store(rate, std::sync::atomic::Ordering::Relaxed)
+    };
+    lost(1000);
+    leader
+        .0
+        .raft
+        .change_membership(
+            BTreeSet::from([leader.id(), leaving.id(), learner.id()]),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(voter_set(leaving).contains(&kept.id()));
+    // Without the leaving one, the leader is the only voter left that answers.
+    learner.stop().await.unwrap();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let left = timeout(Duration::from_secs(40), left)
+        .await
+        .expect("leave hangs")
+        .unwrap();
+    assert!(
+        left.is_err(),
+        "left although the voters the leader has lose their majority without it"
+    );
+    assert!(!*leaving.0.stop.borrow());
+    lost(0);
+    for n in [kept, leaving, &leader] {
+        n.stop().await.unwrap();
+    }
 }
 
 #[test]
