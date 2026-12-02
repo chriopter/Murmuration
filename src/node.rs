@@ -2577,7 +2577,11 @@ impl Node {
         cmd: Command,
     ) -> Result<openraft::raft::ClientWriteResponse<C>> {
         use openraft::errors::{ClientWriteError, RaftError};
-        self.0.raft.client_write(cmd).await.map_err(|e| match e {
+        let answer = tokio::select! {
+            answer = self.0.raft.client_write(cmd) => answer,
+            e = self.lost_majority() => return Err(e),
+        };
+        answer.map_err(|e| match e {
             RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
                 retry_write(format!("forward to leader: {fwd}"))
             }
@@ -2742,6 +2746,34 @@ impl Node {
         tokio::select! {
             res=rx=>res.map_err(err)?,
             _=stopped.wait_for(|v|*v)=>Err(not_connected("node stopped")),
+            e=self.lost_majority()=>Err(e),
+        }
+    }
+    // Resolves once a call has waited the election retry budget and for as long no majority has answered this
+    // leader. A slow write whose majority answers is not bounded by it. What was proposed can still be committed
+    // later, by this leader or the next one.
+    async fn lost_majority(&self) -> std::io::Error {
+        use openraft::Instant as _;
+        let budget = Duration::from_millis(ELECTION_MAX_MS);
+        sleep(budget).await;
+        loop {
+            let silent = {
+                let metrics = self.0.raft.metrics();
+                let m = metrics.borrow_watched();
+                let alone = m
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .all(|id| id == self.id());
+                // While an election is open nobody answers either.
+                !alone
+                    && m.last_quorum_acked
+                        .is_none_or(|at| at.into_inner().elapsed() >= budget)
+            };
+            if silent {
+                return timed_out("no majority answers the leader; the outcome is unknown");
+            }
+            sleep(Duration::from_millis(100)).await;
         }
     }
     async fn commit_sql_groups(&self) {
@@ -4199,6 +4231,36 @@ async fn an_old_member_list_makes_no_row_absent() {
     for n in followers.iter().chain([&leader, &joined]) {
         n.stop().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id INTEGER)", &[])
+        .await
+        .unwrap();
+    for n in &followers {
+        n.stop().await.unwrap();
+    }
+    let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
+    let first = timeout(limit, leader.execute_synced("INSERT INTO t VALUES(1)", &[]));
+    // Queued behind the first, which stays open.
+    let second = async {
+        sleep(Duration::from_secs(1)).await;
+        timeout(limit, leader.execute_synced("INSERT INTO t VALUES(2)", &[])).await
+    };
+    let invite = timeout(limit, leader.invite());
+    let (first, second, invite) = tokio::join!(first, second, invite);
+    for answer in [
+        first.expect("write hangs").err(),
+        second.expect("queued write hangs").err(),
+        invite.expect("invite hangs").err(),
+    ] {
+        let error = answer.expect("confirmed without a majority");
+        assert!(is_transport_error(&error), "{error:?}");
+    }
+    leader.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -18,7 +18,7 @@ Murmur only talks to Murmur of the same version, so this page describes behaviou
 3. **Atomic:** `transaction_synced` applies all its statements or none.
 4. **Unique stays unique:** constraints such as `UNIQUE` are checked in that one order, so two nodes can never both win the same name.
 5. **Read your writes:** after a confirmed write, a read on the same node sees it, also on a follower; a follower waits up to 5 s to catch up, then returns a retryable error.
-6. **Leader loss:** while a new leader is elected (2–4 s), synced writes fail with a retryable error; reads keep working locally.
+6. **Leader loss:** while a new leader is elected (2–4 s), synced writes fail with a retryable error; reads keep working locally. A write, invite or admission on a leader that no majority answers fails after 4 s without one, with `TimedOut`: its outcome is unknown, it may still be committed.
 7. **Speed:** a write waits for the round trip from the leader to a majority of voters, not to the farthest node.
 
 ## Stray tables
