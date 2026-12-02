@@ -30,6 +30,9 @@ pub(crate) type SeenMap = Arc<Mutex<Contacts>>;
 pub(crate) struct Contacts {
     pub peers: BTreeMap<u64, Contact>,
     pub changed: std::collections::BTreeSet<u64>,
+    /// The last reply from each peer; unlike `peers`, its own requests do not count.
+    pub answered: BTreeMap<u64, Instant>,
+    pub suspicion: crate::node::Suspicion,
 }
 impl Contacts {
     pub fn touch(&mut self, id: u64) {
@@ -63,6 +66,9 @@ pub(crate) enum Contact {
 impl Contact {
     pub fn recent(self, ttl: Duration) -> bool {
         matches!(self,Self::Seen(last) if last.elapsed()<ttl)
+    }
+    pub fn recent_at(self, now: Instant, ttl: Duration) -> bool {
+        matches!(self, Self::Seen(last) if now.saturating_duration_since(last) < ttl)
     }
     fn leaving(self) -> bool {
         matches!(self,Self::Leaving(at) if at.elapsed()<Duration::from_secs(3))
@@ -131,10 +137,13 @@ pub(crate) struct Link {
     pub copy_delay_ms: Arc<AtomicU64>,
     #[cfg(test)]
     pub copy_pages: Arc<AtomicU64>,
+    // Per mille of requests (and of replies) that never arrive.
+    #[cfg(test)]
+    pub lost: Arc<[AtomicU64; 2]>,
     control: Option<Channel>,
     bulk: Option<Channel>,
     id: u64,
-    seen: SeenMap,
+    pub seen: SeenMap,
     rpc_count: Arc<AtomicU64>,
     pub(crate) store: Option<crate::synchronized::Store>,
 }
@@ -175,11 +184,22 @@ impl Link {
         })
     }
 
+    #[cfg(test)]
+    async fn wire(lost: Arc<[AtomicU64; 2]>, way: usize) {
+        let rate = lost[way].load(Ordering::Relaxed);
+        let mut dice = [0; 8];
+        aws_lc_rs::rand::fill(&mut dice).unwrap();
+        if u64::from_ne_bytes(dice) % 1000 < rate {
+            std::future::pending::<()>().await;
+        }
+    }
     pub(crate) fn note_rpc_start(&self) {
         self.rpc_count.fetch_add(1, Ordering::Relaxed);
     }
     pub(crate) fn note_success(&self) {
-        self.seen.lock().unwrap().touch(self.id);
+        let mut seen = self.seen.lock().unwrap();
+        seen.touch(self.id);
+        seen.answered.insert(self.id, Instant::now());
     }
     // Also after an answer: one that shows this node to be an old copy must not be counted.
     fn require_current(&self) -> Result<()> {
@@ -274,6 +294,26 @@ impl Link {
         m: &str,
         v: &T,
     ) -> Result<R> {
+        let reply = self.send(m, v).await?;
+        let reply = reply.map_err(|s| self.handle_status(s))?;
+        self.note_success();
+        crate::codec::from_slice(&reply.data)
+    }
+    /// A call whose failure says nothing about liveness: no eviction, so no earlier repair.
+    pub async fn call_quietly<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<R> {
+        let reply = self.send(m, v).await?.map_err(status_err)?;
+        self.note_success();
+        crate::codec::from_slice(&reply.data)
+    }
+    async fn send<T: Serialize + Sync>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<std::result::Result<Packet, tonic::Status>> {
         #[cfg(test)]
         if matches!(m, "merge_batch" | "offer" | "send_missing") {
             if matches!(m, "merge_batch" | "offer") {
@@ -291,7 +331,7 @@ impl Link {
         // Keep application bodies, file and snapshot transfers off the Raft/ping socket.
         // Cloning a cached Link shares both channels; each connects only on first use.
         let mut client = match m {
-            "ping" | "append" | "vote" | "prevote" | "transfer" | "membership"
+            "ping" | "probe" | "append" | "vote" | "prevote" | "transfer" | "membership"
             | "confirm_member" | "join" | "invite" | "remove" | "leaving" | "drain" | "retire" => {
                 Self::client(&self.control)?
             }
@@ -307,16 +347,27 @@ impl Link {
         req.set_timeout(deadline);
         self.require_current()?;
         self.note_rpc_start();
-        let reply = tokio::time::timeout(deadline, client.call(req))
+        let exchange = async {
+            #[cfg(test)]
+            Self::wire(self.lost.clone(), 0).await;
+            let reply = client.call(req).await;
+            #[cfg(test)]
+            Self::wire(self.lost.clone(), 1).await;
+            reply
+        };
+        let reply = tokio::time::timeout(deadline, exchange)
             .await
-            .map_err(|_| {
-                self.handle_status(tonic::Status::deadline_exceeded("peer did not reply"))
-            })?
-            .map_err(|s| self.handle_status(s))?;
-        let reply = self.answer(reply);
+            .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("peer did not reply")));
+        // Answers and refusals both name the sender's member list and what it knows of this node.
+        let reply = match reply {
+            Ok(response) => Ok(self.answer(response)),
+            Err(status) => {
+                self.note(status.metadata());
+                Err(status)
+            }
+        };
         self.require_current()?;
-        self.note_success();
-        crate::codec::from_slice(&reply.data)
+        Ok(reply)
     }
 
     async fn raft<T: Serialize + Sync, R: DeserializeOwned>(
@@ -370,9 +421,13 @@ impl RaftNetworkV2<C> for Link {
             self.require_current().map_err(unreachable)?;
             let mut client = Self::client(&self.control).map_err(unreachable)?;
             let (sent, sent_count) = tokio::sync::watch::channel(0u64);
-            let packets = input.map(|r| Packet {
-                method: String::new(),
-                data: crate::codec::to_vec(&r).expect("serializable Raft entry"),
+            let seen = self.seen.clone();
+            let packets = input.map(move |r| {
+                let word = seen.lock().unwrap().word();
+                Packet {
+                    method: String::new(),
+                    data: crate::codec::to_vec(&(word, r)).expect("serializable Raft entry"),
+                }
             });
             #[cfg(test)]
             let packets = {
@@ -390,6 +445,17 @@ impl RaftNetworkV2<C> for Link {
                     .buffered(64)
             };
             self.note_rpc_start();
+            #[cfg(test)]
+            let packets = {
+                let lost = self.lost.clone();
+                packets.then(move |packet| {
+                    let lost = lost.clone();
+                    async move {
+                        Link::wire(lost, 0).await;
+                        packet
+                    }
+                })
+            };
             let packets = packets
                 .flat_map(append_frames)
                 .inspect(move |_| sent.send_modify(|n| *n += 1));
@@ -419,6 +485,8 @@ impl RaftNetworkV2<C> for Link {
                     else {
                         return Ok(None);
                     };
+                    #[cfg(test)]
+                    Self::wire(link.lost.clone(), 1).await;
                     let packet = packet.map_err(|s| unreachable(link.handle_status(s)))?;
                     link.note_success();
                     let result = if packet.method == "progress" {

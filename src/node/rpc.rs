@@ -136,7 +136,11 @@ impl Mesh for Node {
                         bytes.extend_from_slice(&packet.data);
                         bytes
                     };
-                    let req = crate::codec::from_slice(&data).map_err(invalid)?;
+                    let (word, req): (
+                        Option<super::detector::Word>,
+                        openraft::raft::AppendEntriesRequest<C>,
+                    ) = crate::codec::from_slice(&data).map_err(invalid)?;
+                    let (term, author) = (req.vote.leader_id.term, req.vote.leader_id.node_id);
                     let ack: StreamAppendResult<C> = node
                         .0
                         .raft
@@ -144,6 +148,15 @@ impl Mesh for Node {
                         .await
                         .map_err(failed)?
                         .map_err(Into::into);
+                    let refused =
+                        matches!(ack, Err(openraft::raft::StreamAppendError::HigherVote(_)));
+                    if let Some(word) = word
+                        && author == sender
+                        && !refused
+                    {
+                        let mut seen = node.0.links.seen.lock().unwrap();
+                        seen.hear(term, word, Instant::now());
+                    }
                     Ok(Some((
                         Packet {
                             method: String::new(),
@@ -520,6 +533,7 @@ impl Node {
             }
             "ping" => reply!(()),
             "staying" => reply!(!self.0.departing.load(std::sync::atomic::Ordering::SeqCst)),
+            "probe" => reply!(self.witness(arg!()).await?),
             "append" => {
                 let r: StreamAppendResult<C> = raft
                     .append_entries(arg!())

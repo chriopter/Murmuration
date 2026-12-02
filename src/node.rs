@@ -34,8 +34,10 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+mod detector;
 mod dispatch;
 mod rpc;
+pub(crate) use detector::Suspicion;
 
 const POINT_PROBES: usize = 8;
 const FULL_REPAIR_INTERVAL: Duration = Duration::from_secs(3600);
@@ -383,7 +385,7 @@ impl Node {
                 })
                 .map(|&id| (id, crate::mesh::Contact::Seen(Instant::now())))
                 .collect(),
-            changed: Default::default(),
+            ..Default::default()
         }));
         let links = Links {
             store: store.clone(),
@@ -566,10 +568,12 @@ impl Node {
         let parity = tokio::spawn(async move { bg.apply_parity(repair_queue, Lane::Repair).await });
         let bg = n.clone();
         let fresh = tokio::spawn(async move { bg.apply_parity(fresh_queue, Lane::Fresh).await });
+        let bg = n.clone();
+        let detect = tokio::spawn(async move { bg.detect().await });
         n.0.tasks
             .lock()
             .unwrap()
-            .extend([server, heart, maintenance, parity, fresh, sql]);
+            .extend([server, heart, maintenance, parity, fresh, sql, detect]);
         if matches!(mode, Launch::Start) && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
@@ -883,6 +887,7 @@ impl Node {
                 return self.first_copy(record).await;
             }
             candidates.retain(|id| !tried.contains(id));
+            self.prefer_unsuspected(&mut candidates);
             if candidates.is_empty() {
                 break;
             }
@@ -2199,6 +2204,18 @@ impl Node {
                 complete,
             });
         }
+        // A page that skips a suspect says so, as it does for an unreachable member.
+        let suspects = self.suspects();
+        if peers.iter().any(|p| suspects.contains(p)) {
+            peers.retain(|p| !suspects.contains(p));
+            complete = false;
+            if peers.is_empty() {
+                return Ok(StrayQueryResult {
+                    rows: Vec::new(),
+                    complete,
+                });
+            }
+        }
         let mut take = limit;
         'scan: loop {
             let tbl = table.to_owned();
@@ -2389,7 +2406,13 @@ impl Node {
             None => vec![self.id()],
         };
         let mut failure = None;
-        for &peer in preferred.iter().filter(|p| live.contains(p)) {
+        // A suspect's turn comes with the parallel reads instead of holding them up.
+        let suspects = self.suspects();
+        let (suspected, reachable): (Vec<u64>, Vec<u64>) = preferred
+            .iter()
+            .filter(|p| live.contains(p))
+            .partition(|p| suspects.contains(p));
+        for &peer in &reachable {
             match self.file_from(peer, &key).await {
                 Ok(file) => return Ok(file),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -2405,6 +2428,7 @@ impl Node {
         let incomplete = live.len() != roster.peers.len() || remaining.clone().count() > budget;
         let probes: Vec<_> = remaining
             .take(budget)
+            .chain(&suspected)
             .map(|p| self.file_from(*p, &key))
             .collect();
         let mut reads = futures_util::stream::iter(probes).buffer_unordered(POINT_PROBES);
@@ -2525,12 +2549,13 @@ impl Node {
             usize::MAX
         };
         let (peers, incomplete) = self.point_peers(&key, &hint_nodes, budget);
+        let suspects = self.suspects();
         let mut unavailable = None;
         for hinted in [true, false] {
             let probes: Vec<_> = peers
                 .iter()
                 .copied()
-                .filter(|p| hint_nodes.contains(p) == hinted)
+                .filter(|p| (hint_nodes.contains(p) && !suspects.contains(p)) == hinted)
                 .map(|peer| self.lookup(peer, &key))
                 .collect();
             let mut reads = futures_util::stream::iter(probes).buffer_unordered(POINT_PROBES);
@@ -2566,7 +2591,9 @@ impl Node {
             }
         }
         let incomplete = live.len() != roster.peers.len() || peers.len() > budget;
+        // Which peers are asked within the budget stays as it was.
         peers.truncate(budget);
+        self.prefer_unsuspected(&mut peers);
         (peers, incomplete)
     }
     async fn lookup(&self, peer: u64, id: &str) -> Result<Option<Record>> {
