@@ -388,6 +388,54 @@ async fn leave_hands_off_single_copies() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_finishes_only_once_a_member_keeps_each_row() {
+    // Every other member released the row on purpose some time ago (`forget_local`): a handoff they answer with
+    // their release saves nothing, and the leaving node holds the only copy.
+    let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\nparity.nodes=1").await;
+    let home = &c.nodes[1];
+    home.put_stray("queue", row(9), &["peer-1"]).await.unwrap();
+    let release = |n: &Node, on: bool| {
+        let sql = if on {
+            "INSERT INTO stray.__murm_released VALUES('queue'||char(0)||?)"
+        } else {
+            "DELETE FROM stray.__murm_released WHERE id='queue'||char(0)||?"
+        };
+        assert_eq!(n.connection().unwrap().execute(sql, [&row(9).id]).unwrap(), 1);
+    };
+    for i in [0, 2] {
+        release(&c.nodes[i], true);
+    }
+    let left = timeout(Duration::from_secs(30), home.leave()).await;
+    let held = |c: &Cluster| {
+        [0, 2]
+            .iter()
+            .map(|&i| {
+                count(
+                    &c.nodes[i],
+                    "SELECT count(*) FROM stray.records WHERE deleted IS NULL",
+                )
+            })
+            .sum::<usize>()
+    };
+    assert!(
+        !matches!(left, Ok(Ok(()))),
+        "left while no member keeps its row ({} copies elsewhere)",
+        held(&c)
+    );
+    // One member keeps it again: the leave goes on from where it stopped.
+    release(&c.nodes[2], false);
+    home.leave().await.unwrap();
+    assert_eq!(
+        c.nodes[0]
+            .get_stray_from("queue", &row(9).id, &[])
+            .await
+            .unwrap(),
+        Some(row(9))
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_home_stores_at_both_homes_with_parity() {
     let c = Cluster::configured(3, "[tables.mail]\ntype='stray'\nparity={}").await;
     let n = &c.nodes[0];

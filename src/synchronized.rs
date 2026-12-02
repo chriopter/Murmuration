@@ -1537,6 +1537,15 @@ impl Roster {
     }
     /// When each recently removed member was removed, by the clock of the leader that removed it: the same for
     /// every member, also for one that was away or joined later.
+    /// Every removal time set `secs` back, as if the removals were that much older.
+    #[cfg(test)]
+    pub fn age_removals(&mut self, secs: u64) {
+        for (key, at) in self.aliases.iter_mut() {
+            if key.starts_with(REMOVED_AT) {
+                *at -= secs;
+            }
+        }
+    }
     pub fn removals(&self) -> std::collections::BTreeMap<u64, i64> {
         self.aliases
             .range(REMOVED_AT.to_string()..)

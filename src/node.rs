@@ -368,7 +368,7 @@ impl Node {
                     }
                 };
                 tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
-                target.set_handover(0, 0)?;
+                target.reset_handover(0)?;
                 Some((r, Some(index)))
             }
         };
@@ -1592,7 +1592,7 @@ impl Node {
                     Err(e) if e.to_string().contains(TOO_LATE) => {
                         tracing::error!(%e, "the members take nothing from this node any more");
                         // Nothing more can leave: its owner may stop it, and learns why the rest stayed.
-                        let _ = node.0.fault.set(format!("{REMOVED}; {e}"));
+                        node.handover_fault(Some(e.to_string())).await;
                         return;
                     }
                     Err(e) => {
@@ -1602,28 +1602,58 @@ impl Node {
                     }
                 }
             };
-            // Only now may its owner stop it for good: nothing is left here that the others lack, but for rows no
-            // member can take, which the fault names as start would.
-            let _ = node.0.fault.set(match refused {
-                0 => REMOVED.into(),
-                n => format!(
-                    "{REMOVED}; {n} rows contradict a row with the same id at the members and were given up"
-                ),
-            });
+            // Only now may its owner stop it: nothing is left here that the others lack, or what is left (a row
+            // that contradicts one with the same id) no member can take; the fault names those as well.
+            node.handover_fault((refused > 0).then(|| {
+                format!("{refused} of them contradict a row with the same id at the members and were given up")
+            }))
+            .await;
         });
         self.0.tasks.lock().unwrap().push(job);
+    }
+    // What the owner of a removed node learns once it hands over no more, in the words of a start of this data dir.
+    async fn handover_fault(&self, why: Option<String>) {
+        let left = self.with_target(|t| t.not_handed_over()).await;
+        let text = match (left, why) {
+            (Ok(0), _) => REMOVED.to_string(),
+            (Ok(n), None) => format!(
+                "{REMOVED}; {n} rows in this data dir were not handed over, joining from it saves them"
+            ),
+            (Ok(n), Some(why)) => {
+                format!("{REMOVED}; {n} rows in this data dir were not handed over: {why}")
+            }
+            (Err(e), _) => format!("{REMOVED}; rows not handed over unknown: {e}"),
+        };
+        let _ = self.0.fault.set(text);
     }
     // The number of rows no member could take, once everything else is handed over.
     async fn hand_over_removed(&self) -> Result<u64> {
         self.index_standalone_rows().await?;
         let (mut slot, mut failed) = self.with_target(|t| t.handover()).await?;
         let mut retried = None;
+        // First every row once, from the saved point on; rows no member keeps yet are noted and tried again at
+        // the end, so that one of them holds back no other.
+        let (mut again_left, mut left_after, mut still_left) = (false, i64::MIN, false);
         loop {
-            let after = slot;
-            let page = self
-                .with_target(move |t| t.batch(after, REPAIR_BATCH_SIZE, None))
-                .await?;
-            let Some((last, _)) = page.last() else {
+            let after = if again_left { left_after } else { slot };
+            let page = if again_left {
+                self.with_target(move |t| t.left_over(after, REPAIR_BATCH_SIZE))
+                    .await?
+            } else {
+                self.with_target(move |t| t.batch(after, REPAIR_BATCH_SIZE, None))
+                    .await?
+            };
+            let Some(&(last, _)) = page.last() else {
+                if !again_left {
+                    again_left = true;
+                    continue;
+                }
+                if still_left {
+                    return Err(not_connected(format!(
+                        "{} rows wait for a member that keeps them",
+                        self.with_target(|t| t.not_handed_over()).await?
+                    )));
+                }
                 if failed > 0 {
                     tracing::error!(failed, "rows of this removed node could not be saved");
                 } else {
@@ -1631,22 +1661,25 @@ impl Node {
                 }
                 return Ok(failed);
             };
-            let last = *last;
+            let slots: Vec<i64> = page.iter().map(|(s, _)| *s).collect();
             let (rows, files): (Vec<_>, Vec<_>) = page
                 .into_iter()
-                .map(|(_, record)| record)
-                .partition(|r| r.path.is_none());
+                .enumerate()
+                .partition(|(_, (_, r))| r.path.is_none());
             let mut refused = Vec::new();
+            let mut left = Vec::new();
             if !rows.is_empty() {
-                let taken = self
-                    .offer_to_members(&rows, |link, rows| {
+                let records: Vec<Record> = rows.iter().map(|(_, (_, r))| r.clone()).collect();
+                let offer = self
+                    .offer_to_members(&records, |link, rows| {
                         Box::pin(async move { link.call("salvage", rows).await })
                     })
                     .await?;
-                refused.extend(taken.into_iter().map(|(i, e)| (rows[i].row.id.clone(), e)));
+                refused.extend(offer.refused.into_iter().map(|(i, e)| (records[i].row.id.clone(), e)));
+                left.extend(offer.left.into_iter().map(|i| slots[rows[i].0]));
             }
             let mut again = false;
-            for file in files {
+            for (i, (_, file)) in files {
                 let taken = self
                     .offer_to_members(std::slice::from_ref(&file), |link, file| {
                         Box::pin(async move {
@@ -1657,13 +1690,16 @@ impl Node {
                     })
                     .await;
                 match taken {
-                    Ok(taken) => {
-                        refused.extend(taken.into_iter().map(|(_, e)| (file.row.id.clone(), e)))
+                    Ok(offer) => {
+                        refused.extend(offer.refused.into_iter().map(|(_, e)| (file.row.id.clone(), e)));
+                        if !offer.left.is_empty() {
+                            left.push(slots[i]);
+                        }
                     }
                     // Deleted or discarded since the page was read: read it again.
                     Err(_)
                         if file.path.as_ref().is_some_and(|p| !p.exists())
-                            && retried != Some(after) =>
+                            && retried != Some((again_left, after)) =>
                     {
                         again = true;
                     }
@@ -1671,22 +1707,31 @@ impl Node {
                 }
             }
             if again {
-                retried = Some(after);
+                retried = Some((again_left, after));
                 continue;
             }
             for (id, error) in &refused {
                 tracing::error!(%id, %error, "row of this removed node cannot be saved");
             }
             failed += refused.len() as u64;
-            slot = last;
-            self.with_target(move |t| t.set_handover(slot, failed))
-                .await?;
+            if again_left {
+                // What is still left stays; the rest of the page is done.
+                let done: Vec<i64> = slots.iter().copied().filter(|s| !left.contains(s)).collect();
+                self.with_target(move |t| t.handed(&done, failed)).await?;
+                still_left |= !left.is_empty();
+                left_after = last;
+            } else {
+                slot = last;
+                self.with_target(move |t| t.set_handover(slot, failed, &left))
+                    .await?;
+            }
         }
     }
     /// Offers `what` to one member after the other, those in reach first, until every item is taken or refused
-    /// for good; returns the refusals by index. A member that cannot take an item now (released here, a busy
-    /// disk, handing off itself) leaves it to the next one; an item no member took makes the whole offer fail,
-    /// to be tried again.
+    /// for good. Returns the refusals by index, and the items that every member that answered declined for now
+    /// (released there, a busy disk, handing off itself), to be tried again. Fails when no member answered: then
+    /// nothing is known, or, when one said so and none answered otherwise, the removal is too long ago (the
+    /// members judge it by the same removal time).
     async fn offer_to_members<T: Clone + Sync>(
         &self,
         what: &[T],
@@ -1695,7 +1740,7 @@ impl Node {
             &'l Vec<T>,
         )
             -> Pin<Box<dyn Future<Output = Result<Vec<Salvaged>>> + Send + 'l>>,
-    ) -> Result<Vec<(usize, String)>> {
+    ) -> Result<Offer> {
         let mut members = self.live_members();
         let roster = self.0.links.store.roster();
         let rest: Vec<u64> = roster
@@ -1709,10 +1754,8 @@ impl Node {
         let mut pending: Vec<usize> = (0..what.len()).collect();
         let mut refused = Vec::new();
         let mut last = not_connected("no member to hand over to");
-        // The removal is too long ago only if every member says so.
-        let (mut asked, mut too_late) = (0, 0);
+        let (mut answered, mut too_late) = (0, 0);
         for id in members {
-            asked += 1;
             let link = match self.0.links.get(id) {
                 Ok(link) => link,
                 Err(e) => {
@@ -1736,23 +1779,30 @@ impl Node {
                     continue;
                 }
             };
+            answered += 1;
             let mut left = Vec::new();
             for (i, reply) in pending.into_iter().zip(replies) {
                 match reply {
                     Salvaged::Taken => {}
                     Salvaged::Refused(e) => refused.push((i, e)),
                     Salvaged::Elsewhere(e) => {
-                        last = err(format!("member {id} took no copy: {e}"));
+                        tracing::debug!(id, %e, "member took no copy");
                         left.push(i);
                     }
                 }
             }
             pending = left;
             if pending.is_empty() {
-                return Ok(refused);
+                break;
             }
         }
-        if asked > 0 && too_late == asked {
+        if answered > 0 {
+            return Ok(Offer {
+                refused,
+                left: pending,
+            });
+        }
+        if too_late > 0 {
             return Err(err(TOO_LATE));
         }
         Err(last)
@@ -2101,22 +2151,18 @@ impl Node {
         Ok(())
     }
 
-    /// A copy handed over by a leaving node: a tombstone already here means the row is deleted, a release that this
-    /// holder let it go on purpose (`forget_local`): nothing to take in either case.
-    async fn handoff_copy(&self, record: Record) -> Result<()> {
+    /// A copy handed over by a leaving or removed node. A tombstone already here means the row is deleted: the
+    /// delete stands and reaches the holders from here. A release (`forget_local`) means this node keeps no copy:
+    /// another member must. A conflict means no member can take it; any other failure, that another may.
+    async fn handoff_copy(&self, record: Record) -> Result<Salvaged> {
         let live = record.deleted.is_none();
-        match self.first_copy(record).await {
-            Err(e)
-                if live
-                    && matches!(
-                        e.to_string().as_str(),
-                        "row ID already deleted" | "row intentionally released here"
-                    ) =>
-            {
-                Ok(())
-            }
-            other => other,
-        }
+        Ok(match self.first_copy(record).await {
+            Ok(()) => Salvaged::Taken,
+            Err(e) if live && e.to_string() == "row ID already deleted" => Salvaged::Taken,
+            Err(e) if crate::stray::is_conflict(&e) => Salvaged::Refused(e.to_string()),
+            Err(e) if is_transport_error(&e) => return Err(e),
+            Err(e) => Salvaged::Elsewhere(e.to_string()),
+        })
     }
 
     async fn parity_write<T: Send + 'static>(
@@ -3356,7 +3402,7 @@ impl Node {
                 .with_target(move |t| Ok(t.batch(s, 1, None)?.pop()))
                 .await?;
             let Some((k, record)) = next else {
-                self.with_target(|t| t.set_handover(t.last_slot()?, 0))
+                self.with_target(|t| t.reset_handover(t.last_slot()?))
                     .await?;
                 return Ok(());
             };
@@ -3371,15 +3417,26 @@ impl Node {
                 return Err(not_connected("no reachable holder for handoff"));
             }
             let mut deleted_meanwhile = false;
-            for id in holders {
+            // A live row is handed over only once a member keeps it: if every holder released it on purpose, the
+            // other members are asked in turn.
+            let mut kept = record.deleted.is_some();
+            let others: Vec<u64> = peers.iter().copied().filter(|p| !holders.contains(p)).collect();
+            for (i, id) in holders.iter().chain(&others).copied().enumerate() {
+                if i >= holders.len() && kept {
+                    break;
+                }
                 match self
                     .0
                     .links
                     .get(id)?
-                    .copy_record::<()>("handoff", &record)
+                    .copy_record::<Salvaged>("handoff", &record)
                     .await
                 {
-                    Ok(()) => {}
+                    Ok(Salvaged::Taken) => kept = true,
+                    Ok(Salvaged::Elsewhere(e)) => {
+                        tracing::debug!(id, %e, "member keeps no copy of a handed-over row")
+                    }
+                    Ok(Salvaged::Refused(e)) => return Err(err(e)),
                     // Deleted since the scan, its file with it: the slot is read again, now as a tombstone.
                     Err(_)
                         if record.path.as_ref().is_some_and(|p| !p.exists())
@@ -3394,6 +3451,12 @@ impl Node {
             if deleted_meanwhile {
                 retried = Some(k);
                 continue;
+            }
+            if !kept {
+                return Err(not_connected(format!(
+                    "no member keeps row {}: handoff is pending",
+                    record.row.id
+                )));
             }
             slot = k;
             tokio::task::yield_now().await;
@@ -3525,6 +3588,13 @@ const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 // A member's refusal of what a node removed too long ago still holds.
 const TOO_LATE: &str = "removed more than 23 hours ago: rows deleted since then would come back";
+// What one offer of rows to the members came to.
+struct Offer {
+    // Refused for good by a member: by index, with why.
+    refused: Vec<(usize, String)>,
+    // Kept by no member that answered, for now.
+    left: Vec<usize>,
+}
 /// A member's answer for one row a removed node hands over.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Salvaged {
@@ -4711,7 +4781,8 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     };
     let db = first.connection().unwrap();
     db.execute_batch(
-        "CREATE TRIGGER stray.failing BEFORE INSERT ON records WHEN NEW.id LIKE 'mail_busy-%'
+        "CREATE TRIGGER stray.failing BEFORE INSERT ON records
+         WHEN substr(NEW.id,1,10)='mail'||char(0)||'busy-'
          BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
     )
     .unwrap();
@@ -4748,23 +4819,22 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     });
     sleep(Duration::from_millis(100)).await;
     remove_unheard(&leader, z, taker).await;
-    let held = || {
-        let mut held = BTreeSet::new();
-        for n in [first, second, taker] {
-            let db = n.connection().unwrap();
-            let mut stmt = db
-                .prepare("SELECT id FROM stray.records WHERE deleted IS NULL")
-                .unwrap();
-            held.extend(
-                stmt.query_map([], |r| r.get::<_, String>(0))
-                    .unwrap()
-                    .map(|id| id.unwrap()),
-            );
-        }
+    // Rows of z each member holds.
+    let held_at = |n: &Node| {
+        let db = n.connection().unwrap();
+        let mut stmt = db
+            .prepare("SELECT id FROM stray.records WHERE deleted IS NULL")
+            .unwrap();
+        let held: BTreeSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|id| id.unwrap())
+            .collect();
         ids.iter()
             .filter(|id| held.contains(&format!("mail\0{id}")))
             .count()
     };
+    let held = || held_at(taker);
     let handed = timeout(Duration::from_secs(30), async {
         loop {
             let (slot, _) = z.with_target(|t| t.handover()).await.unwrap();
@@ -4779,11 +4849,141 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
     let (_, failed) = z.with_target(|t| t.handover()).await.unwrap();
     assert!(
         handed.is_ok() && failed == 0 && held() == ids.len(),
-        "{} of {} rows held by a member, {failed} given up",
+        "{} of {} rows held by the member that can store them, {failed} given up",
         held(),
         ids.len()
     );
+    // The first two kept none: the first failed the busy rows and had released the others.
+    assert_eq!((held_at(first), held_at(second)), (0, 0));
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_no_member_keeps_holds_back_no_other() {
+    // Every member released one row on purpose: none keeps it, and z must keep trying. The rows after it must
+    // reach the members meanwhile.
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (a, z) = (&followers[0], &followers[1]);
+    z.put_stray("mail", test_row("kept-by-none"), &["z"])
+        .await
+        .unwrap();
+    for i in 0..3 {
+        z.put_stray(
+            "mail",
+            test_row(&format!("after-{i}")),
+            &["z"],
+        )
+        .await
+        .unwrap();
+    }
+    z.put_stray_reader("mail", test_row("file"), &[5u8; 10_000][..], &["z"])
+        .await
+        .unwrap();
+    for n in [&leader, a] {
+        n.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO stray.__murm_released VALUES('mail'||char(0)||'kept-by-none')",
+                [],
+            )
+            .unwrap();
+    }
+    remove_unheard(&leader, z, &leader).await;
+    let others = ["after-0", "after-1", "after-2", "file"];
+    let arrived = timeout(Duration::from_secs(20), async {
+        while others
+            .iter()
+            .any(|id| live_copies(&leader, id) + live_copies(a, id) == 0)
+        {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let missing: Vec<_> = others
+        .iter()
+        .filter(|id| live_copies(&leader, id) + live_copies(a, id) == 0)
+        .collect();
+    assert!(arrived.is_ok(), "held back behind a row no member keeps: {missing:?}");
+    // The row nobody keeps is still z's to hand over, and counted so.
+    let left = z.with_target(|t| t.not_handed_over()).await.unwrap();
+    assert_eq!(left, 1);
+    assert!(z.fault().is_none());
+    for n in [z, a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_that_say_too_late_end_the_handover_though_one_is_away() {
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["a", "b", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [a, b, z] = &followers[..] else { panic!() };
+    z.put_stray("mail", test_row("only"), &["z"]).await.unwrap();
+    // z does not hand over on its own: the test does, once.
+    {
+        let mut tasks = z.0.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 7, "launch starts other tasks now");
+        tasks.remove(2).abort();
+    }
+    remove_unheard(&leader, z, &leader).await;
+    for n in [&leader, a] {
+        timeout(Duration::from_secs(10), async {
+            while n.0.links.store.roster().peers.contains_key(&z.id()) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // A day after the removal, by the time every member shares.
+        let mut roster = (*n.0.links.store.roster()).clone();
+        roster.age_removals(24 * 3600);
+        n.0.links.store.seed(roster, None).unwrap();
+    }
+    b.stop().await.unwrap();
+    let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
+    assert!(
+        matches!(&handed, Ok(Err(e)) if e.to_string().contains(TOO_LATE)),
+        "{handed:?}"
+    );
+    for n in [z, a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_is_taken_only_within_the_return_window() {
+    // The request of a removed node passed the check of its removal time when it began; the rows are taken in
+    // only after the window closed (a long upload): they must not be.
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (a, z) = (&followers[0], &followers[1]);
+    z.put_stray("mail", test_row("late"), &["z"]).await.unwrap();
+    let records = z.with_target(|t| t.batch(0, 10, None)).await.unwrap();
+    let records: Vec<Record> = records.into_iter().map(|(_, r)| r).collect();
+    remove_unheard(&leader, z, &leader).await;
+    timeout(Duration::from_secs(10), async {
+        while a.0.links.store.roster().peers.contains_key(&z.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut roster = (*a.0.links.store.roster()).clone();
+    roster.age_removals(23 * 3600 + 60);
+    a.0.links.store.seed(roster, None).unwrap();
+    let taken = a.salvage(&z.0.peer.key, records).await;
+    assert!(
+        taken.as_ref().is_err_and(|e| e.to_string().contains(TOO_LATE)),
+        "{taken:?}"
+    );
+    assert_eq!(live_copies(a, "late"), 0, "took a row in after the window closed");
+    for n in [z, a, &leader] {
         n.stop().await.unwrap();
     }
 }
@@ -4797,26 +4997,24 @@ async fn an_older_copy_takes_nothing_from_a_removed_node() {
     let records = z.with_target(|t| t.batch(0, 10, None)).await.unwrap();
     let records: Vec<Record> = records.into_iter().map(|(_, r)| r).collect();
     assert_eq!(records.len(), 1);
-    // Until then `old` would refuse a node it never saw as a member.
+    remove_unheard(&leader, z, &leader).await;
+    // `old` knows of the removal: only being an older copy may make it refuse.
     timeout(Duration::from_secs(10), async {
-        while old
-            .connection()
-            .unwrap()
-            .query_row("SELECT count(*) FROM stray.__murm_contact", [], |r| {
-                r.get::<_, u32>(0)
-            })
-            .unwrap()
-            < 2
-        {
+        while old.0.links.store.roster().peers.contains_key(&z.id()) {
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap();
-    remove_unheard(&leader, z, &leader).await;
     let link = z.0.links.get(old.id()).unwrap();
     old.0.links.store.marks.lock().unwrap().stale = true;
-    let _ = link.call::<_, Vec<u8>>("salvage", &records).await;
+    let answer = link.call::<_, Vec<Salvaged>>("salvage", &records).await;
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains(OLD_COPY)),
+        "{answer:?}"
+    );
     let held: u32 = old
         .connection()
         .unwrap()

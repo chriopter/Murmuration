@@ -216,6 +216,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_repair_view(id INTEGER PRIMARY KEY, view BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS __murm_handover_left(slot INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -1462,14 +1463,51 @@ impl Target {
             .map(Option::unwrap_or_default)
             .map_err(err)
     }
-    pub fn set_handover(&self, slot: i64, failed: u64) -> Result<()> {
-        self.db
-            .execute(
-                "REPLACE INTO __murm_handover VALUES(1,?,?)",
-                params![slot, failed as i64],
-            )
+    /// Done up to `slot`, except the rows at `left`, which no member keeps yet.
+    pub fn set_handover(&self, slot: i64, failed: u64, left: &[i64]) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.execute(
+            "REPLACE INTO __murm_handover VALUES(1,?,?)",
+            params![slot, failed as i64],
+        )
+        .map_err(err)?;
+        for slot in left {
+            tx.execute("INSERT OR IGNORE INTO __murm_handover_left VALUES(?)", [slot])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+    /// Nothing handed over beyond `slot`, nothing left over: a new start.
+    pub fn reset_handover(&self, slot: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.execute("REPLACE INTO __murm_handover VALUES(1,?,0)", [slot])
             .map_err(err)?;
-        Ok(())
+        tx.execute("DELETE FROM __murm_handover_left", [])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+    /// Rows left over before that a member keeps now, or refused for good (counted in `failed`).
+    pub fn handed(&self, slots: &[i64], failed: u64) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(err)?;
+        tx.execute("UPDATE __murm_handover SET failed=?", [failed as i64])
+            .map_err(err)?;
+        for slot in slots {
+            tx.execute("DELETE FROM __murm_handover_left WHERE slot=?", [slot])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+    /// The rows left over after `after`, in slot order.
+    pub fn left_over(&self, after: i64, limit: usize) -> Result<Vec<(i64, Record)>> {
+        let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL, (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=records.slot) FROM records WHERE slot IN (SELECT slot FROM __murm_handover_left WHERE slot>?1) ORDER BY slot LIMIT ?2").map_err(err)?;
+        let mut rows = q.query(params![after, limit as i64]).map_err(err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(err)? {
+            let aliases: String = row.get(9).map_err(err)?;
+            let record = self.record(row, Some(serde_json::from_str(&aliases).map_err(err)?))?;
+            out.push((row.get(0).map_err(err)?, record));
+        }
+        Ok(out)
     }
     pub fn not_handed_over(&self) -> Result<u64> {
         let (slot, failed) = self.handover()?;
@@ -1489,6 +1527,14 @@ impl Target {
                 })
                 .map_err(err)?;
         }
+        rest += self
+            .db
+            .query_row(
+                "SELECT count(*) FROM records WHERE slot IN (SELECT slot FROM __murm_handover_left WHERE slot<=?)",
+                [slot],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
+            .map_err(err)?;
         Ok(rest + failed)
     }
     /// Only a tombstone keeps a copy that comes back from being taken for a row. A member out of reach may bring

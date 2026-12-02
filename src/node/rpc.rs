@@ -212,6 +212,7 @@ impl Mesh for Node {
             }
             Err(e) => return Err(e),
         };
+        let key = peer_key(&req)?;
         let mut stream = req.into_inner();
         let header = stream
             .message()
@@ -339,7 +340,10 @@ impl Mesh for Node {
                 crate::codec::to_vec(&self.handoff_copy(record).await.map_err(io_to_status)?)
             }
             "salvage" => {
-                let taken = self.salvage(vec![record]).await.map_err(io_to_status)?;
+                let taken = self
+                    .salvage(&key, vec![record])
+                    .await
+                    .map_err(io_to_status)?;
                 crate::codec::to_vec(&taken[0])
             }
             _ => return Err(invalid("unknown upload")),
@@ -478,7 +482,7 @@ impl Mesh for Node {
             self.require_serving()?;
             self.require_may_return(crate::auth::node_id(&key)).await?;
             let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
-            let taken = self.salvage(records).await.map_err(io_to_status)?;
+            let taken = self.salvage(&key, records).await.map_err(io_to_status)?;
             self.answer_current("salvage")?;
             return Ok(Response::new(Packet {
                 method: String::new(),
@@ -562,31 +566,46 @@ impl Node {
             Err(failed(super::TOO_LATE))
         }
     }
-    async fn salvage(&self, records: Vec<Record>) -> Result<Vec<Salvaged>> {
-        if records.len() > PARITY_PAGE {
-            return Err(err("too many records to take over"));
-        }
-        // Checked again here, after a file has arrived: a node that stopped or knows it is an older copy takes
-        // nothing in.
+    // Whether this node may take custody of what `from` hands over, now: checked where custody is taken, after a
+    // file has arrived, and not only when the request began.
+    fn may_take_from(&self, from: &Vec<u8>) -> Result<()> {
         if *self.0.stop.borrow() {
             return Err(not_connected("node stopped"));
         }
         if self.0.links.store.stale() {
             return Err(not_connected(super::OLD_COPY));
         }
+        if !self.removed_member(from) {
+            return Err(err("not a removed member"));
+        }
+        if !crate::stray::may_return(
+            &self.0.links.store.roster().removals(),
+            crate::auth::node_id(from),
+        ) {
+            return Err(err(super::TOO_LATE));
+        }
+        Ok(())
+    }
+    pub(super) async fn salvage(&self, from: &Vec<u8>, records: Vec<Record>) -> Result<Vec<Salvaged>> {
+        if records.len() > PARITY_PAGE {
+            return Err(err("too many records to take over"));
+        }
+        self.may_take_from(from)?;
+        // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved here, and
+        // another member may take it.
         let taken = join_all(records.into_iter().map(|r| async move {
-            let live = r.deleted.is_none();
-            match self.first_copy(r).await {
-                Ok(()) => Salvaged::Taken,
-                // Deleted here: the delete stands, and it reaches the holders from here.
-                Err(e) if live && e.to_string() == "row ID already deleted" => Salvaged::Taken,
-                Err(e) if crate::stray::is_conflict(&e) => Salvaged::Refused(e.to_string()),
-                // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved
-                // here, and another member may take it.
-                Err(e) => Salvaged::Elsewhere(e.to_string()),
-            }
+            self.handoff_copy(r)
+                .await
+                .unwrap_or_else(|e| Salvaged::Elsewhere(e.to_string()))
         }))
         .await;
+        // A node that stopped or learned it is an older copy meanwhile may not pass these on: they go elsewhere.
+        if *self.0.stop.borrow() {
+            return Err(not_connected("node stopped"));
+        }
+        if self.0.links.store.stale() {
+            return Err(not_connected(super::OLD_COPY));
+        }
         Ok(taken)
     }
     pub(super) async fn confirm_member(&self, id: u64) -> Result<bool> {
