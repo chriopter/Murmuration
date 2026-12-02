@@ -2951,6 +2951,137 @@ async fn a_node_removed_a_day_ago_may_not_bring_its_rows_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_of_a_healthy_voter_is_refused_while_another_is_down() {
+    let c = Cluster::start(5).await;
+    let write =
+        |sql: &'static str| timeout(Duration::from_secs(8), c.nodes[0].execute_synced(sql, &[]));
+    let remove = |name: &'static str| timeout(Duration::from_secs(30), c.nodes[0].remove(name));
+    write("CREATE TABLE t(id)").await.unwrap().unwrap();
+    c.nodes[1].stop().await.unwrap();
+    let error = remove("peer-2").await.expect("remove hangs").unwrap_err();
+    assert!(
+        error.to_string().contains("only 1 of 2 voters")
+            && error.to_string().contains("majority is 2")
+            && error.to_string().contains("peer-1"),
+        "{error}"
+    );
+    write("INSERT INTO t VALUES(1)")
+        .await
+        .expect("no majority left")
+        .unwrap();
+    // The right order still works: the dead one, then (replaced by another node) the healthy one.
+    remove("peer-1").await.expect("remove hangs").unwrap();
+    let mut removed = false;
+    for _ in 0..20 {
+        removed = remove("peer-2").await.expect("remove hangs").is_ok();
+        if removed {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(removed);
+    write("INSERT INTO t VALUES(2)").await.unwrap().unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_can_be_removed() {
+    let c = Cluster::start(4).await;
+    c.nodes[0]
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let mut stopped = Vec::new();
+    // Asked on another node, then on the leader itself.
+    for on_leader in [false, true] {
+        let running = |n: &&Node| !stopped.contains(&n.id());
+        let leader = c
+            .nodes
+            .iter()
+            .filter(running)
+            .find(|n| n.leader() == Some(n.id()))
+            .unwrap();
+        let name = leader
+            .members()
+            .into_iter()
+            .find(|m| m.id == leader.id())
+            .unwrap()
+            .name;
+        let asking = if on_leader {
+            leader
+        } else {
+            c.nodes
+                .iter()
+                .filter(running)
+                .find(|n| n.id() != leader.id())
+                .unwrap()
+        };
+        timeout(Duration::from_secs(30), asking.remove(&name))
+            .await
+            .expect("remove hangs")
+            .unwrap_or_else(|e| panic!("removing the leader: {e}"));
+        let other = c
+            .nodes
+            .iter()
+            .filter(running)
+            .find(|n| n.id() != leader.id())
+            .unwrap();
+        eventually(|| !other.members().iter().any(|m| m.name == name)).await;
+        leader.stop().await.unwrap();
+        stopped.push(leader.id());
+        let other = other.clone();
+        timeout(Duration::from_secs(15), async {
+            while other
+                .execute_synced("INSERT INTO t VALUES(1)", &[])
+                .await
+                .is_err()
+            {
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("no synced write after removing the leader");
+    }
+    for n in c.nodes.iter().filter(|n| !stopped.contains(&n.id())) {
+        n.stop().await.unwrap();
+    }
+    std::fs::remove_dir_all(&c.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_voter_may_not_leave_before_the_first_is_back() {
+    let mut c = Cluster::start(5).await;
+    let write = |n: &Node, sql: &'static str| {
+        let n = n.clone();
+        async move { timeout(Duration::from_secs(8), n.execute_synced(sql, &[])).await }
+    };
+    write(&c.nodes[0], "CREATE TABLE t(id)")
+        .await
+        .unwrap()
+        .unwrap();
+    c.nodes[1].leave().await.unwrap();
+    let error = c.nodes[2].leave().await.expect_err("second voter left");
+    assert!(
+        error.to_string().contains("only 1 of 3 voters")
+            && error.to_string().contains("majority is 2"),
+        "{error}"
+    );
+    write(&c.nodes[0], "INSERT INTO t VALUES(1)")
+        .await
+        .expect("no majority left")
+        .unwrap();
+    // A node that is no voter may always leave.
+    c.nodes[4].leave().await.unwrap();
+    c.nodes[1] = Node::start(c.cfg[1].clone()).await.unwrap();
+    c.nodes[2].leave().await.unwrap();
+    write(&c.nodes[0], "INSERT INTO t VALUES(2)")
+        .await
+        .expect("no majority left")
+        .unwrap();
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_copies_only_rows_with_new_holders() {
     const N: usize = 384;
     let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;

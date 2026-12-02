@@ -505,7 +505,9 @@ impl Node {
         let raft = &self.0.raft;
         match p.method.as_str() {
             "retire" => {
+                self.require_majority_without(sender, false, true).await?;
                 let _guard = self.0.membership_lock.lock().await;
+                self.require_majority_without(sender, false, false).await?;
                 reply!(self.retire_member(sender).await?)
             }
             "drain" => {
@@ -517,6 +519,7 @@ impl Node {
                 reply!(())
             }
             "ping" => reply!(()),
+            "staying" => reply!(!self.0.departing.load(std::sync::atomic::Ordering::SeqCst)),
             "append" => {
                 let r: StreamAppendResult<C> = raft
                     .append_entries(arg!())

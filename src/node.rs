@@ -115,6 +115,7 @@ struct Inner {
     handoff_complete: tokio::sync::OnceCell<()>,
     // Told by a member that the mesh has removed this node.
     removed: std::sync::atomic::AtomicBool,
+    departing: std::sync::atomic::AtomicBool,
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
@@ -475,6 +476,7 @@ impl Node {
             copy_count: Default::default(),
             handoff_complete: Default::default(),
             removed: Default::default(),
+            departing: Default::default(),
             links,
             raft,
             target,
@@ -2796,6 +2798,19 @@ impl Node {
         Ok(())
     }
     pub async fn leave(&self) -> Result<()> {
+        // Another voter's leave must not count on this one, which answers until it has handed over.
+        self.0
+            .departing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let left = self.hand_over_and_stop().await;
+        if left.is_err() {
+            self.0
+                .departing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        left
+    }
+    async fn hand_over_and_stop(&self) -> Result<()> {
         if self.leader() == Some(self.id()) {
             let find_next = || {
                 let live = self.live_members();
@@ -3330,6 +3345,16 @@ impl Node {
     }
 
     async fn remove_member(&self, name: &str) -> Result<u64> {
+        let known = self.0.links.store.roster();
+        if let Some(peer) = known.peers.values().find(|p| p.name == name) {
+            // The leader itself, for example a voter elected after a remove of it was cut short: another voter
+            // takes over and removes it.
+            if peer.id == self.id() {
+                let next = self.hand_over_leadership().await?;
+                return self.0.links.get(next)?.call("remove", &name).await;
+            }
+            self.require_majority_without(peer.id, true, true).await?;
+        }
         let _guard = self.0.membership_lock.lock().await;
         let peer = self
             .0
@@ -3344,11 +3369,111 @@ impl Node {
         self.remove_registered(peer.id).await
     }
 
+    async fn hand_over_leadership(&self) -> Result<u64> {
+        let live = self.live_members();
+        let next = self
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .find(|id| *id != self.id() && live.contains(id))
+            .ok_or_else(|| not_connected("no other voter to take over"))?;
+        self.0
+            .raft
+            .trigger()
+            .transfer_leader(next)
+            .await
+            .map_err(err)?;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(leader) = self.leader().filter(|id| *id != self.id()) {
+                    return leader;
+                }
+                sleep(Duration::from_millis(25)).await
+            }
+        })
+        .await
+        .map_err(timed_out)
+    }
+    // Asks the voters now. A change whose new voters cannot confirm it can neither be completed nor taken back.
+    // `removed`: the node also stops being a voter; after a leave it still counts as one that is down.
+    // `wait`: outside the membership lock, so that a node that has just joined can become a voter meanwhile.
+    async fn require_majority_without(&self, id: u64, removed: bool, wait: bool) -> Result<()> {
+        let mut refused = Ok(());
+        for _ in 0..if wait { 10 } else { 1 } {
+            refused = self.majority_without(id, removed).await;
+            if refused.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        refused
+    }
+    async fn majority_without(&self, id: u64, removed: bool) -> Result<()> {
+        let voters: BTreeSet<u64> = self
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if !voters.contains(&id) {
+            return Ok(());
+        }
+        let roster = self.0.links.store.roster();
+        let answers = join_all(voters.iter().map(|&voter| async move {
+            let up = voter == self.id()
+                || timeout(Duration::from_secs(1), async {
+                    self.0
+                        .links
+                        .get(voter)?
+                        .call::<_, bool>("staying", &())
+                        .await
+                })
+                .await
+                .is_ok_and(|r| r.is_ok_and(|staying| staying));
+            (voter, up)
+        }))
+        .await;
+        let reachable = |id: &u64| answers.contains(&(*id, true));
+        let rest: Vec<u64> = voters.iter().copied().filter(|v| *v != id).collect();
+        let up = rest.iter().filter(|v| reachable(v)).count();
+        let set = if removed { rest.len() } else { voters.len() };
+        // The present voters confirm the change too.
+        let now = up + usize::from(reachable(&id));
+        if up > set / 2 && (!removed || now > voters.len() / 2) {
+            return Ok(());
+        }
+        let name = |id: &u64| {
+            roster
+                .peers
+                .get(id)
+                .map_or(id.to_string(), |p| p.name.clone())
+        };
+        let down: Vec<_> = rest.iter().filter(|v| !reachable(v)).map(name).collect();
+        let next = if down.is_empty() {
+            "first let another node become a voter".into()
+        } else {
+            format!("first bring back or remove {}", down.join(", "))
+        };
+        Err(err(format!(
+            "refused: without {} only {up} of {set} voters would be reachable, a majority is {}; {next}",
+            name(&id),
+            set / 2 + 1,
+        )))
+    }
+
     // Caller holds membership_lock across drain, revocation and any subsequent admission.
     async fn remove_registered(&self, id: u64) -> Result<u64> {
         if id == self.id() {
             return Err(err("transfer leadership before removing this node"));
         }
+        self.require_majority_without(id, true, false).await?;
         let index = self.retire_member(id).await?;
         // A reachable member can still own the only copy. Drain it before revocation.
         let link = self.0.links.get(id)?;
