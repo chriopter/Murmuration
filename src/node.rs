@@ -3815,7 +3815,10 @@ impl Node {
                     .values()
                     .any(|p| p.id == peer.id || (p.id != old.id && p.addr == peer.addr))
             {
-                self.remove_registered(old.id).await?;
+                // Its ping and drain take their own time; a lost majority must not keep the admission waiting for
+                // them. Cut short, a later try goes on from where it got.
+                self.bounded_by_majority(self.remove_registered(old.id))
+                    .await?;
             }
         }
         let signature = self.0.links.identity.sign(&peer)?;
@@ -5465,6 +5468,68 @@ async fn remove_is_refused_while_the_voters_change() {
         .filter(|n| voters.contains(&n.id()))
         .chain([&leader])
     {
+        n.stop().await.unwrap();
+    }
+}
+
+// A join request for a new node of the given name, with an invite of the leader: (the node, the invite's key).
+#[cfg(test)]
+async fn join_request(leader: &Node, name: &str) -> (crate::Peer, Vec<u8>) {
+    use base64::Engine;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(leader.invite().await.unwrap())
+        .unwrap();
+    let (_, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&token).unwrap();
+    let invite = crate::auth::Identity::from_der(secret).unwrap().key();
+    let key = crate::auth::Identity::from_der(crate::auth::invite_key().unwrap())
+        .unwrap()
+        .key();
+    let peer = crate::Peer {
+        zone: String::new(),
+        id: crate::auth::node_id(&key),
+        name: name.into(),
+        addr: "127.0.0.1:9".parse().unwrap(),
+        key,
+    };
+    (peer, invite)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_that_replaces_a_member_fails_in_time_without_a_majority() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c"]).await;
+    all_in_raft(&leader, &followers).await;
+    let voters = voter_set(&leader);
+    let old = followers
+        .iter()
+        .find(|n| !voters.contains(&n.id()))
+        .unwrap();
+    // It has left (retired, still running); a new node takes its name.
+    leader.retire_member(old.id()).await.unwrap();
+    let (peer, invite) = join_request(&leader, &old.0.peer.name).await;
+    // It no longer answers the leader: the removal's ping waits for its deadline.
+    leader.0.links.get(old.id()).unwrap().lost[0].store(1000, std::sync::atomic::Ordering::Relaxed);
+    // The majority goes while that ping waits.
+    let gone: Vec<Node> = followers
+        .iter()
+        .filter(|n| voters.contains(&n.id()))
+        .cloned()
+        .collect();
+    let stopping = tokio::spawn(async move {
+        sleep(Duration::from_secs(1)).await;
+        for n in &gone {
+            n.stop().await.unwrap();
+        }
+    });
+    let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
+    let answer = timeout(limit, leader.admit(peer, invite, true))
+        .await
+        .expect("admission hangs");
+    let Err(error) = answer else {
+        panic!("admitted without a majority")
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    stopping.await.unwrap();
+    for n in [old, &leader] {
         n.stop().await.unwrap();
     }
 }
