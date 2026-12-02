@@ -4355,33 +4355,59 @@ async fn removed_and_alive(by_log: bool) {
     z.put_stray_reader("mail", test_row("file"), &[7u8; 100_000][..], &["z"])
         .await
         .unwrap();
+    // Deletes only z knows of.
+    for i in 0..5 {
+        z.delete_stray("mail", &format!("only-{i}")).await.unwrap();
+    }
     remove_quietly(&leader, z, &followers[0], by_log).await;
+    let mut confirmed: BTreeSet<String> = (5..600).map(|i| format!("only-{i}")).collect();
+    confirmed.insert("file".into());
     let mut stopped = false;
     for i in 0..60 {
-        if z.put_stray("mail", test_row(&format!("late-{i}")), &["z"])
-            .await
-            .is_err()
-        {
+        let id = format!("late-{i}");
+        if z.put_stray("mail", test_row(&id), &["z"]).await.is_err() {
             stopped = true;
             break;
         }
+        confirmed.insert(id);
         sleep(Duration::from_millis(100)).await;
     }
     assert!(stopped, "still confirms writes six seconds later");
     assert!(z.leaving());
     let held = || followers[..2].iter().chain([&leader]);
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let got: u32 = held().map(|n| live_copies(n, "")).sum();
-            let late = live_copies(z, "").saturating_sub(601);
-            if got >= 601 + late {
-                break;
-            }
+    // Every row z confirmed is held by a member, and no row z deleted.
+    let ids = |deleted: bool| {
+        let mut ids = BTreeSet::new();
+        for n in held() {
+            let db = n.connection().unwrap();
+            let sql = format!(
+                "SELECT id FROM stray.records WHERE deleted IS {}NULL",
+                if deleted { "NOT " } else { "" }
+            );
+            let mut stmt = db.prepare(&sql).unwrap();
+            ids.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|id| id.unwrap().trim_start_matches("mail\0").to_string()),
+            );
+        }
+        ids
+    };
+    let gone: BTreeSet<String> = (0..5).map(|i| format!("only-{i}")).collect();
+    let handed = timeout(Duration::from_secs(10), async {
+        while !(ids(false) == confirmed && gone.is_subset(&ids(true))) {
             sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .expect("rows confirmed before are lost");
+    .await;
+    assert!(
+        handed.is_ok(),
+        "{} of {} confirmed rows held, {:?} live; deletes of {:?} missing",
+        ids(false).intersection(&confirmed).count(),
+        confirmed.len(),
+        ids(false).difference(&confirmed).collect::<Vec<_>>(),
+        gone.difference(&ids(true)).collect::<Vec<_>>()
+    );
     let found = leader.get_stray_from("mail", "only-7", &[]).await.unwrap();
     assert_eq!(found, Some(test_row("only-7")));
     use tokio::io::AsyncReadExt;
@@ -4728,9 +4754,14 @@ async fn a_removed_node_s_acknowledgement_replaces_neither_copy_nor_delete() {
     })
     .await
     .unwrap();
-    // It never learns of its removal: nothing may depend on its handing over.
-    for task in z.0.tasks.lock().unwrap().drain(1..5) {
-        task.abort();
+    // It never learns of its removal: nothing may depend on its handing over. Heartbeat, maintenance and both
+    // parity lanes stop, in the order `launch` starts them.
+    {
+        let mut tasks = z.0.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 7, "launch starts other tasks now");
+        for task in tasks.drain(1..5) {
+            task.abort();
+        }
     }
     let before = remove_unheard(&leader, z, &leader).await;
     timeout(Duration::from_secs(10), async {
