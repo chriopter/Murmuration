@@ -4891,11 +4891,54 @@ async fn a_node_follows_a_leader_that_is_not_in_its_member_list() {
     })
     .await
     .unwrap();
+    // Its maintenance, which would fetch the newer list, waits until the refusal is shown; it is run by hand
+    // below.
+    for task in behind.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
     behind.0.links.store.seed(old, None).unwrap();
+    let has_table = || {
+        let db = behind.connection().unwrap();
+        let sql = "SELECT 1 FROM synchronized.sqlite_schema WHERE name='while_away'";
+        db.prepare(sql).unwrap().exists([]).unwrap()
+    };
+    // It refuses the leader now: on a new connection, and on the stream that is open (each frame is checked).
+    leader.0.links.reset_channel(behind.id());
+    let refused = leader
+        .0
+        .links
+        .get(behind.id())
+        .unwrap()
+        .call::<_, ()>("ping", &())
+        .await;
+    assert!(refused.is_err(), "the leader still reaches it");
     leader
         .execute_synced("CREATE TABLE while_away(id)", &[])
         .await
         .unwrap();
+    sleep(Duration::from_secs(2)).await;
+    assert!(!has_table(), "took entries from a leader it does not know");
+    assert!(
+        !behind
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .contains_key(&leader.id())
+    );
+    // Another member named the newer list: it is fetched from one that answers.
+    timeout(Duration::from_secs(15), async {
+        let mut tries = 0;
+        while behind.0.links.store.roster().peers.len() != 4 {
+            let mut state = (Instant::now() - Duration::from_secs(2), tries);
+            behind.refresh_members(&mut state).await;
+            tries = state.1;
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("never fetched the newer member list");
     let caught_up = timeout(Duration::from_secs(15), async {
         loop {
             let db = behind.connection().unwrap();
@@ -4953,31 +4996,46 @@ async fn an_old_member_list_makes_no_row_absent() {
         let n = n.clone();
         async move { n.query_stray("mail", "", &[], "id", 10, &[]).await }
     };
-    // As after a split in which that node joined.
+    // As after a split in which that node joined, and it stays so: its maintenance, which would fetch the newer
+    // list, is stopped, so every read below meets the newer list only in the answers of the others. The row is
+    // only on the node it does not know: each read must end in the retryable error, none in an absence.
+    for task in reader.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    reader.0.links.store.seed(old.clone(), None).unwrap();
     for round in 0..5 {
-        reader.0.links.store.seed(old.clone(), None).unwrap();
-        let answer = match round {
-            0 | 1 => reader.get_stray_from("mail", "kept", &[]).await,
-            2 => all(reader).await.map(|page| {
-                page.rows
-                    .into_iter()
-                    .next()
-                    .or((!page.complete).then(|| row.clone()))
-            }),
-            3 => match reader.open_stray_file_from("mail", "kept", None).await {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-                Ok(_) => unreachable!(),
-            },
-            _ => match reader.delete_stray("mail", "kept").await {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                other => other.map(|_| Some(row.clone())),
-            },
+        let incomplete = |answer: std::io::Result<()>| match answer {
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotConnected,
+                "round {round}: {e}"
+            ),
+            Ok(()) => panic!("round {round}: answered with members unknown here"),
         };
-        match answer {
-            Ok(found) => assert_eq!(found, Some(row.clone()), "absent in round {round}"),
-            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}"),
+        match round {
+            0 | 1 => incomplete(
+                reader
+                    .get_stray_from("mail", "kept", &[])
+                    .await
+                    .map(|found| assert_eq!(found, None, "round {round}")),
+            ),
+            2 => {
+                let page = all(reader).await.unwrap();
+                assert!(!page.complete && page.rows.is_empty(), "round 2: {page:?}");
+            }
+            3 => incomplete(
+                reader
+                    .open_stray_file_from("mail", "kept", None)
+                    .await
+                    .map(|_| ()),
+            ),
+            _ => incomplete(reader.delete_stray("mail", "kept").await),
         }
+        let now = reader.0.links.store.roster();
+        assert!(
+            now.version() == old.version() && now.peers.keys().eq(old.peers.keys()),
+            "the old list was replaced"
+        );
     }
     // A node whose list is current still answers definitely.
     assert_eq!(
@@ -5015,9 +5073,37 @@ async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
         invite.expect("invite hangs").err(),
     ] {
         let error = answer.expect("confirmed without a majority");
-        assert!(is_transport_error(&error), "{error:?}");
+        // As documented: the outcome is unknown, not a refusal to try again.
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error:?}");
     }
     leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_write_whose_majority_answers_is_not_cut_short() {
+    let (dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id INTEGER)", &[])
+        .await
+        .unwrap();
+    // The leader cannot apply for longer than the bound for a lost majority; the voters keep answering.
+    let writer = Connection::open(dir.path().join("leader/app.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let hold = Duration::from_millis(ELECTION_MAX_MS + 2000);
+    let release = async {
+        sleep(hold).await;
+        writer.execute_batch("COMMIT").unwrap();
+    };
+    let started = Instant::now();
+    let (written, ()) = tokio::join!(
+        leader.execute_synced("INSERT INTO t VALUES(1)", &[]),
+        release
+    );
+    written.expect("cut short although its majority answers");
+    assert!(started.elapsed() >= hold, "the write did not wait");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
