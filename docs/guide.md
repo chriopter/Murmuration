@@ -89,7 +89,7 @@ let node = Node::found(cfg).await?;        // First node of a new mesh
 
 Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart a node with its saved roster.
 
-All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`.
+All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone): a service manager should not restart then, but tell the operator.
 
 ### Synced: unique and ordered
 
@@ -192,6 +192,7 @@ node.id();            // this node
 node.leader();        // current leader, if any
 node.members();       // every node: id, name, zone, live
 node.leave().await?;  // hand over and stop
+node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 ```
 
 ## 3. Choosing a mode

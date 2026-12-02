@@ -327,6 +327,7 @@ async fn token_replay_and_revocation() {
             .contains("removed from the mesh; join again with a new token"),
         "{error}"
     );
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     Node::join(guest_cfg, &_open_invite)
         .await
         .unwrap()
@@ -2778,6 +2779,7 @@ async fn a_member_that_lost_its_disk_cannot_join_again_with_its_old_key() {
                 .err()
                 .unwrap_or_else(|| panic!("{member} without its disk joined, removed: {removed}"));
             assert!(error.to_string().contains("new key"), "{error}");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         }
         // With a new key it is a new node.
         std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
@@ -2838,6 +2840,7 @@ async fn a_non_voter_without_its_disk_cannot_join_after_a_change_of_leader() {
         .err()
         .expect("a non-voter without its disk joined with its old key");
     assert!(error.to_string().contains("new key"), "{error}");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     c.finish().await;
 }
 
@@ -2887,6 +2890,7 @@ async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
         let error = Node::start(c.cfg[i].clone()).await.err();
         let error = error.expect("an old copy started");
         assert!(error.to_string().contains("older copy"), "{error}");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let other = &c.nodes[(i + 1) % 3];
         eventually(|| other.leader().is_some_and(|l| l != c.nodes[i].id())).await;
         let mut token = other.invite().await;
@@ -2902,6 +2906,7 @@ async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
         let error = Node::join(c.cfg[i].clone(), &token).await.err();
         let error = error.expect("an old copy joined");
         assert!(error.to_string().contains("older copy"), "{error}");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         // The last state itself starts.
         copy_dir(&last, &dir);
         c.nodes[i] = Node::start(c.cfg[i].clone()).await.unwrap();
@@ -2927,6 +2932,7 @@ async fn a_removed_node_from_an_older_copy_is_not_taken_in_again() {
     let error = Node::join(c.cfg[3].clone(), &token).await.err();
     let error = error.expect("an older copy of a removed node joined");
     assert!(error.to_string().contains("older copy"), "{error}");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     sleep(Duration::from_secs(1)).await;
     for n in &c.nodes {
         assert!(
@@ -2950,6 +2956,7 @@ async fn a_copy_taken_while_the_node_ran_is_found_out_too() {
     let error = Node::start(c.cfg[1].clone()).await.err();
     let error = error.expect("an old copy started");
     assert!(error.to_string().contains("older copy"), "{error}");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     c.finish().await;
 }
 

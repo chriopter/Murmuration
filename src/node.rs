@@ -7,7 +7,7 @@ use crate::{
             mesh_server::{Mesh, MeshServer},
         },
     },
-    not_connected, not_found,
+    not_connected, not_found, refused,
     stray::{CopyAck, Lane, Record, Row, Target, Write},
     synchronized::{C, Command, Group, Roster, Store},
     timed_out,
@@ -115,6 +115,8 @@ struct Inner {
     slow_local_write: std::sync::atomic::AtomicU64,
     membership_lock: tokio::sync::Mutex<()>,
     handoff_complete: tokio::sync::OnceCell<()>,
+    // Why it stopped on its own; set once.
+    fault: std::sync::OnceLock<String>,
     // Told by a member that the mesh has removed this node.
     removed: std::sync::atomic::AtomicBool,
     departing: std::sync::atomic::AtomicBool,
@@ -280,18 +282,18 @@ impl Node {
         let seed = match mode {
             Launch::Start => {
                 let refreshed = if saved.removed.contains(&peer.key) {
-                    Err(err(REMOVED))
+                    Err(refused(REMOVED))
                 } else {
                     refresh_roster(&cfg, &peer, &identity, &store).await
                 };
                 if store.stale() {
-                    return Err(err(OLD_COPY));
+                    return Err(refused(OLD_COPY));
                 }
                 contacted = match refreshed {
                     Err(e) if e.to_string() == REMOVED => match target.not_handed_over()? {
                         0 => return Err(e),
                         n => {
-                            return Err(err(format!(
+                            return Err(refused(format!(
                                 "{REMOVED}; {n} rows in this data dir were not handed over, joining from it saves them"
                             )));
                         }
@@ -313,14 +315,14 @@ impl Node {
                 let (leader, secret): (crate::Peer, Vec<u8>) =
                     serde_json::from_slice(&bytes).map_err(err)?;
                 if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
-                    return Err(err("invite belongs to an unknown leader"));
+                    return Err(refused("invite belongs to an unknown leader"));
                 }
                 // Joining with what is left of an earlier run: before the mesh takes it in again, the members say
                 // whether it is the last state of this node. The inviter is one of them.
                 if !saved.peers.is_empty() {
                     let refreshed = refresh_roster(&cfg, &peer, &identity, &store).await;
                     if store.stale() {
-                        return Err(err(OLD_COPY));
+                        return Err(refused(OLD_COPY));
                     }
                     match refreshed {
                         Err(e) if e.to_string() != REMOVED => return Err(e),
@@ -348,7 +350,12 @@ impl Node {
                                 "no leader took the join in time; its outcome is unknown, try the same invite again",
                             ));
                         }
-                        Ok(Err(e)) if join_retryable(&e) && Instant::now() < deadline => {
+                        Ok(Err(e)) if join_retryable(&e) => {
+                            if Instant::now() >= deadline {
+                                return Err(crate::timed_out(format!(
+                                    "no leader took the join in time ({e}); its outcome is unknown, try the same invite again"
+                                )));
+                            }
                             tracing::warn!(error=%e, "join not taken yet; trying again");
                             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         }
@@ -534,6 +541,7 @@ impl Node {
             repair_offers: Default::default(),
             copy_count: Default::default(),
             handoff_complete: Default::default(),
+            fault: Default::default(),
             removed: Default::default(),
             departing: Default::default(),
             links,
@@ -595,7 +603,7 @@ impl Node {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
                     if n.0.links.store.stale() {
-                        return Err(err(OLD_COPY));
+                        return Err(refused(OLD_COPY));
                     }
                     if let Some(leader) = n.leader() {
                         let check = if leader == n.id() {
@@ -604,7 +612,11 @@ impl Node {
                             n.0.links.get(leader)?.call("confirm_member", &()).await
                         };
                         if let Ok(member) = check {
-                            return if member { Ok(()) } else { Err(err(REMOVED)) };
+                            return if member {
+                                Ok(())
+                            } else {
+                                Err(refused(REMOVED))
+                            };
                         }
                     }
                     sleep(Duration::from_millis(100)).await;
@@ -646,6 +658,13 @@ impl Node {
         sync_io(|| attached(&self.0.cfg.node.data_dir))
     }
     /// Retired from the mesh (a leave under way): its synced copy no longer follows, so its reads are stale.
+    /// Why this node stopped on its own while it ran; `None` while it runs, and after `stop()`. Once set it stays
+    /// set, and its kind is `PermissionDenied`: starting the same data dir again is refused too. The cases: its
+    /// data dir turned out to be an older copy (the text is the one start gives), or it was removed from the mesh
+    /// and has handed over the rows only it held (the text begins with the one start gives).
+    pub fn fault(&self) -> Option<std::io::Error> {
+        self.0.fault.get().map(refused)
+    }
     pub fn leaving(&self) -> bool {
         self.0.links.store.roster().is_retired(self.id())
             || self.0.removed.load(std::sync::atomic::Ordering::Relaxed)
@@ -1161,6 +1180,7 @@ impl Node {
                     .await;
             }
             if self.0.links.store.stale() {
+                let _ = self.0.fault.set(OLD_COPY.into());
                 // Nothing leaves or enters already. Not from here: stopping waits for this task.
                 let node = self.clone();
                 tokio::spawn(async move { node.stop().await });
@@ -1409,6 +1429,7 @@ impl Node {
         }
         // Handed over before it was removed.
         if self.0.handoff_complete.initialized() {
+            let _ = self.0.fault.set(REMOVED.into());
             return;
         }
         let node = self.clone();
@@ -1417,6 +1438,8 @@ impl Node {
                 tracing::warn!(%e, "handing over is pending");
                 sleep(Duration::from_secs(1)).await;
             }
+            // Only now may its owner stop it for good: nothing is left here that the others lack.
+            let _ = node.0.fault.set(REMOVED.into());
         });
         self.0.tasks.lock().unwrap().push(job);
     }
@@ -3182,7 +3205,7 @@ fn join_retryable(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
-        NotConnected | TimedOut | ConnectionRefused | ConnectionReset
+        NotConnected | TimedOut | WouldBlock | ConnectionRefused | ConnectionReset
     ) || e.to_string().contains("has to forward request")
 }
 
@@ -3241,7 +3264,7 @@ async fn refresh_roster(
     // A member that has not yet applied a later admission still says "removed". Only when nobody that answered
     // lists this node is that the word; otherwise the leader decides, as every start must ask it.
     if denied && !listed {
-        return Err(err(REMOVED));
+        return Err(refused(REMOVED));
     }
     if let Some((roster, index)) = newest {
         let store = store.clone();
@@ -3386,7 +3409,7 @@ impl Node {
             && (!roster.same_admission(peer.id, &secret, crate::auth::now())
                 || self.0.links.store.has_run(peer.id))
         {
-            return Err(err(
+            return Err(refused(
                 "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
             ));
         }
@@ -3406,7 +3429,7 @@ impl Node {
                 )
             };
             if voter || replicated || roster.removed.contains(&peer.key) {
-                return Err(err(
+                return Err(refused(
                     "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
                 ));
             }
@@ -3416,7 +3439,7 @@ impl Node {
             && roster.removed.contains(&peer.key)
             && !self.with_target(move |t| t.may_return(id)).await?
         {
-            return Err(err(
+            return Err(refused(
                 "removed more than 23 hours ago: rows deleted since then would come back with this data dir; join with an empty one and a new key",
             ));
         }
@@ -4190,11 +4213,25 @@ async fn removed_and_alive(by_log: bool) {
         sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(body, [7; 100_000]);
+    // It has handed over what only it held: from now on its owner may stop it for good.
+    timeout(Duration::from_secs(10), async {
+        while z.fault().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a removed node that handed over says nothing");
+    let fault = z.fault().unwrap();
+    assert_eq!(
+        (fault.kind(), fault.to_string()),
+        (std::io::ErrorKind::PermissionDenied, REMOVED.into())
+    );
     let mut cfg = z.0.cfg.clone();
     cfg.node.listen = z.0.peer.addr;
     z.stop().await.unwrap();
     let error = Node::start(cfg.clone()).await.err().expect("started again");
     assert_eq!(error.to_string(), REMOVED);
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     // The same data dir may come back with an invite, and holds nothing back.
     let back = Node::join(cfg, &leader.invite().await.unwrap())
         .await
@@ -4526,6 +4563,77 @@ async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
         "{:?}",
         started.elapsed()
     );
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_that_meets_no_majority_is_not_refused_for_good() {
+    use base64::Engine;
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    let (inviter, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
+    let identity = crate::auth::Identity::open(&dir.path().join("joiner.key")).unwrap();
+    let key = identity.key();
+    let peer = crate::Peer {
+        id: crate::auth::node_id(&key),
+        name: "joiner".into(),
+        zone: String::new(),
+        addr: "127.0.0.1:1".parse().unwrap(),
+        key,
+    };
+    let request = (peer.clone(), identity.sign(&peer).unwrap(), true);
+    let invite = crate::auth::Identity::from_der(secret).unwrap();
+    for f in &followers {
+        f.stop().await.unwrap();
+    }
+    // While it waits for a majority, and after it stepped down: every answer may pass, none is for good.
+    let mut kinds = BTreeSet::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        let link = Link::new(&inviter, &invite).unwrap();
+        let answer: Result<(Roster, u64)> = link.call("join", &request).await;
+        let error = answer.err().expect("admitted without a majority");
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        kinds.insert(format!("{:?}", error.kind()));
+    }
+    assert!(
+        kinds.contains("WouldBlock"),
+        "the leader never stepped down: {kinds:?}"
+    );
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_finds_it_is_an_older_copy_says_why_it_stopped() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let old = &followers[0];
+    assert!(old.fault().is_none());
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("seen", "abc-99".parse().unwrap());
+    old.0.links.store.note(leader.id(), &later);
+    timeout(Duration::from_secs(10), async {
+        while old.fault().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("stopped without saying why");
+    let fault = old.fault().unwrap();
+    assert_eq!(
+        (fault.kind(), fault.to_string()),
+        (std::io::ErrorKind::PermissionDenied, OLD_COPY.into())
+    );
+    // Stopped by its owner: no fault.
+    followers[1].stop().await.unwrap();
+    assert!(followers[1].fault().is_none());
+    old.stop().await.unwrap();
     leader.stop().await.unwrap();
 }
 

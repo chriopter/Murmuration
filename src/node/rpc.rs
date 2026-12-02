@@ -412,10 +412,12 @@ impl Mesh for Node {
             let peers = self
                 .admit(peer, key, fresh)
                 .await
+                // Only a refusal is permission denied: a passing failure (no majority, a leader change) keeps its kind.
                 .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => {
-                        io_to_status(e)
-                    }
+                    std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::ResourceBusy => io_to_status(e),
                     _ => Status::permission_denied(e.to_string()),
                 })?;
             return Ok(Response::new(Packet {

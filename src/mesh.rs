@@ -204,7 +204,7 @@ impl Link {
     // Also after an answer: one that shows this node to be an old copy must not be counted.
     fn require_current(&self) -> Result<()> {
         if self.store.as_ref().is_some_and(|s| s.stale()) {
-            return Err(err(crate::node::OLD_COPY));
+            return Err(crate::refused(crate::node::OLD_COPY));
         }
         Ok(())
     }

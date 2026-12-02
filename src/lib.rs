@@ -22,6 +22,10 @@ pub type Result<T> = std::io::Result<T>;
 pub(crate) fn err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
+/// Refused for good: trying again with the same data dir, key and token cannot succeed.
+pub(crate) fn refused(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+}
 pub(crate) fn not_connected(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::NotConnected, e.to_string())
 }
@@ -50,6 +54,7 @@ pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
         Code::Unavailable | Code::Cancelled => ErrorKind::NotConnected,
         Code::Aborted => ErrorKind::WouldBlock,
         Code::ResourceExhausted => ErrorKind::ResourceBusy,
+        Code::PermissionDenied => ErrorKind::PermissionDenied,
         _ => ErrorKind::Other,
     };
     std::io::Error::new(kind, status.to_string())
