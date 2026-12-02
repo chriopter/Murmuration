@@ -5061,16 +5061,15 @@ async fn a_node_follows_a_leader_that_is_not_in_its_member_list() {
     .unwrap();
     // Its maintenance, which would fetch the newer list, waits until the refusal is shown; it is run by hand
     // below.
-    for task in behind.0.tasks.lock().unwrap().drain(2..3) {
-        task.abort();
-    }
-    behind.0.links.store.seed(old, None).unwrap();
+    stop_maintenance(behind).await;
+    pin_members(behind, &old).await;
     let has_table = || {
         let db = behind.connection().unwrap();
         let sql = "SELECT 1 FROM synchronized.sqlite_schema WHERE name='while_away'";
         db.prepare(sql).unwrap().exists([]).unwrap()
     };
-    // It refuses the leader now: on a new connection, and on the stream that is open (each frame is checked).
+    // It refuses the leader now. The leader's connection is set up again, so this shows the refusal at the
+    // handshake; a stream that stays open is checked per frame (rpc.rs), which another test shows.
     leader.0.links.reset_channel(behind.id());
     let refused = leader
         .0
@@ -5160,6 +5159,12 @@ async fn an_old_member_list_makes_no_row_absent() {
         .put_stray("mail", row.clone(), &["joined"])
         .await
         .unwrap();
+    // A row with a file too, for the file read.
+    let body = [5u8; 1000];
+    joined
+        .put_stray_reader("mail", test_row("file"), &body[..], &["joined"])
+        .await
+        .unwrap();
     let all = |n: &Node| {
         let n = n.clone();
         async move { n.query_stray("mail", "", &[], "id", 10, &[]).await }
@@ -5167,10 +5172,8 @@ async fn an_old_member_list_makes_no_row_absent() {
     // As after a split in which that node joined, and it stays so: its maintenance, which would fetch the newer
     // list, is stopped, so every read below meets the newer list only in the answers of the others. The row is
     // only on the node it does not know: each read must end in the retryable error, none in an absence.
-    for task in reader.0.tasks.lock().unwrap().drain(2..3) {
-        task.abort();
-    }
-    reader.0.links.store.seed(old.clone(), None).unwrap();
+    stop_maintenance(reader).await;
+    pin_members(reader, &old).await;
     for round in 0..5 {
         let incomplete = |answer: std::io::Result<()>| match answer {
             Err(e) => assert_eq!(
@@ -5193,7 +5196,7 @@ async fn an_old_member_list_makes_no_row_absent() {
             }
             3 => incomplete(
                 reader
-                    .open_stray_file_from("mail", "kept", None)
+                    .open_stray_file_from("mail", "file", None)
                     .await
                     .map(|_| ()),
             ),
@@ -5205,11 +5208,27 @@ async fn an_old_member_list_makes_no_row_absent() {
             "the old list was replaced"
         );
     }
-    // A node whose list is current still answers definitely.
+    // A node whose list is current still answers definitely, and finds what the old list hid.
     assert_eq!(
         leader.get_stray_from("mail", "none", &[]).await.unwrap(),
         None
     );
+    assert_eq!(
+        leader.get_stray_from("mail", "kept", &[]).await.unwrap(),
+        Some(row.clone())
+    );
+    {
+        use tokio::io::AsyncReadExt;
+        let mut read = Vec::new();
+        leader
+            .open_stray_file_from("mail", "file", None)
+            .await
+            .unwrap()
+            .read_to_end(&mut read)
+            .await
+            .unwrap();
+        assert_eq!(read, body);
+    }
     assert!(all(&leader).await.unwrap().complete);
     for n in followers.iter().chain([&leader, &joined]) {
         n.stop().await.unwrap();
@@ -5311,6 +5330,28 @@ async fn an_admission_behind_a_stuck_membership_change_fails_in_time() {
     leader.stop().await.unwrap();
 }
 
+// Stops a node's maintenance, which also fetches newer member lists, and waits until it has ended. Its place
+// among the node's tasks: where start collects them (server, heartbeat, maintenance, ...).
+#[cfg(test)]
+async fn stop_maintenance(n: &Node) {
+    const MAINTENANCE: usize = 2;
+    let task = n.0.tasks.lock().unwrap().remove(MAINTENANCE);
+    task.abort();
+    let _ = task.await;
+}
+// Gives a node the member list old and checks that it keeps it: a fetch of a newer one that was under way when
+// the maintenance stopped may still land.
+#[cfg(test)]
+async fn pin_members(n: &Node, old: &Roster) {
+    for _ in 0..5 {
+        n.0.links.store.seed(old.clone(), None).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        if n.0.links.store.roster().version() == old.version() {
+            return;
+        }
+    }
+    panic!("the old member list does not stay");
+}
 // The voters as this node has them.
 #[cfg(test)]
 fn voter_set(n: &Node) -> BTreeSet<u64> {
@@ -5530,6 +5571,55 @@ async fn an_admission_that_replaces_a_member_fails_in_time_without_a_majority() 
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     stopping.await.unwrap();
     for n in [old, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_lost_while_another_is_drained_stops_its_removal() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b"]).await;
+    let voters = voter_set(&leader);
+    assert!(followers.iter().all(|n| voters.contains(&n.id())));
+    let (gone, drained) = (&followers[0], &followers[1]);
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    // Everything holds when remove starts; its drain waits for the store, held here until the other voter is
+    // gone. Nothing is to be handed over, so the drain does not need that voter.
+    let (release, holder) = hold_store(drained).await;
+    let removal = {
+        let l = leader.clone();
+        tokio::spawn(async move { l.remove("b").await })
+    };
+    timeout(Duration::from_secs(20), async {
+        while !drained.leaving() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("not retired");
+    gone.stop().await.unwrap();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let removed = timeout(Duration::from_secs(40), removal)
+        .await
+        .expect("remove hangs")
+        .unwrap();
+    let error = removed.expect_err("removed b with a gone");
+    assert!(
+        error.to_string().contains("first bring back or remove a"),
+        "{error}"
+    );
+    // The leader and b are still a majority of the voters.
+    timeout(
+        Duration::from_secs(15),
+        leader.execute_synced("INSERT INTO t VALUES(1)", &[]),
+    )
+    .await
+    .expect("no synced write any more")
+    .unwrap();
+    for n in [drained, &leader] {
         n.stop().await.unwrap();
     }
 }
