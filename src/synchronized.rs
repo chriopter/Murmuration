@@ -99,6 +99,8 @@ fn set(c: &Connection, k: &str, v: &impl Serialize) -> Result<()> {
 struct SnapshotHeader {
     sql_index: u64,
     roster: Option<Roster>,
+    // The roster may be newer than the image: taken over from another member, valid through this index.
+    roster_through: Option<u64>,
 }
 
 impl Store {
@@ -1121,6 +1123,7 @@ impl RaftSnapshotBuilder<C> for Store {
             let header = SnapshotHeader {
                 sql_index: meta(&c, "sql_index")?.unwrap_or(0),
                 roster: meta(&c, "roster")?,
+                roster_through: meta(&c, "roster_through")?,
             };
             let meta = SnapshotMeta {
                 last_log_id,
@@ -1350,11 +1353,16 @@ impl RaftStateMachine<C> for Store {
                 let tx = c.transaction().map_err(err)?;
                 set(&tx, "sql_index", &header.sql_index)?;
                 let mut updated = None;
+                // The entries up to here are in the roster already; replaying them would apply them twice.
+                let valid = m.last_log_id.map(|id| id.index).max(header.roster_through);
                 if let Some(r) = header.roster
                     && meta::<u64>(&tx, "roster_through")?
-                        .is_none_or(|through| m.last_log_id.is_some_and(|id| id.index >= through))
+                        .is_none_or(|through| valid.is_some_and(|index| index >= through))
                 {
                     set(&tx, "roster", &r)?;
+                    if let Some(index) = valid {
+                        set(&tx, "roster_through", &index)?;
+                    }
                     updated = Some(r);
                 }
                 set(&tx, "applied", &m.last_log_id)?;
@@ -1543,14 +1551,18 @@ impl Store {
     pub(crate) fn roster(&self) -> Arc<Roster> {
         self.roster.read().unwrap().clone()
     }
+    /// The roster and the log index it is valid through: whoever takes it over skips the membership entries
+    /// up to there. A roster taken over from another member can be ahead of this node's log.
     pub(crate) fn admission(&self) -> Result<(Roster, u64)> {
         let c = self.meta.lock().unwrap();
+        let applied = applied(&c)?
+            .0
+            .ok_or_else(|| err("missing committed admission"))?
+            .index;
+        let through = meta::<u64>(&c, "roster_through")?.unwrap_or(0);
         Ok((
             meta(&c, "roster")?.unwrap_or_default(),
-            applied(&c)?
-                .0
-                .ok_or_else(|| err("missing committed admission"))?
-                .index,
+            applied.max(through),
         ))
     }
     pub(crate) async fn admission_async(&self) -> Result<(Roster, u64)> {
@@ -1805,6 +1817,130 @@ async fn snapshot_transfer_failure_is_retryable_and_crash_debris_is_reclaimed() 
     )
     .unwrap();
     assert!(!abandoned.exists() && !staging.exists());
+}
+
+// A relay whose roster is ahead of its log, as after it took over a newer one; and the log it lags behind.
+#[cfg(test)]
+async fn ahead_of_its_log() -> (tempfile::TempDir, Store, Vec<EntryOf<C>>, Store) {
+    use openraft::vote::RaftLeaderIdExt;
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let path = dir.path().join(name).join("app.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Store::init_at(
+            path.clone(),
+            Connection::open_in_memory().unwrap(),
+            Connection::open(path).unwrap(),
+        )
+        .unwrap()
+    };
+    let identity = |name: &str| {
+        let id = crate::auth::Identity::open(&dir.path().join(format!("{name}.key"))).unwrap();
+        let key = id.key();
+        let peer = crate::Peer {
+            id: crate::auth::node_id(&key),
+            name: name.into(),
+            zone: String::new(),
+            addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
+            key,
+        };
+        (id, peer)
+    };
+    let (a, a_peer) = identity("a");
+    let (_, joiner) = identity("joiner");
+    let mut start = Roster::default();
+    start.register(a_peer.clone());
+    let now = crate::auth::now();
+    let token = b"token".to_vec();
+    let at = |index| {
+        openraft::LogId::new(
+            <<C as openraft::RaftTypeConfig>::LeaderId as RaftLeaderIdExt>::new_committed(
+                1, a_peer.id,
+            ),
+            index,
+        )
+    };
+    let log = vec![
+        EntryOf::<C>::new_blank(at(1)),
+        EntryOf::<C>::new_normal(
+            at(2),
+            Command::Invite {
+                key: token.clone(),
+                issued: now,
+            },
+        ),
+        EntryOf::<C>::new_normal(
+            at(3),
+            Command::Admit {
+                token,
+                admitted: now,
+                signature: a.sign(&joiner).unwrap(),
+                peer: joiner,
+                signer: a_peer.id,
+            },
+        ),
+    ];
+    // The member that applied all three; the relay that applied only the first and took over the result.
+    let mut member = open("member");
+    member.seed(start.clone(), None).unwrap();
+    let mut relay = open("relay");
+    relay.seed(start, None).unwrap();
+    member
+        .apply(futures_util::stream::iter(
+            log.iter().cloned().map(|e| Ok((e, None))),
+        ))
+        .await
+        .unwrap();
+    relay
+        .apply(futures_util::stream::iter([Ok((log[0].clone(), None))]))
+        .await
+        .unwrap();
+    let (roster, through) = member.admission().unwrap();
+    assert_eq!(through, 3);
+    assert!(roster.invites.is_empty() && roster.peers.len() == 2);
+    assert!(relay.seed_newer(roster, through).unwrap());
+    let lagging = open("lagging");
+    (dir, relay, log, lagging)
+}
+
+// What a lagging member makes of the relay's roster and the rest of the log must be what the others have.
+#[cfg(test)]
+async fn catch_up(mut lagging: Store, log: &[EntryOf<C>], from: u64) -> Arc<Roster> {
+    let rest = log.iter().filter(|e| e.log_id().index > from).cloned();
+    lagging
+        .apply(futures_util::stream::iter(rest.map(|e| Ok((e, None)))))
+        .await
+        .unwrap();
+    lagging.roster()
+}
+
+#[tokio::test]
+async fn a_relayed_roster_names_the_index_it_is_valid_through() {
+    let (_dir, relay, log, lagging) = ahead_of_its_log().await;
+    let (roster, through) = relay.admission().unwrap();
+    lagging.seed(roster, Some(through)).unwrap();
+    // It has the first entry; it skips what the roster holds already.
+    let roster = catch_up(lagging, &log, 1).await;
+    assert!(
+        roster.invites.is_empty(),
+        "an invite that was spent is valid again on one member"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_names_the_index_its_roster_is_valid_through() {
+    let (_dir, mut relay, log, mut lagging) = ahead_of_its_log().await;
+    let snapshot = relay.build_snapshot().await.unwrap();
+    assert_eq!(snapshot.meta.last_log_id.unwrap().index, 1);
+    lagging
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    let roster = catch_up(lagging, &log, 1).await;
+    assert!(
+        roster.invites.is_empty(),
+        "an invite that was spent is valid again on one member"
+    );
 }
 
 #[tokio::test]
