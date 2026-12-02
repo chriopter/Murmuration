@@ -519,8 +519,7 @@ impl RaftNetworkV2<C> for Link {
                     }
                 })
             };
-            let packets = packets
-                .flat_map(append_frames)
+            let packets = fenced_frames(packets, self.store.clone())
                 .inspect(move |_| sent.send_modify(|n| *n += 1));
             let setup = option.soft_ttl().max(Duration::from_secs(3));
             let response = tokio::time::timeout(setup, client.append(self.request(packets)))
@@ -634,6 +633,16 @@ impl RaftNetworkV2<C> for Link {
 
 pub(crate) const APPEND_FRAME: usize = 256 << 10;
 
+// Every frame, also the rest of an entry that is on its way in parts: none leaves once this node knows it is an
+// older copy (the receiver drops a part-sent entry).
+fn fenced_frames(
+    packets: impl Stream<Item = Packet>,
+    store: Option<crate::synchronized::Store>,
+) -> impl Stream<Item = Packet> {
+    packets
+        .flat_map(append_frames)
+        .take_while(move |_| std::future::ready(store.as_ref().is_none_or(|s| !s.stale())))
+}
 fn append_frames(packet: Packet) -> impl Stream<Item = Packet> {
     futures_util::stream::unfold((packet.data, 0), |(data, offset)| async move {
         if offset == data.len() {
@@ -767,4 +776,34 @@ async fn mesh_tcp_keeps_working_with_or_without_permission_for_bbr() {
         }
         assert!(tcp.nodelay().unwrap());
     }
+}
+
+#[tokio::test]
+async fn an_older_copy_sends_not_even_the_rest_of_an_entry_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let store = crate::synchronized::Store::init_at(
+        path.clone(),
+        rusqlite::Connection::open(dir.path().join("meta.db")).unwrap(),
+        rusqlite::Connection::open(&path).unwrap(),
+    )
+    .unwrap();
+    let entry = Packet {
+        method: String::new(),
+        data: vec![7; 3 * APPEND_FRAME],
+    };
+    let mut frames = Box::pin(fenced_frames(
+        futures_util::stream::iter([entry]),
+        Some(store.clone()),
+    ));
+    assert_eq!(frames.next().await.unwrap().method, "part");
+    // Another member names a later run of this node: from now on it is an older copy.
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("seen", "abc-99".parse().unwrap());
+    store.note(1, &later);
+    assert!(store.stale());
+    assert!(
+        frames.next().await.is_none(),
+        "the rest of an entry left a node that knows it is an older copy"
+    );
 }

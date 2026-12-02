@@ -5808,6 +5808,89 @@ async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_n
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns_it_is_an_older_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.cluster.voters = 1;
+    cfg.node.data_dir = dir.path().join("leader");
+    let leader = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    leader
+        .execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    leader
+        .execute_synced("INSERT INTO account VALUES(7)", &[])
+        .await
+        .unwrap();
+    // The new member can only catch up from a snapshot.
+    let raft = &leader.0.raft;
+    raft.trigger().snapshot().await.unwrap();
+    let id = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = raft.metrics().borrow_watched().snapshot {
+                break id;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    raft.trigger().purge_log(id.index).await.unwrap();
+    let mut joiner = cfg.clone();
+    joiner.node.id = "joiner".into();
+    joiner.node.data_dir = dir.path().join("joiner");
+    let token = leader.invite().await.unwrap();
+    // Its snapshot arrives in full, passes every check of the transfer, and waits in the store before it is
+    // installed.
+    let app = joiner.node.data_dir.join("app.db");
+    crate::synchronized::HOLD_INSTALLS
+        .lock()
+        .unwrap()
+        .insert(app.clone(), false);
+    let joiner = Node::join(joiner, &token).await.unwrap();
+    for task in joiner.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    timeout(Duration::from_secs(20), async {
+        while crate::synchronized::HOLD_INSTALLS.lock().unwrap().get(&app) != Some(&true) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no snapshot was sent");
+    // Meanwhile it learns that it is an older copy of itself.
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("seen", "abc-99".parse().unwrap());
+    joiner.0.links.store.note(leader.id(), &later);
+    assert!(joiner.0.links.store.stale());
+    crate::synchronized::HOLD_INSTALLS
+        .lock()
+        .unwrap()
+        .remove(&app);
+    sleep(Duration::from_secs(5)).await;
+    let rows = joiner
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0));
+    assert!(
+        rows.is_err(),
+        "an older copy installed a snapshot: {rows:?}"
+    );
+    assert_eq!(joiner.0.raft.metrics().borrow_watched().snapshot, None);
+    // Its Raft stopped on the refused installation.
+    let _ = joiner.stop().await;
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_copy_acknowledges_nothing_on_a_stream_that_is_already_open() {
     let (_dir, leader, followers) = wan_cluster().await;
     let (gone, old) = (&followers[0], &followers[1]);

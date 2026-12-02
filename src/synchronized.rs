@@ -110,6 +110,11 @@ fn set(c: &Connection, k: &str, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Stores (by their app.db) whose snapshot installation waits until taken out again; `true` once one waits.
+#[cfg(test)]
+pub(crate) static HOLD_INSTALLS: Mutex<std::collections::BTreeMap<PathBuf, bool>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 #[derive(Serialize, Deserialize)]
 struct SnapshotHeader {
     sql_index: u64,
@@ -1362,6 +1367,18 @@ impl RaftStateMachine<C> for Store {
         let store = self.clone();
         let m = m.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            loop {
+                let held = HOLD_INSTALLS
+                    .lock()
+                    .unwrap()
+                    .get_mut(&store.app_path)
+                    .map(|h| *h = true);
+                if held.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let image = image.file()?;
             let (header, len): (SnapshotHeader, u64) = crate::codec::from_slice(&image.prefix)?;
             if len < 100 || image.path.metadata()?.len() != len {
@@ -1409,7 +1426,14 @@ impl RaftStateMachine<C> for Store {
                 }
                 set(&tx, "applied", &m.last_log_id)?;
                 set(&tx, "members", &m.last_membership)?;
+                // From the moment this node knows it is an older copy it installs nothing: `note` learns it under
+                // the marks lock, held here through the commit.
+                let marks = store.marks.lock().unwrap();
+                if marks.stale {
+                    return Err(err(crate::node::OLD_COPY));
+                }
                 tx.commit().map_err(err)?;
+                drop(marks);
                 if let Some(r) = updated {
                     *store.roster.write().unwrap() = Arc::new(r);
                 }

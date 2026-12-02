@@ -326,6 +326,8 @@ impl Mesh for Node {
             return Err(invalid("incomplete file"));
         }
         out.flush().await.map_err(failed)?;
+        // The transfer took its time: a node that stopped or learned it is an older copy meanwhile takes nothing.
+        self.require_serving()?;
         record.digest = Some(digest.finish().as_ref().to_vec());
         record.path = Some(tmp.to_path_buf());
         let data = match header.method.as_str() {
@@ -343,6 +345,7 @@ impl Mesh for Node {
             _ => return Err(invalid("unknown upload")),
         }
         .map_err(failed)?;
+        self.answer_current(&header.method)?;
         Ok(Response::new(Packet {
             method: String::new(),
             data,
@@ -423,6 +426,7 @@ impl Mesh for Node {
                 // Only a refusal is permission denied; every other failure (no majority, a leader change, a busy disk)
                 // keeps its kind.
                 .map_err(io_to_status)?;
+            self.answer_current("join")?;
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&peers).map_err(failed)?,
@@ -463,6 +467,7 @@ impl Mesh for Node {
                 )
             }
             .map_err(|e| Status::internal(e.to_string()))?;
+            self.answer_current(&p.method)?;
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data,
@@ -474,6 +479,7 @@ impl Mesh for Node {
             self.require_may_return(crate::auth::node_id(&key)).await?;
             let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
             let taken = self.salvage(records).await.map_err(io_to_status)?;
+            self.answer_current("salvage")?;
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&taken).map_err(failed)?,
@@ -493,6 +499,7 @@ impl Mesh for Node {
             self.note_inbound_peer(sender);
         }
         let data = self.dispatch(&p, sender).await.map_err(io_to_status)?;
+        self.answer_current(&p.method)?;
         Ok(Response::new(Packet {
             method: String::new(),
             data,
@@ -519,6 +526,24 @@ impl Node {
     fn removed_member(&self, key: &Vec<u8>) -> bool {
         let roster = self.0.links.store.roster();
         roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
+    }
+    // Checked again after the work, before the answer leaves: what this node learned meanwhile (another member named a
+    // later run of it) can make it an older copy, which answers nothing more. Work that may have written to the log
+    // has an unknown outcome then; anything else may be asked again elsewhere.
+    fn answer_current(&self, method: &str) -> std::result::Result<(), Status> {
+        if !self.0.links.store.stale() {
+            return Ok(());
+        }
+        Err(
+            if matches!(method, "write" | "invite" | "remove" | "retire" | "join") {
+                Status::deadline_exceeded(format!(
+                    "{}; the outcome is unknown, it may be committed",
+                    super::OLD_COPY
+                ))
+            } else {
+                Status::unavailable(super::OLD_COPY)
+            },
+        )
     }
     // What `require_member` checks of this node, for a sender that is no member.
     fn require_serving(&self) -> std::result::Result<(), Status> {
