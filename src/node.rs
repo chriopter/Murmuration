@@ -3974,17 +3974,25 @@ impl Node {
         }
     }
     async fn majority_without(&self, id: u64, removed: bool) -> Result<()> {
-        let voters: BTreeSet<u64> = self
+        let configs = self
             .0
             .raft
             .metrics()
             .borrow_watched()
             .membership_config
             .membership()
-            .voter_ids()
-            .collect();
+            .get_joint_config()
+            .clone();
+        let voters: BTreeSet<u64> = configs.iter().flatten().copied().collect();
         if !voters.contains(&id) {
             return Ok(());
+        }
+        // Between two sets of voters each must have its majority; one count over both of them can hold while one
+        // set has none. Such a change ends in moments, or stays because its new voters do not answer.
+        if configs.len() > 1 {
+            return Err(err(
+                "refused: a change of the voters is under way; try again once it has ended",
+            ));
         }
         let roster = self.0.links.store.roster();
         let answers = join_all(voters.iter().map(|&voter| async move {
@@ -5400,6 +5408,63 @@ async fn a_leaving_voter_counts_the_voters_the_leader_has() {
     assert!(!*leaving.0.stop.borrow());
     lost(0);
     for n in [kept, leaving, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_is_refused_while_the_voters_change() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    all_in_raft(&leader, &followers).await;
+    let voters = voter_set(&leader);
+    let learners: Vec<&Node> = followers
+        .iter()
+        .filter(|n| !voters.contains(&n.id()))
+        .collect();
+    let (x, y) = (learners[0], learners[1]);
+    let name = x.0.peer.name.clone();
+    x.stop().await.unwrap();
+    y.stop().await.unwrap();
+    // A change to voters that do not answer: the leader has both sets, the old and the new, and stays so.
+    let change = {
+        let l = leader.clone();
+        let new = BTreeSet::from([leader.id(), x.id(), y.id()]);
+        tokio::spawn(async move { l.0.raft.change_membership(new, true).await })
+    };
+    timeout(Duration::from_secs(5), async {
+        while leader
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .len()
+            < 2
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no joint membership");
+    // Counted over both sets, three of the four voters without x answer; the new set has one of three.
+    let answer = timeout(Duration::from_secs(20), leader.remove(&name))
+        .await
+        .expect("remove hangs");
+    let error = answer.expect_err("removed while the voters change");
+    assert!(
+        error
+            .to_string()
+            .contains("change of the voters is under way"),
+        "{error}"
+    );
+    change.abort();
+    for n in followers
+        .iter()
+        .filter(|n| voters.contains(&n.id()))
+        .chain([&leader])
+    {
         n.stop().await.unwrap();
     }
 }
