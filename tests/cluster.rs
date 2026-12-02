@@ -3063,6 +3063,50 @@ async fn age_removals(c: &mut Cluster, secs: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_lost_while_another_is_drained_stops_its_removal() {
+    // Everything holds when `remove` starts; a voter goes while the removed one hands over its rows.
+    let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\nparity.nodes=1").await;
+    c.nodes[0]
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    for i in 0..1500 {
+        c.nodes[1]
+            .put_stray("queue", row(i), &["peer-1"])
+            .await
+            .unwrap();
+    }
+    let leader = c.nodes[0].clone();
+    let removal = tokio::spawn(async move { leader.remove("peer-1").await });
+    timeout(Duration::from_secs(20), async {
+        while !c.nodes[1].leaving() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("not retired");
+    c.nodes[2].stop().await.unwrap();
+    let removed = timeout(Duration::from_secs(60), removal)
+        .await
+        .expect("remove hangs: the change was entered without a majority")
+        .unwrap();
+    let error = removed.expect_err("removed peer-1 with peer-2 gone");
+    assert!(error.to_string().contains("peer-2"), "{error}");
+    // peer-0 and peer-1 are still a majority of the voters.
+    timeout(
+        Duration::from_secs(15),
+        c.nodes[0].execute_synced("INSERT INTO t VALUES(1)", &[]),
+    )
+    .await
+    .expect("no synced write any more")
+    .unwrap();
+    for n in &c.nodes[..2] {
+        n.stop().await.unwrap();
+    }
+    std::fs::remove_dir_all(&c.dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_of_a_healthy_voter_is_refused_while_another_is_down() {
     let c = Cluster::start(5).await;
     let write =

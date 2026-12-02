@@ -611,7 +611,7 @@ impl Node {
                 }
                 reply!(self.read_point().await?)
             }
-            "staying" => reply!(!self.0.departing.load(std::sync::atomic::Ordering::SeqCst)),
+            "staying" => reply!(self.staying()),
             "probe" => reply!(self.witness(arg!()).await?),
             "append" => {
                 let r: StreamAppendResult<C> = raft

@@ -123,7 +123,8 @@ struct Inner {
     read_done: Mutex<ReadDone>,
     // Told by a member that the mesh has removed this node.
     removed: std::sync::atomic::AtomicBool,
-    departing: std::sync::atomic::AtomicBool,
+    // Leaves under way on this node; while one is, it does not count as a voter that stays.
+    departing: std::sync::atomic::AtomicUsize,
     links: Links,
     raft: Group,
     target: Arc<Mutex<Target>>,
@@ -3118,54 +3119,43 @@ impl Node {
         Ok(())
     }
     pub async fn leave(&self) -> Result<()> {
-        // Another voter's leave must not count on this one, which answers until it has handed over.
+        // Another voter's leave must not count on this one, which answers until it has handed over. The mark
+        // belongs to this call: it ends when the call fails or its caller gives up on it (the future is dropped),
+        // and stays once the node has stopped. A node whose leave was retired but not finished is asked again
+        // before it stops (`hand_over_and_stop`).
+        struct Departing<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Departing<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         self.0
             .departing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let departing = Departing(&self.0.departing);
         let left = self.hand_over_and_stop().await;
-        if left.is_err() {
-            self.0
-                .departing
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+        if left.is_ok() {
+            std::mem::forget(departing);
         }
         left
     }
+    // No leave under way on this node.
+    pub(super) fn staying(&self) -> bool {
+        self.0.departing.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
     async fn hand_over_and_stop(&self) -> Result<()> {
         if self.leader() == Some(self.id()) {
-            let find_next = || {
-                let live = self.live_members();
-                self.0
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .membership_config
-                    .membership()
-                    .voter_ids()
-                    .find(|id| *id != self.id() && live.contains(id))
-            };
-            let next = match find_next() {
-                Some(id) => id,
-                None => {
-                    let _ = timeout(Duration::from_secs(2), self.update_membership()).await;
-                    find_next().ok_or_else(|| not_connected("no successor"))?
+            // Refused here rather than after leadership has moved for nothing.
+            self.require_majority_without(self.id(), false, true)
+                .await?;
+            if let Err(e) = self.hand_over_leadership().await {
+                if !matches!(e.kind(), std::io::ErrorKind::NotConnected) {
+                    return Err(e);
                 }
-            };
-            self.0
-                .raft
-                .trigger()
-                .transfer_leader(next)
-                .await
-                .map_err(err)?;
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    if self.leader().is_some_and(|id| id != self.id()) {
-                        break;
-                    }
-                    sleep(Duration::from_millis(25)).await
-                }
-            })
-            .await
-            .map_err(timed_out)?;
+                // No other voter answers: a live member may become one.
+                let _ = timeout(Duration::from_secs(2), self.update_membership()).await;
+                self.hand_over_leadership().await?;
+            }
         }
         // Removal can retire and drain us before leave is called. Once revoked,
         // we can no longer request retirement from the leader.
@@ -3181,6 +3171,10 @@ impl Node {
             }
         }
         self.handoff().await?;
+        // The hand-over can take long, and the voters were counted before it: asked again right before this one
+        // goes. Refused, it keeps running as a retired voter, and a later leave goes on from here.
+        self.require_majority_without(self.id(), false, true)
+            .await?;
         self.stop().await
     }
     async fn wait_for_retirement(&self, index: u64) -> Result<()> {
@@ -3712,6 +3706,8 @@ impl Node {
             // The leader itself, for example a voter elected after a remove of it was cut short: another voter
             // takes over and removes it.
             if peer.id == self.id() {
+                // Refused here rather than after leadership has moved for nothing.
+                self.require_majority_without(peer.id, true, true).await?;
                 let next = self.hand_over_leadership().await?;
                 return self.0.links.get(next)?.call("remove", &name).await;
             }
@@ -3732,8 +3728,7 @@ impl Node {
     }
 
     async fn hand_over_leadership(&self) -> Result<u64> {
-        let live = self.live_members();
-        let next = self
+        let others: Vec<u64> = self
             .0
             .raft
             .metrics()
@@ -3741,38 +3736,61 @@ impl Node {
             .membership_config
             .membership()
             .voter_ids()
-            .find(|id| *id != self.id() && live.contains(id))
-            .ok_or_else(|| not_connected("no other voter to take over"))?;
-        self.0
-            .raft
-            .trigger()
-            .transfer_leader(next)
-            .await
-            .map_err(err)?;
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(leader) = self.leader().filter(|id| *id != self.id()) {
-                    return leader;
-                }
-                sleep(Duration::from_millis(25)).await
+            .filter(|id| *id != self.id())
+            .collect();
+        // Voters that answer now and stay, not those merely not missed for long enough.
+        let staying = join_all(others.iter().map(|&id| async move {
+            let answer = timeout(Duration::from_secs(1), async {
+                self.0.links.get(id)?.call::<_, bool>("staying", &()).await
+            })
+            .await;
+            matches!(answer, Ok(Ok(true))).then_some(id)
+        }))
+        .await;
+        let mut tried = false;
+        for next in staying.into_iter().flatten() {
+            if let Some(leader) = self.leader().filter(|id| *id != self.id()) {
+                return Ok(leader);
             }
-        })
-        .await
-        .map_err(timed_out)
+            tried = true;
+            self.0
+                .raft
+                .trigger()
+                .transfer_leader(next)
+                .await
+                .map_err(err)?;
+            let moved = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(leader) = self.leader().filter(|id| *id != self.id()) {
+                        return leader;
+                    }
+                    sleep(Duration::from_millis(25)).await
+                }
+            })
+            .await;
+            if let Ok(leader) = moved {
+                return Ok(leader);
+            }
+        }
+        if tried {
+            Err(timed_out("no other voter took over leadership"))
+        } else {
+            Err(not_connected("no other voter to take over"))
+        }
     }
     // Asks the voters now. A change whose new voters cannot confirm it can neither be completed nor taken back.
     // `removed`: the node also stops being a voter; after a leave it still counts as one that is down.
-    // `wait`: outside the membership lock, so that a node that has just joined can become a voter meanwhile.
+    // `wait`: outside the membership lock, so that a node that has just joined can become a voter meanwhile; for
+    // a few seconds, so that a leave's request to the leader has its answer before it times out.
     async fn require_majority_without(&self, id: u64, removed: bool, wait: bool) -> Result<()> {
-        let mut refused = Ok(());
-        for _ in 0..if wait { 10 } else { 1 } {
-            refused = self.majority_without(id, removed).await;
-            if refused.is_ok() {
-                break;
+        let until = Instant::now() + Duration::from_secs(if wait { 6 } else { 0 });
+        loop {
+            let refused = self.majority_without(id, removed).await;
+            if refused.is_ok() || Instant::now() + Duration::from_millis(500) >= until {
+                return refused;
             }
             sleep(Duration::from_millis(500)).await;
         }
-        refused
     }
     async fn majority_without(&self, id: u64, removed: bool) -> Result<()> {
         let voters: BTreeSet<u64> = self
@@ -3789,8 +3807,11 @@ impl Node {
         }
         let roster = self.0.links.store.roster();
         let answers = join_all(voters.iter().map(|&voter| async move {
-            let up = voter == self.id()
-                || timeout(Duration::from_secs(1), async {
+            let up = if voter == self.id() {
+                // Asked of this node too: a voter that is leaving does not count on itself either.
+                self.staying()
+            } else {
+                timeout(Duration::from_secs(1), async {
                     self.0
                         .links
                         .get(voter)?
@@ -3798,7 +3819,8 @@ impl Node {
                         .await
                 })
                 .await
-                .is_ok_and(|r| r.is_ok_and(|staying| staying));
+                .is_ok_and(|r| r.is_ok_and(|staying| staying))
+            };
             (voter, up)
         }))
         .await;
@@ -3817,6 +3839,16 @@ impl Node {
                 .get(id)
                 .map_or(id.to_string(), |p| p.name.clone())
         };
+        if up > set / 2 {
+            // The voters left would do; the present ones must agree to the change, and too few answer.
+            let down: Vec<_> = voters.iter().filter(|v| !reachable(v)).map(name).collect();
+            return Err(err(format!(
+                "refused: only {now} of the {} voters answer, a majority is {}; first bring back {}",
+                voters.len(),
+                voters.len() / 2 + 1,
+                down.join(", "),
+            )));
+        }
         let down: Vec<_> = rest.iter().filter(|v| !reachable(v)).map(name).collect();
         let next = if down.is_empty() {
             "first let another node become a voter".into()
@@ -3844,6 +3876,9 @@ impl Node {
             Err(e) if is_transport_error(&e) => (),
             Err(e) => return Err(e),
         }
+        // The drain can take long, and a voter can go meanwhile: asked again right before the change that needs
+        // them. Refused, the node stays a retired voter, and a later remove goes on from here.
+        self.require_majority_without(id, true, false).await?;
         let current = self
             .0
             .raft
@@ -5378,6 +5413,74 @@ async fn an_older_copy_acknowledges_nothing_on_a_stream_that_is_already_open() {
     );
     old.stop().await.unwrap();
     leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_given_up_does_not_keep_the_node_from_counting() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let node = &followers[0];
+    {
+        let leave = node.leave();
+        tokio::pin!(leave);
+        // Started, then given up by its caller (a timeout, a dropped request).
+        assert!(futures_util::poll!(&mut leave).is_pending());
+    }
+    let staying: bool = leader
+        .0
+        .links
+        .get(node.id())
+        .unwrap()
+        .call("staying", &())
+        .await
+        .unwrap();
+    assert!(staying, "a leave that was given up still counts");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaving_leader_does_not_count_on_itself() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    // The leader's own leave is under way (it is handing over leadership) when a follower asks to leave.
+    leader
+        .0
+        .departing
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let refused = followers[0].leave().await;
+    assert!(refused.is_err(), "two leaving voters counted on each other");
+    assert!(!*followers[0].0.stop.borrow());
+    leader
+        .0
+        .departing
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    followers[0].leave().await.unwrap();
+    for n in [&followers[1], &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_voters_leaving_at_once_do_not_both_go() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id INTEGER)", &[])
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(followers[0].leave(), followers[1].leave());
+    assert!(a.is_err() || b.is_err(), "both voters left");
+    timeout(
+        Duration::from_secs(10),
+        leader.execute_synced("INSERT INTO t VALUES(1)", &[]),
+    )
+    .await
+    .expect("no majority left")
+    .unwrap();
+    for n in followers.iter().chain([&leader]) {
+        if !*n.0.stop.borrow() {
+            n.stop().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
