@@ -256,7 +256,8 @@ impl Node {
                     return Err(err("invite belongs to an unknown leader"));
                 }
                 let link = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?;
-                let request = (peer.clone(), identity.sign(&peer)?);
+                // A node without a roster has no log and no vote either: it must not resume an old identity.
+                let request = (peer.clone(), identity.sign(&peer)?, saved.peers.is_empty());
                 // An election in progress (no leader known, or the inviter unreachable a moment): try again for a
                 // while instead of failing the join, which an operator would then retry by hand.
                 let mut tries = 0;
@@ -2963,9 +2964,33 @@ impl Node {
         &self,
         peer: crate::Peer,
         secret: Vec<u8>,
+        fresh: bool,
     ) -> Result<(crate::synchronized::Roster, u64)> {
         let _guard = self.0.membership_lock.lock().await;
         let roster = self.0.links.store.roster();
+        // Raft counts on the log and the vote of everyone who ever took part. A join tried again after a lost
+        // answer has not: it is no voter and no replication has reached it.
+        if fresh {
+            let (voter, replicated) = {
+                let metrics = self.0.raft.metrics();
+                let m = metrics.borrow_watched();
+                (
+                    m.membership_config
+                        .membership()
+                        .voter_ids()
+                        .any(|id| id == peer.id),
+                    m.replication
+                        .as_ref()
+                        .and_then(|r| r.get(&peer.id))
+                        .is_some_and(Option::is_some),
+                )
+            };
+            if voter || replicated || roster.removed.contains(&peer.key) {
+                return Err(err(
+                    "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
+                ));
+            }
+        }
         // Admitted already (a join tried again after its answer was lost, or a node started again with a new
         // invite): the same answer as the first time.
         if roster.peers.get(&peer.id).is_some_and(|member| {

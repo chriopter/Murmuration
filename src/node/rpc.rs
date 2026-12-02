@@ -275,8 +275,9 @@ impl Mesh for Node {
         let key = peer_key(&req)?;
         let p = req.into_inner();
         if p.method == "join" {
-            let (peer, signature): (crate::Peer, Vec<u8>) = crate::codec::from_slice(&p.data)
-                .map_err(|_| Status::invalid_argument("invalid join"))?;
+            let (peer, signature, fresh): (crate::Peer, Vec<u8>, bool) =
+                crate::codec::from_slice(&p.data)
+                    .map_err(|_| Status::invalid_argument("invalid join"))?;
             if !self
                 .0
                 .links
@@ -293,10 +294,15 @@ impl Mesh for Node {
             {
                 return Err(Status::permission_denied("identity mismatch"));
             }
-            let peers = self.admit(peer, key).await.map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => io_to_status(e),
-                _ => Status::permission_denied(e.to_string()),
-            })?;
+            let peers = self
+                .admit(peer, key, fresh)
+                .await
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => {
+                        io_to_status(e)
+                    }
+                    _ => Status::permission_denied(e.to_string()),
+                })?;
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&peers).map_err(failed)?,

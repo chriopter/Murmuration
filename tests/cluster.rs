@@ -2732,6 +2732,58 @@ async fn a_join_tried_again_is_taken_as_joined() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_lost_its_disk_cannot_join_again_with_its_old_key() {
+    // Its log and its vote are gone: counted as the same Raft node it could elect a second leader
+    // that lacks confirmed writes.
+    let mut c = Cluster::start(5).await;
+    for (i, member) in [(4, "non-voter"), (1, "voter")] {
+        c.nodes[0]
+            .execute_synced(&format!("CREATE TABLE t{i}(id)"), &[])
+            .await
+            .unwrap();
+        let cfg = c.cfg[i].clone();
+        let key = std::fs::read(cfg.node.data_dir.join(&cfg.node.key)).unwrap();
+        let old = c.nodes.remove(i);
+        eventually(|| {
+            count(
+                &old,
+                &format!("SELECT count(*) FROM synchronized.sqlite_schema WHERE name='t{i}'"),
+            ) == 1
+        })
+        .await;
+        old.stop().await.unwrap();
+        drop(old);
+        std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
+        std::fs::create_dir_all(&cfg.node.data_dir).unwrap();
+        std::fs::write(cfg.node.data_dir.join(&cfg.node.key), &key).unwrap();
+        for removed in [false, true] {
+            if removed {
+                c.nodes[0].remove(&cfg.node.id).await.unwrap();
+            }
+            let token = c.nodes[0].invite().await.unwrap();
+            let error = Node::join(cfg.clone(), &token)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{member} without its disk joined, removed: {removed}"));
+            assert!(error.to_string().contains("new key"), "{error}");
+        }
+        // With a new key it is a new node.
+        std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
+        let token = c.nodes[0].invite().await.unwrap();
+        let fresh = Node::join(cfg, &token).await.unwrap();
+        eventually(|| {
+            count(
+                &fresh,
+                &format!("SELECT count(*) FROM synchronized.sqlite_schema WHERE name='t{i}'"),
+            ) == 1
+        })
+        .await;
+        c.nodes.insert(i, fresh);
+    }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_copies_only_rows_with_new_holders() {
     const N: usize = 384;
     let mut c = Cluster::configured(3, TWO_COPY_MAIL).await;
