@@ -72,6 +72,8 @@ parity.zones = 2         # in at least 2 zones
 | Raft log | the synced write log |
 | `node.key` | the node's private key; keep it, back it up |
 
+Do not restore a data dir from a backup or snapshot: once the members have heard of a later state of the node, the old copy is refused ("older copy"). Remove the member and join with an empty data dir and a new key.
+
 All SQLite files run in WAL mode. They can be opened read-only with `sqlite3` for debugging.
 
 ## 2. Use it from Rust

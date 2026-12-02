@@ -64,6 +64,7 @@ Stay on their node. Never copied, never read by other nodes.
 
 - SQLite in WAL mode with `synchronous=NORMAL`; queued writes are committed in batches, and WAL checkpoints run in the background, not inside a commit.
 - A crashed process loses nothing confirmed.
+- A data dir restored from an older copy (backup, VM snapshot) neither starts nor joins, and a running one stops, once a member it reaches has heard of a later state of it: every start, and every 30 s, writes a new mark to disk (fsync) before anybody hears of it, and the members remember the last one. Not detected: a copy younger than the last mark (up to 30 s without a restart); a copy that reaches only members that heard nothing of this node since the copy was taken; all nodes restored together.
 - A power cut can drop a node's last commits:
   - synced data survives while a majority of voters kept theirs;
   - a stray row confirmed only on that node, before its parity copies left, can be lost.

@@ -2783,6 +2783,91 @@ async fn a_member_that_lost_its_disk_cannot_join_again_with_its_old_key() {
     c.finish().await;
 }
 
+#[cfg(test)]
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_dir() {
+            copy_dir(&file.path(), &to.join(file.file_name()));
+        } else {
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
+    let mut c = Cluster::start(3).await;
+    // A follower, the leader itself, a follower again.
+    for i in [1, 0, 2] {
+        let dir = c.cfg[i].node.data_dir.clone();
+        let copy = c.dir.join("copy");
+        c.nodes[i].stop().await.unwrap();
+        copy_dir(&dir, &copy);
+        let up = |c: &Cluster| {
+            let leader = c.nodes[0].leader();
+            leader.is_some()
+                && c.nodes
+                    .iter()
+                    .all(|n| n.leader() == leader && n.live_members().len() == 3)
+        };
+        // A copy that nothing has happened since is as good as the original.
+        copy_dir(&copy, &dir);
+        c.nodes[i] = Node::start(c.cfg[i].clone()).await.unwrap();
+        eventually(|| up(&c)).await;
+        c.nodes[i]
+            .execute_synced(&format!("CREATE TABLE t{i}(id)"), &[])
+            .await
+            .unwrap();
+        sleep(Duration::from_secs(6)).await;
+        c.nodes[i].stop().await.unwrap();
+        let last = c.dir.join("last");
+        copy_dir(&dir, &last);
+        copy_dir(&copy, &dir);
+        let error = Node::start(c.cfg[i].clone()).await.err();
+        let error = error.expect("an old copy started");
+        assert!(error.to_string().contains("older copy"), "{error}");
+        let other = &c.nodes[(i + 1) % 3];
+        eventually(|| other.leader().is_some_and(|l| l != c.nodes[i].id())).await;
+        let mut token = other.invite().await;
+        // Right after an election.
+        for _ in 0..20 {
+            if token.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(250)).await;
+            token = other.invite().await;
+        }
+        let token = token.unwrap();
+        let error = Node::join(c.cfg[i].clone(), &token).await.err();
+        let error = error.expect("an old copy joined");
+        assert!(error.to_string().contains("older copy"), "{error}");
+        // The last state itself starts.
+        copy_dir(&last, &dir);
+        c.nodes[i] = Node::start(c.cfg[i].clone()).await.unwrap();
+        eventually(|| up(&c)).await;
+    }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_taken_while_the_node_ran_is_found_out_too() {
+    let c = Cluster::start(3).await;
+    let dir = c.cfg[1].node.data_dir.clone();
+    let copy = c.dir.join("copy");
+    sleep(Duration::from_secs(3)).await;
+    copy_dir(&dir, &copy);
+    sleep(Duration::from_secs(36)).await;
+    c.nodes[1].stop().await.unwrap();
+    copy_dir(&copy, &dir);
+    let error = Node::start(c.cfg[1].clone()).await.err();
+    let error = error.expect("an old copy started");
+    assert!(error.to_string().contains("older copy"), "{error}");
+    c.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_copies_only_rows_with_new_holders() {
     const N: usize = 384;

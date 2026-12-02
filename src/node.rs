@@ -237,7 +237,11 @@ impl Node {
                 if saved.removed.contains(&peer.key) {
                     return Err(err(REMOVED));
                 }
-                contacted = refresh_roster(&cfg, &peer, &identity, &store).await?;
+                let refreshed = refresh_roster(&cfg, &peer, &identity, &store).await;
+                if store.stale() {
+                    return Err(err(OLD_COPY));
+                }
+                contacted = refreshed?;
                 None
             }
             Launch::Found => {
@@ -276,11 +280,22 @@ impl Node {
             }
         };
         if let Some((roster, through)) = seed {
-            let store = store.clone();
-            tokio::task::spawn_blocking(move || store.seed(roster, through))
+            let seeded = store.clone();
+            tokio::task::spawn_blocking(move || seeded.seed(roster, through))
                 .await
                 .map_err(err)??;
+            // Joining with what is left of an earlier run: the members know whether it is the last one.
+            if !saved.peers.is_empty() {
+                let _ = refresh_roster(&cfg, &peer, &identity, &store).await;
+                if store.stale() {
+                    return Err(err(OLD_COPY));
+                }
+            }
         }
+        let run = store.clone();
+        tokio::task::spawn_blocking(move || run.mark())
+            .await
+            .map_err(err)??;
         let roster = store.roster();
         if !roster.peers.get(&peer.id).is_some_and(|member| {
             member.key == peer.key && member.name == peer.name && member.addr == peer.addr
@@ -460,6 +475,11 @@ impl Node {
         }));
         // Snapshot and file requests can exceed tonic's default 4 MiB limit.
         let service = MeshServer::new(n.clone()).max_decoding_message_size(u32::MAX as usize);
+        let store = n.0.links.store.clone();
+        let stamp = tower::layer::layer_fn(move |service| rpc::Stamped {
+            store: store.clone(),
+            service,
+        });
         let server = tokio::spawn(async move {
             if let Err(e) = tonic::transport::Server::builder()
                 .http2_keepalive_interval(Some(Duration::from_secs(10)))
@@ -469,6 +489,7 @@ impl Node {
                 .initial_connection_window_size(Some(4 * 1024 * 1024))
                 .initial_stream_window_size(Some(1024 * 1024))
                 .tcp_nodelay(true)
+                .layer(stamp)
                 .add_service(service)
                 .serve_with_incoming_shutdown(incoming(socket, tls), async move {
                     let _ = rx.changed().await;
@@ -495,6 +516,9 @@ impl Node {
         if matches!(mode, Launch::Start) && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
+                    if n.0.links.store.stale() {
+                        return Err(err(OLD_COPY));
+                    }
                     if let Some(leader) = n.leader() {
                         let check = if leader == n.id() {
                             n.confirm_member(n.id()).await
@@ -1044,6 +1068,7 @@ impl Node {
                 None => (None, Vec::new(), 0, Grace::new()),
             };
         let mut last_expire = Instant::now();
+        let mut marked = Instant::now();
         loop {
             if self.0.bootstrap && matches!(self.0.raft.is_initialized().await, Ok(false)) {
                 let _ = self
@@ -1054,6 +1079,27 @@ impl Node {
                         BasicNode::new(self.0.peer.addr.to_string()),
                     )]))
                     .await;
+            }
+            if self.0.links.store.stale() {
+                // Nothing leaves or enters already. Not from here: stopping waits for this task.
+                let node = self.clone();
+                tokio::spawn(async move { node.stop().await });
+                return;
+            }
+            let count_up = marked.elapsed() >= MARK_INTERVAL;
+            if count_up {
+                marked = Instant::now();
+            }
+            let store = self.0.links.store.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                if count_up {
+                    store.mark()?;
+                }
+                store.save_peer_marks()
+            })
+            .await;
+            if let Ok(Err(e)) = saved {
+                tracing::warn!(%e, "run not marked");
             }
             let leader = self.leader();
             if leader != previous_leader {
@@ -1819,11 +1865,8 @@ impl Node {
             .map_err(|e| not_connected(e.to_string()))?;
         let mut client = link.bulk_client()?;
         link.note_rpc_start();
-        let mut stream = client
-            .query(packet)
-            .await
-            .map_err(|s| link.handle_status(s))?
-            .into_inner();
+        let stream = client.query(link.request(packet)).await;
+        let mut stream = link.answer(stream.map_err(|s| link.handle_status(s))?);
         while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
             let hits: Vec<Row> = crate::codec::from_slice(&chunk.data)?;
             visit(hits).await?;
@@ -2074,11 +2117,11 @@ impl Node {
         let mut client = link.bulk_client()?;
         link.note_rpc_start();
         let response = client
-            .read_file(packet)
+            .read_file(link.request(packet))
             .await
             .map_err(|s| link.handle_status(s))?;
         link.note_success();
-        Ok(Box::pin(packet_reader(response.into_inner())))
+        Ok(Box::pin(packet_reader(link.answer(response))))
     }
     pub async fn open_stray_file_from(
         &self,
@@ -2777,6 +2820,9 @@ fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRe
             .map_err(crate::status_err),
     )
 }
+pub(crate) const OLD_COPY: &str = "this data dir is an older copy of this node's, members know a later state of it: remove this member and join with an empty data dir and a new key";
+// A copy of the data dir taken while the node ran is found out once the others have heard of a later mark.
+const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 /// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
 const JOIN_TRIES: u32 = 60;
@@ -2816,8 +2862,9 @@ async fn refresh_roster(
     }
     let replies = join_all(contacts.into_iter().map(|p| async move {
         let reply = timeout(Duration::from_secs(2), async {
-            Link::new(&p, identity)?
-                .call::<_, Option<(crate::synchronized::Roster, u64)>>("membership", &())
+            let mut link = Link::new(&p, identity)?;
+            link.store = Some(store.clone());
+            link.call::<_, Option<(crate::synchronized::Roster, u64)>>("membership", &())
                 .await
         })
         .await
@@ -3377,6 +3424,33 @@ async fn exhausted_election_retries_report_service_unavailable() {
     assert!(e.to_string().contains("leader election"), "{e}");
     assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
     isolated.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_node_stops_when_a_member_knows_a_later_run_of_it() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (old, witness) = (&followers[0], &followers[1]);
+    let term = leader.0.raft.metrics().borrow_watched().current_term;
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("mark", "abc-1".parse().unwrap());
+    witness.0.links.store.note(old.id(), &later);
+    timeout(Duration::from_secs(10), async {
+        while !*old.0.stop.borrow() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("goes on");
+    let error = old.execute_synced("CREATE TABLE t(id)", &[]).await;
+    assert!(error.is_err());
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    assert_eq!(leader.0.raft.metrics().borrow_watched().current_term, term);
+    assert!(!leader.0.links.store.stale() && !witness.0.links.store.stale());
+    witness.stop().await.unwrap();
+    leader.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

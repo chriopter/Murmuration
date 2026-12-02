@@ -91,6 +91,7 @@ impl Links {
         let link = Link {
             seen: self.seen.clone(),
             rpc_count: self.rpc_count.clone(),
+            store: Some(self.store.clone()),
             ..Link::new(p, &self.identity)?
         };
         cache.insert(id, link.clone());
@@ -135,6 +136,7 @@ pub(crate) struct Link {
     id: u64,
     seen: SeenMap,
     rpc_count: Arc<AtomicU64>,
+    pub(crate) store: Option<crate::synchronized::Store>,
 }
 impl Link {
     pub fn new(p: &crate::Peer, identity: &crate::auth::Identity) -> Result<Self> {
@@ -179,7 +181,31 @@ impl Link {
     pub(crate) fn note_success(&self) {
         self.seen.lock().unwrap().touch(self.id);
     }
+    // Also after an answer: one that shows this node to be an old copy must not be counted.
+    fn require_current(&self) -> Result<()> {
+        if self.store.as_ref().is_some_and(|s| s.stale()) {
+            return Err(err(crate::node::OLD_COPY));
+        }
+        Ok(())
+    }
+    pub(crate) fn request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        if let Some(store) = &self.store {
+            store.stamp(self.id, request.metadata_mut().as_mut());
+        }
+        request
+    }
+    fn note(&self, headers: &tonic::metadata::MetadataMap) {
+        if let Some(store) = &self.store {
+            store.note(self.id, headers.as_ref());
+        }
+    }
+    pub(crate) fn answer<T>(&self, response: tonic::Response<T>) -> T {
+        self.note(response.metadata());
+        response.into_inner()
+    }
     pub(crate) fn handle_status(&self, status: tonic::Status) -> std::io::Error {
+        self.note(status.metadata());
         let error = status_err(status);
         if crate::is_transport_error(&error) {
             self.seen.lock().unwrap().evict(self.id);
@@ -230,11 +256,11 @@ impl Link {
         let sent = progress.clone();
         let stream =
             tokio_stream::wrappers::ReceiverStream::new(rx).inspect(move |_| sent.notify_one());
-        let upload = client.upload(stream);
+        let upload = client.upload(self.request(stream));
         tokio::pin!(upload);
         let reply = loop {
             tokio::select! {
-                result = &mut upload => break result.map_err(|s| self.handle_status(s))?.into_inner(),
+                result = &mut upload => break self.answer(result.map_err(|s| self.handle_status(s))?),
                 _ = progress.notified() => (),
                 _ = tokio::time::sleep(Duration::from_secs(10)) => return Err(crate::timed_out("file upload stalled")),
             }
@@ -271,7 +297,7 @@ impl Link {
             }
             _ => self.bulk_client()?,
         };
-        let mut req = tonic::Request::new(packet);
+        let mut req = self.request(packet);
         let deadline = Duration::from_secs(match m {
             "append" => 2,
             "offer" => 30,
@@ -279,14 +305,16 @@ impl Link {
             _ => 10,
         });
         req.set_timeout(deadline);
+        self.require_current()?;
         self.note_rpc_start();
         let reply = tokio::time::timeout(deadline, client.call(req))
             .await
             .map_err(|_| {
                 self.handle_status(tonic::Status::deadline_exceeded("peer did not reply"))
             })?
-            .map_err(|s| self.handle_status(s))?
-            .into_inner();
+            .map_err(|s| self.handle_status(s))?;
+        let reply = self.answer(reply);
+        self.require_current()?;
         self.note_success();
         crate::codec::from_slice(&reply.data)
     }
@@ -339,6 +367,7 @@ impl RaftNetworkV2<C> for Link {
     {
         Box::pin(async move {
             let unreachable = |e: std::io::Error| RPCError::Unreachable(Unreachable::new(&e));
+            self.require_current().map_err(unreachable)?;
             let mut client = Self::client(&self.control).map_err(unreachable)?;
             let (sent, sent_count) = tokio::sync::watch::channel(0u64);
             let packets = input.map(|r| Packet {
@@ -365,13 +394,15 @@ impl RaftNetworkV2<C> for Link {
                 .flat_map(append_frames)
                 .inspect(move |_| sent.send_modify(|n| *n += 1));
             let setup = option.soft_ttl().max(Duration::from_secs(3));
-            let response = tokio::time::timeout(setup, client.append(packets))
+            let response = tokio::time::timeout(setup, client.append(self.request(packets)))
                 .await
                 .map_err(|e| unreachable(crate::timed_out(e)))?
                 .map_err(|s| unreachable(self.handle_status(s)))?;
+            let response = self.answer(response);
+            self.require_current().map_err(unreachable)?;
             let link = &*self;
             let replies = futures_util::stream::try_unfold(
-                (response.into_inner(), sent_count, 0),
+                (response, sent_count, 0),
                 move |(mut stream, mut sent_count, received)| async move {
                     let Some(packet) = next_append_reply(
                         &mut stream,
@@ -433,6 +464,7 @@ impl RaftNetworkV2<C> for Link {
         _: RPCOption,
     ) -> std::result::Result<SnapshotResponse<C>, StreamingError<C>> {
         let send = async {
+            self.require_current()?;
             let source = s.snapshot.clone();
             let image = tokio::task::spawn_blocking(move || source.file())
                 .await
@@ -453,11 +485,9 @@ impl RaftNetworkV2<C> for Link {
             );
             let mut client = self.bulk_client()?;
             self.note_rpc_start();
-            let reply = client
-                .upload(stream)
-                .await
-                .map_err(|st| self.handle_status(st))?
-                .into_inner();
+            let reply = client.upload(self.request(stream)).await;
+            let reply = self.answer(reply.map_err(|st| self.handle_status(st))?);
+            self.require_current()?;
             self.note_success();
             drop(s.snapshot);
             crate::codec::from_slice::<SnapshotResponse<C>>(&reply.data)

@@ -6,6 +6,7 @@ mod config;
 mod events;
 mod relation;
 pub use events::{RowEvent, RowEventKind, RowEvents};
+mod marks;
 mod mesh;
 mod node;
 mod query;

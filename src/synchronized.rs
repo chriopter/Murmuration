@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+use tonic::codegen::http::HeaderMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -68,6 +69,9 @@ pub struct Store {
     roster: Arc<RwLock<Arc<Roster>>>,
     events: crate::events::Events,
     applied_watch: Arc<watch::Sender<u64>>,
+    pub(crate) marks: Arc<Mutex<crate::marks::Marks>>,
+    // The version of the member list that each member named in an answer or a request.
+    rosters: Arc<Mutex<std::collections::BTreeMap<u64, u64>>>,
 }
 
 fn encode_meta(v: &impl Serialize) -> Result<Vec<u8>> {
@@ -146,6 +150,7 @@ impl Store {
                 remove_installed_image(&pending);
             }
         }
+        let marks = crate::marks::Marks::load(&c)?;
         let initial_roster: Roster = meta(&c, "roster")?.unwrap_or_default();
         let initial_applied = applied(&c)?.0.map_or(0, |id| id.index);
         Ok(Self {
@@ -157,6 +162,8 @@ impl Store {
             roster: Arc::new(RwLock::new(Arc::new(initial_roster))),
             events: Default::default(),
             applied_watch: Arc::new(watch::Sender::new(initial_applied)),
+            marks: Arc::new(Mutex::new(marks)),
+            rosters: Default::default(),
         })
     }
 
@@ -1214,6 +1221,7 @@ impl RaftStateMachine<C> for Store {
                                 true
                             } else {
                                 let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
+                                let invite = matches!(cmd, Command::Invite { .. });
                                 let changed = match cmd {
                                     Command::Invite { key, issued } => {
                                         r.invites.retain(|(_, expires)| *expires > issued);
@@ -1261,6 +1269,9 @@ impl RaftStateMachine<C> for Store {
                                     _ => unreachable!(),
                                 };
                                 if changed {
+                                    if !invite {
+                                        r.aliases.insert(VERSION.into(), id.index);
+                                    }
                                     set(&tx, "roster", &r)?;
                                     updated_roster = Some(r);
                                 }
@@ -1397,7 +1408,13 @@ pub(crate) struct Roster {
     // and decimal IDs occupy disjoint key spaces, including numeric node names.
     aliases: std::collections::BTreeMap<String, u64>,
 }
+// In the alias table, so that rosters saved or snapshotted before it had one read the same.
+const VERSION: &str = "version:";
 impl Roster {
+    /// The log index of the last change of the members: the same list has the same version everywhere.
+    pub fn version(&self) -> u64 {
+        self.aliases.get(VERSION).copied().unwrap_or(0)
+    }
     pub fn register(&mut self, peer: crate::Peer) {
         // A name taken again keeps its former nodes: rows addressed to the name before stay findable by it.
         if let Some(&old) = self.aliases.get(&format!("name:{}", peer.name))
@@ -1510,6 +1527,39 @@ impl Store {
         tokio::task::spawn_blocking(move || store.admission())
             .await
             .map_err(err)?
+    }
+    pub(crate) fn stale(&self) -> bool {
+        self.marks.lock().unwrap().stale
+    }
+    /// Begin a run of this node, or count the present one up.
+    pub(crate) fn mark(&self) -> Result<()> {
+        let db = self.meta.lock().unwrap();
+        let mark = self.marks.lock().unwrap().next()?;
+        crate::marks::Marks::write(&db, mark)?;
+        self.marks.lock().unwrap().written(mark);
+        Ok(())
+    }
+    pub(crate) fn save_peer_marks(&self) -> Result<()> {
+        let marks = self.marks.lock().unwrap().unsaved();
+        if marks.is_empty() {
+            return Ok(());
+        }
+        crate::marks::Marks::save(&self.meta.lock().unwrap(), &marks)
+    }
+    pub(crate) fn stamp(&self, peer: u64, headers: &mut HeaderMap) {
+        self.marks.lock().unwrap().stamp(peer, headers);
+        headers.insert("roster", self.roster().version().into());
+    }
+    pub(crate) fn note(&self, peer: u64, headers: &HeaderMap) {
+        self.marks.lock().unwrap().note(peer, headers);
+        let version: Option<u64> = headers
+            .get("roster")
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        if let Some(version) = version {
+            let mut rosters = self.rosters.lock().unwrap();
+            let known = rosters.entry(peer).or_default();
+            *known = version.max(*known);
+        }
     }
     pub(crate) fn membership_index(&self) -> Result<u64> {
         let c = self.meta.lock().unwrap();

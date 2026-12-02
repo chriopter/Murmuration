@@ -9,10 +9,50 @@ fn invalid(e: impl std::fmt::Display) -> Status {
 fn failed(e: impl std::fmt::Display) -> Status {
     Status::failed_precondition(e.to_string())
 }
+/// Every answer, refusals included, carries what its receiver must know about this node's members.
+#[derive(Clone)]
+pub(super) struct Stamped<S> {
+    pub store: Store,
+    pub service: S,
+}
+impl<S, B, A> tower::Service<tonic::codegen::http::Request<B>> for Stamped<S>
+where
+    S: tower::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<A>,
+        >,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<S::Response, S::Error>> + Send>>;
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), S::Error>> {
+        self.service.poll_ready(cx)
+    }
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let store = self.store.clone();
+        let peer = certified_key(request.extensions()).map(|key| crate::auth::node_id(&key));
+        let answer = self.service.call(request);
+        Box::pin(async move {
+            let mut answer = answer.await?;
+            if let Ok(peer) = peer {
+                store.stamp(peer, answer.headers_mut());
+            }
+            Ok(answer)
+        })
+    }
+}
 fn peer_key<T>(req: &Request<T>) -> std::result::Result<Vec<u8>, Status> {
+    certified_key(req.extensions())
+}
+fn certified_key(
+    extensions: &tonic::codegen::http::Extensions,
+) -> std::result::Result<Vec<u8>, Status> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-    let certs = req
-        .extensions()
+    let certs = extensions
         .get::<TlsConnectInfo<TcpConnectInfo>>()
         .and_then(|i| i.peer_certs())
         .ok_or_else(|| Status::unauthenticated("missing certificate"))?;
@@ -33,7 +73,12 @@ impl Node {
         if *self.0.stop.borrow() {
             return Err(Status::unavailable("node stopped"));
         }
-        Ok(crate::auth::node_id(&key))
+        let sender = crate::auth::node_id(&key);
+        self.0.links.store.note(sender, req.metadata().as_ref());
+        if self.0.links.store.stale() {
+            return Err(Status::unavailable(super::OLD_COPY));
+        }
+        Ok(sender)
     }
 }
 #[tonic::async_trait]
@@ -273,7 +318,7 @@ impl Mesh for Node {
     }
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
         let key = peer_key(&req)?;
-        let p = req.into_inner();
+        let (headers, _, p) = req.into_parts();
         if p.method == "join" {
             let (peer, signature, fresh): (crate::Peer, Vec<u8>, bool) =
                 crate::codec::from_slice(&p.data)
@@ -318,6 +363,7 @@ impl Mesh for Node {
             }
             let data = if p.method == "membership" {
                 let state = if member {
+                    self.0.links.store.note(id, headers.as_ref());
                     self.note_inbound_peer(id);
                     Some(
                         store
@@ -348,6 +394,10 @@ impl Mesh for Node {
             return Err(Status::permission_denied("unknown member"));
         }
         let sender = crate::auth::node_id(&key);
+        self.0.links.store.note(sender, headers.as_ref());
+        if self.0.links.store.stale() {
+            return Err(Status::unavailable(super::OLD_COPY));
+        }
         if p.method == "handoff" {
             self.0.links.seen.lock().unwrap().leave(sender);
         } else if p.method != "leaving" {
