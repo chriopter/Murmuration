@@ -3,6 +3,8 @@
 //! failures and no answer make it suspected, and the next heartbeats tell everyone.
 //! Suspicion only reorders or skips optional routes. Liveness, placement, repair, grace
 //! and membership never read it, so no report can remove a member or release a copy.
+//! A probe that is answered counts as contact like any other answer; one that fails does
+//! not evict.
 use super::*;
 use crate::mesh::Contacts;
 
@@ -34,6 +36,10 @@ pub(crate) struct Suspicion {
     heard: Option<(u64, u64, Instant, BTreeSet<u64>)>,
     // This node's own failed ping of a leader that fell silent.
     own: BTreeMap<u64, Instant>,
+    // The leader last known: an election that begins does not make it any less silent.
+    led: Option<u64>,
+    // When each member was first in the member list here: a new one had no chance to answer yet.
+    met: BTreeMap<u64, Instant>,
 }
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Round {
@@ -52,6 +58,7 @@ impl Contacts {
     fn silent(&self, id: u64, now: Instant) -> bool {
         let s = &self.suspicion;
         !self.answers(id, now)
+            && !within(s.met.get(&id), now, SILENT)
             && !within(s.awake.as_ref(), now, SILENT)
             && !within(s.leading.as_ref(), now, SILENT)
     }
@@ -69,6 +76,8 @@ impl Contacts {
             ids.extend(heard);
         }
         ids.retain(|id| !self.answers(*id, now));
+        ids.sort_unstable();
+        ids.dedup();
         ids
     }
     pub(crate) fn word(&self) -> Option<Word> {
@@ -103,6 +112,15 @@ impl Contacts {
         }
         s.ticked = Some(now);
         s.leading = (leader == Some(me)).then(|| s.leading.unwrap_or(now));
+        // Until the next leader is known, the last one is still the one to watch.
+        s.led = leader.or(s.led);
+        let led = s.led;
+        s.met.retain(|id, _| roster.peers.contains_key(id));
+        for id in roster.peers.keys() {
+            s.met.entry(*id).or_insert(now);
+        }
+        // Replies of members that are gone tell nothing any more.
+        self.answered.retain(|id, _| roster.peers.contains_key(id));
         let heard_from = |id: &u64| self.peers.get(id).is_some_and(|c| c.recent_at(now, SILENT));
         // Kept through the election, until the next leader can say it or the peer is back.
         s.own
@@ -132,14 +150,18 @@ impl Contacts {
             *id != me && !within(s.probed.get(id), now, pause)
         };
         let ttl = Node::live_ttl(roster.peers.len());
+        // Whoever was probed longest ago comes first, so that no peer waits behind others for good.
+        let last_probe = |id: &u64| self.suspicion.probed.get(id).copied();
         if leads {
-            round.targets = roster
+            let mut targets: Vec<u64> = roster
                 .peers
                 .keys()
                 .copied()
                 .filter(|id| due(id) && self.silent(*id, now) && !roster.is_retired(*id))
-                .take(TARGETS)
                 .collect();
+            targets.sort_by_key(last_probe);
+            targets.truncate(TARGETS);
+            round.targets = targets;
             if let Some(&first) = round.targets.first() {
                 round.witnesses = self.witnesses(me, first, roster, now);
             }
@@ -150,17 +172,24 @@ impl Contacts {
         // A suspect this node can still reach stays usable here; and a leader nobody
         // hears cannot announce itself. At most one such ping per tick, and none once the
         // peer is no longer live: no route uses it then, and the regular scan asks it.
-        let own = roster.peers.keys().find_map(|id| {
-            let s = &self.suspicion;
-            let told = s
-                .heard
-                .as_ref()
-                .is_some_and(|(.., at, ids)| within(Some(at), now, WORD) && ids.contains(id));
-            let live = self.peers.get(id).is_some_and(|c| c.recent_at(now, ttl));
-            let alone = (leader == Some(*id) && !heard_from(id)) || s.own.contains_key(id);
-            let wanted = !leads && live && due(id) && (told || alone) && self.silent(*id, now);
-            wanted.then_some((*id, alone))
-        });
+        let mut wanted: Vec<(u64, bool)> = roster
+            .peers
+            .keys()
+            .filter_map(|id| {
+                let s = &self.suspicion;
+                let told = s
+                    .heard
+                    .as_ref()
+                    .is_some_and(|(.., at, ids)| within(Some(at), now, WORD) && ids.contains(id));
+                let live = self.peers.get(id).is_some_and(|c| c.recent_at(now, ttl));
+                let alone = (led == Some(*id) && !heard_from(id)) || s.own.contains_key(id);
+                let wanted = !leads && live && due(id) && (told || alone) && self.silent(*id, now);
+                wanted.then_some((*id, alone))
+            })
+            .collect();
+        // A silent leader first: nobody else can announce it.
+        wanted.sort_by_key(|(id, alone)| (!alone, last_probe(id)));
+        let own = wanted.first().copied();
         for id in round.targets.iter().chain(own.as_ref().map(|o| &o.0)) {
             self.suspicion.probed.insert(*id, now);
         }
@@ -595,9 +624,16 @@ mod tests {
         let at = |ms| after(start, ms);
         let cut_off = || {
             let mut c = Contacts::default();
-            for ms in (0..4_000).step_by(500) {
-                c.plan(2, Some(1), &roster, at(ms));
+            for ms in (0..3_500).step_by(500) {
+                if ms < 2_000 {
+                    c.peers.insert(1, crate::mesh::Contact::Seen(at(ms)));
+                }
+                assert_eq!(c.plan(2, Some(1), &roster, at(ms)).1, None, "{ms}");
             }
+            // Heard last at 1.5 s: from 3.5 s on it is silent, and this node pings it itself.
+            let (_, own) = c.plan(2, Some(1), &roster, at(3_500));
+            assert_eq!(own, Some((1, true)));
+            // The ping fails: what detect() then records.
             c.suspicion.own.insert(1, at(4_000));
             assert_eq!(c.suspects(at(4_100)), [1]);
             c
@@ -613,6 +649,133 @@ mod tests {
         c.peers.insert(1, crate::mesh::Contact::Seen(at(4_200)));
         c.plan(2, Some(1), &roster, at(4_500));
         assert!(c.suspects(at(4_500)).is_empty());
+    }
+
+    // Each tick as the detector runs it: `seen` are the peers heard from, `ago` ms before.
+    fn tick(
+        c: &mut Contacts,
+        me: u64,
+        leader: Option<u64>,
+        roster: &Roster,
+        now: Instant,
+        seen: &[(u64, u64)],
+    ) -> Option<(u64, bool)> {
+        for &(id, ago) in seen {
+            c.peers.insert(
+                id,
+                crate::mesh::Contact::Seen(now - Duration::from_millis(ago)),
+            );
+        }
+        c.plan(me, leader, roster, now).1
+    }
+
+    #[test]
+    fn every_suspect_a_follower_is_told_of_gets_its_ping_in_turn() {
+        let roster = roster(&peer(), 8);
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        let mut pinged = BTreeSet::new();
+        for k in 0..40u64 {
+            let now = after(start, k * 500);
+            // The leader (7) speaks; six members are suspects, still live here, not heard for a while.
+            c.hear(1, (k, (1..7).collect()), now);
+            let seen: Vec<(u64, u64)> = (1..7).map(|id| (id, 2_500)).chain([(7, 0)]).collect();
+            if let Some((id, _)) = tick(&mut c, 0, Some(7), &roster, now, &seen)
+                && k >= 8
+            {
+                pinged.insert(id);
+            }
+        }
+        assert_eq!(pinged, (1..7).collect(), "some suspects are never pinged");
+    }
+
+    #[test]
+    fn a_silent_leader_is_pinged_although_an_election_began() {
+        let roster = roster(&peer(), 5);
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        for k in 0..8u64 {
+            tick(
+                &mut c,
+                2,
+                Some(1),
+                &roster,
+                after(start, k * 500),
+                &[(1, 0), (3, 0)],
+            );
+        }
+        // Its last heartbeat came 2.1 s ago; another voter has started an election already.
+        let now = after(start, 4_000);
+        c.peers.insert(
+            1,
+            crate::mesh::Contact::Seen(now - Duration::from_millis(2_100)),
+        );
+        assert_eq!(c.plan(2, None, &roster, now).1, Some((1, true)));
+    }
+
+    #[test]
+    fn suspects_are_named_once() {
+        let mut c = Contacts::default();
+        let now = Instant::now();
+        c.suspicion.own.insert(3, now);
+        c.hear(1, (1, vec![3, 4]), now);
+        assert_eq!(c.suspects(now), [3, 4]);
+    }
+
+    #[test]
+    fn a_member_that_just_joined_has_time_to_answer() {
+        let (before, after_join) = (roster(&peer(), 5), roster(&peer(), 6));
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        let mut plan = |k: u64, roster: &Roster| {
+            let now = after(start, k * 500);
+            for id in 1..5 {
+                c.answered.insert(id, now);
+            }
+            c.plan(0, Some(0), roster, now).0
+        };
+        for k in 0..12 {
+            assert_eq!(plan(k, &before), Round::default());
+        }
+        // Member 5 is in the list from 6 s on; it has not answered anybody yet.
+        for k in 12..16 {
+            assert_eq!(plan(k, &after_join), Round::default(), "probed at {k}");
+        }
+        // Two seconds later it counts as silent like anybody else.
+        assert_eq!(plan(16, &after_join).targets, [5]);
+    }
+
+    #[test]
+    fn a_leader_silent_through_a_long_election_is_still_pinged() {
+        let roster = roster(&peer(), 5);
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        for k in 0..8u64 {
+            tick(
+                &mut c,
+                2,
+                Some(1),
+                &roster,
+                after(start, k * 500),
+                &[(1, 0), (3, 0)],
+            );
+        }
+        // Heard last at 3.5 s. The election began before this node noticed, and lasts.
+        let mut pinged = vec![];
+        for k in 8..15u64 {
+            let now = after(start, k * 500);
+            if let Some(own) = tick(&mut c, 2, None, &roster, now, &[(3, 0)]) {
+                pinged.push((k, own));
+            }
+        }
+        assert_eq!(pinged, [(11, (1, true))]);
+        // A new leader: from now on it judges the old one, which is not pinged alone any more.
+        c.suspicion.own.clear();
+        for k in 15..30u64 {
+            let now = after(start, k * 500);
+            let seen = [(1, 2_500), (3, 0)];
+            assert_eq!(tick(&mut c, 2, Some(3), &roster, now, &seen), None);
+        }
     }
 
     #[tokio::test]
@@ -724,6 +887,101 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn twenty_members_read_past_a_dead_leader_within_five_seconds() {
         read_past_a_dead_hint(20, true).await;
+    }
+
+    // Until aborted: `of` gets nothing back from `dead`, holds it suspected and still live.
+    // So only suspicion can keep a route from waiting for it.
+    fn hold_suspected(of: &Node, dead: u64) -> tokio::task::JoinHandle<()> {
+        cut(of, dead, 1000, 1000);
+        let of = of.clone();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut seen = of.0.links.seen.lock().unwrap();
+                    seen.touch(dead);
+                    seen.answered.remove(&dead);
+                    seen.hear(u64::MAX, (u64::MAX, vec![dead]), Instant::now());
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn routes_try_a_live_suspect_last_and_a_query_says_it_left_one_out() {
+        use tokio::io::AsyncReadExt;
+        let (_dir, nodes) = cluster(5).await;
+        let (reader, writer, holder, dead) = (&nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+        let names = [dead.0.peer.name.as_str(), &holder.0.peer.name];
+        holder
+            .put_stray("mail", test_row("row"), &names)
+            .await
+            .unwrap();
+        holder
+            .put_stray_reader("mail", test_row("file"), &[7u8; 1000][..], &names)
+            .await
+            .unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let held = [
+            hold_suspected(writer, dead.id()),
+            hold_suspected(reader, dead.id()),
+        ];
+        sleep(Duration::from_millis(100)).await;
+        for node in [reader, writer] {
+            assert_eq!(node.suspects(), [dead.id()]);
+            assert!(node.live_members().contains(&dead.id()));
+        }
+        // A request to the suspect never returns: each of these finishes only without it.
+        let quick = Duration::from_millis(1500);
+        // The named first holder is the suspect.
+        timeout(quick, writer.put_stray("mail", test_row("new"), &names))
+            .await
+            .expect("the first copy waited for a suspect")
+            .unwrap();
+        for node in [Some(dead.id()), None] {
+            let mut file = timeout(quick, reader.open_stray_file_from("mail", "file", node))
+                .await
+                .unwrap_or_else(|_| panic!("the file read for {node:?} waited for a suspect"))
+                .unwrap();
+            let mut body = Vec::new();
+            file.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, [7; 1000]);
+        }
+        let query = |hinted: bool| {
+            let hints: Vec<&str> = if hinted { names.to_vec() } else { vec![] };
+            async move {
+                timeout(quick, reader.query_stray("mail", "", &[], "id", 10, &hints))
+                    .await
+                    .expect("the query waited for a suspect")
+                    .unwrap()
+            }
+        };
+        for hinted in [false, true] {
+            let page = query(hinted).await;
+            assert!(
+                !page.complete,
+                "a page without the suspect claims to be complete"
+            );
+            assert!(page.rows.iter().any(|r| r.id == "row"), "{:?}", page.rows);
+        }
+        for node in [reader, writer] {
+            assert!(node.live_members().contains(&dead.id()));
+        }
+        // It answers again: it is asked again, and the page is complete.
+        for job in held {
+            job.abort();
+            let _ = job.await;
+        }
+        cut(reader, dead.id(), 0, 0);
+        cut(writer, dead.id(), 0, 0);
+        timeout(Duration::from_secs(5), async {
+            while !query(false).await.complete || !query(true).await.complete {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("still incomplete after the suspect answered");
+        stop(nodes).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

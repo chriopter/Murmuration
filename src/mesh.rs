@@ -193,6 +193,11 @@ impl Link {
             std::future::pending::<()>().await;
         }
     }
+    /// Test only: `lost` for the streamed calls that do not pass through `send`.
+    #[cfg(test)]
+    pub(crate) async fn lose_request(&self) {
+        Self::wire(self.lost.clone(), 0).await;
+    }
     pub(crate) fn note_rpc_start(&self) {
         self.rpc_count.fetch_add(1, Ordering::Relaxed);
     }

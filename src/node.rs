@@ -2309,6 +2309,8 @@ impl Node {
             .map_err(|e| not_connected(e.to_string()))?;
         let mut client = link.bulk_client()?;
         link.note_rpc_start();
+        #[cfg(test)]
+        link.lose_request().await;
         let stream = client.query(link.request(packet)).await;
         let mut stream = link.answer(stream.map_err(|s| link.handle_status(s))?);
         while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
@@ -2589,6 +2591,8 @@ impl Node {
         let link = self.0.links.get(peer)?;
         let mut client = link.bulk_client()?;
         link.note_rpc_start();
+        #[cfg(test)]
+        link.lose_request().await;
         let response = client
             .read_file(link.request(packet))
             .await
@@ -2632,10 +2636,17 @@ impl Node {
         } else {
             POINT_PROBES
         };
-        let remaining = live.iter().filter(|p| !preferred.contains(p));
-        let incomplete = live.len() != roster.peers.len() || remaining.clone().count() > budget;
+        let mut remaining: Vec<u64> = live
+            .iter()
+            .copied()
+            .filter(|p| !preferred.contains(p))
+            .collect();
+        let incomplete = live.len() != roster.peers.len() || remaining.len() > budget;
+        // Which members are asked stays as it was; a suspect among them does not take an early slot.
+        remaining.truncate(budget);
+        self.prefer_unsuspected(&mut remaining);
         let probes: Vec<_> = remaining
-            .take(budget)
+            .iter()
             .chain(&suspected)
             .map(|p| self.file_from(*p, &key))
             .collect();
