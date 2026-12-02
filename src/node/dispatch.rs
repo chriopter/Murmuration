@@ -344,6 +344,18 @@ impl Planner {
     }
 }
 impl Node {
+    /// Whether this node has the newest member list it has heard of, waiting up to five seconds for it.
+    async fn newer_roster_arrives(&self) -> bool {
+        let store = &self.0.links.store;
+        let started = Instant::now();
+        while store.newer_than(store.roster().version()).is_some() {
+            if started.elapsed() >= Duration::from_secs(5) {
+                return false;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        true
+    }
     async fn finish_parity_page(
         &self,
         lane: Lane,
@@ -354,14 +366,8 @@ impl Node {
         // A receiver that named newer members judged these copies by them: an acknowledgement of a removed node
         // must not stand in for that of its successor. Deliver again once this node has the list too, and not
         // before: while the list cannot be fetched, deliveries would only repeat.
-        let store = &self.0.links.store;
-        if store.newer_than(roster.version()).is_some() {
-            let started = Instant::now();
-            while store.newer_than(store.roster().version()).is_some()
-                && started.elapsed() < Duration::from_secs(5)
-            {
-                sleep(Duration::from_millis(100)).await;
-            }
+        if self.0.links.store.newer_than(roster.version()).is_some() {
+            self.newer_roster_arrives().await;
             return Ok(true);
         }
         let mut retry_soon = false;
@@ -522,8 +528,12 @@ impl Node {
                         .into_iter()
                         .map(|slot| (slot, Err(retry_write("queued version changed"))))
                         .collect::<BTreeMap<_, _>>();
-                    for (i, res) in node.copy_to_peer(peer, &refs).await {
-                        replies.insert(records[i].0, res);
+                    // Placed by a member list that a member has named as old: the copies would only be sent
+                    // again. Wait for the newer list first, and send nothing while it does not come.
+                    if node.newer_roster_arrives().await {
+                        for (i, res) in node.copy_to_peer(peer, &refs).await {
+                            replies.insert(records[i].0, res);
+                        }
                     }
                     if replies.values().any(Result::is_err) {
                         sleep(Duration::from_millis(250)).await;
@@ -705,7 +715,12 @@ mod tests {
         )
         .await;
         let roster = source.0.links.store.roster();
-        let workers: Vec<_> = source.0.tasks.lock().unwrap().drain(2..5).collect();
+        // Maintenance and both parity lanes stop, in the order `launch` starts them.
+        let workers: Vec<_> = {
+            let mut tasks = source.0.tasks.lock().unwrap();
+            assert_eq!(tasks.len(), 7, "launch starts other tasks now");
+            tasks.drain(2..5).collect()
+        };
         for job in workers {
             job.abort();
             let _ = job.await;
@@ -796,9 +811,16 @@ mod tests {
         let mut newer = tonic::codegen::http::HeaderMap::new();
         newer.insert("roster", (roster.version() + 1).into());
         source.0.links.store.note(peers[0].id(), &newer);
+        let named = Instant::now();
         go.send(()).unwrap();
         blocker.await.unwrap().unwrap();
         let retry = finish.await.unwrap().unwrap();
+        // Refused under the writer, at once: had the completion seen the newer list before it queued its write,
+        // it would have waited five seconds for that list, and this test would show nothing.
+        assert!(
+            named.elapsed() < Duration::from_secs(4),
+            "the completion saw the newer list before it reached the writer"
+        );
         for slot in slots {
             let queued = db
                 .query_row(
