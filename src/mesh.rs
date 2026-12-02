@@ -269,6 +269,7 @@ impl Link {
                 }
             }
         });
+        self.require_current()?;
         let mut client = self.bulk_client()?;
         self.note_rpc_start();
         let progress = tokio::sync::Notify::new();
@@ -285,6 +286,7 @@ impl Link {
                 _ = tokio::time::sleep(Duration::from_secs(10)) => return Err(crate::timed_out("file upload stalled")),
             }
         };
+        self.require_current()?;
         self.note_success();
         crate::codec::from_slice(&reply.data)
     }
@@ -422,6 +424,11 @@ impl RaftNetworkV2<C> for Link {
             let mut client = Self::client(&self.control).map_err(unreachable)?;
             let (sent, sent_count) = tokio::sync::watch::channel(0u64);
             let seen = self.seen.clone();
+            // Once this node knows it is an older copy, an open stream ends: no further entry leaves it.
+            let current = self.store.clone();
+            let input = input.take_while(move |_| {
+                std::future::ready(current.as_ref().is_none_or(|s| !s.stale()))
+            });
             let packets = input.map(move |r| {
                 let word = seen.lock().unwrap().word();
                 Packet {
@@ -488,6 +495,8 @@ impl RaftNetworkV2<C> for Link {
                     #[cfg(test)]
                     Self::wire(link.lost.clone(), 1).await;
                     let packet = packet.map_err(|s| unreachable(link.handle_status(s)))?;
+                    // Nor is an acknowledgement counted any more.
+                    link.require_current().map_err(unreachable)?;
                     link.note_success();
                     let result = if packet.method == "progress" {
                         None

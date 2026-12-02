@@ -1579,7 +1579,15 @@ impl Store {
         if marks.is_empty() {
             return Ok(());
         }
-        crate::marks::Marks::save(&self.meta.lock().unwrap(), &marks)
+        let saved = crate::marks::Marks::save(&self.meta.lock().unwrap(), &marks);
+        if saved.is_err() {
+            // Not forgotten: tried again with the next save.
+            self.marks
+                .lock()
+                .unwrap()
+                .unsave(marks.into_iter().map(|(peer, _)| peer));
+        }
+        saved
     }
     pub(crate) fn stamp(&self, peer: u64, headers: &mut HeaderMap) {
         self.marks.lock().unwrap().stamp(peer, headers);

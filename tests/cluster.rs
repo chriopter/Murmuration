@@ -2911,6 +2911,33 @@ async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_from_an_older_copy_is_not_taken_in_again() {
+    let mut c = Cluster::start(4).await;
+    let dir = c.cfg[3].node.data_dir.clone();
+    let copy = c.dir.join("copy");
+    c.nodes[3].stop().await.unwrap();
+    copy_dir(&dir, &copy);
+    c.nodes[3] = Node::start(c.cfg[3].clone()).await.unwrap();
+    // Long enough for every member to hear its new mark.
+    sleep(Duration::from_secs(6)).await;
+    c.nodes.remove(3).stop().await.unwrap();
+    c.nodes[0].remove("peer-3").await.unwrap();
+    copy_dir(&copy, &dir);
+    let token = c.nodes[0].invite().await.unwrap();
+    let error = Node::join(c.cfg[3].clone(), &token).await.err();
+    let error = error.expect("an older copy of a removed node joined");
+    assert!(error.to_string().contains("older copy"), "{error}");
+    sleep(Duration::from_secs(1)).await;
+    for n in &c.nodes {
+        assert!(
+            !n.members().iter().any(|m| m.name == "peer-3"),
+            "the mesh took the older copy in again before it was refused"
+        );
+    }
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_taken_while_the_node_ran_is_found_out_too() {
     let c = Cluster::start(3).await;
     let dir = c.cfg[1].node.data_dir.clone();

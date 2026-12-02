@@ -71,7 +71,9 @@ impl Marks {
         }
         let mut bytes = [0; 8];
         aws_lc_rs::rand::fill(&mut bytes).map_err(err)?;
-        Ok((u64::from_ne_bytes(bytes), 1))
+        // The counter goes on across runs, so that marks of one node can be ordered even though runs are random.
+        let seq = self.history.values().max().map_or(1, |s| s + 1);
+        Ok((u64::from_ne_bytes(bytes), seq))
     }
     // A power cut must not take back what others were told: unlike the log, this waits for the disk.
     pub fn write(db: &Connection, (run, seq): Mark) -> Result<()> {
@@ -87,6 +89,9 @@ impl Marks {
     pub fn written(&mut self, mark: Mark) {
         self.history.insert(mark.0, mark.1);
         self.current = Some(mark);
+    }
+    pub fn unsave(&mut self, peers: impl Iterator<Item = u64>) {
+        self.unsaved.extend(peers);
     }
     pub fn unsaved(&mut self) -> Vec<(u64, Mark)> {
         let peers = std::mem::take(&mut self.unsaved);
@@ -130,7 +135,8 @@ impl Marks {
         }
         if let Some(Some((run, seq))) = decode(headers, "mark") {
             let known = self.peers.entry(peer).or_insert((run, 0));
-            if known.0 != run || known.1 < seq {
+            // A late message of an earlier run must not take back what a later one said.
+            if known.1 < seq {
                 *known = (run, seq);
                 self.unsaved.insert(peer);
             }
@@ -161,6 +167,33 @@ mod tests {
         let mark = marks.next().unwrap();
         Marks::write(db, mark).unwrap();
         marks.written(mark);
+    }
+
+    #[test]
+    fn a_late_message_of_an_earlier_run_takes_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let (_, mut witness) = open(&dir.path().join("w"));
+        witness.written((7, 1));
+        let (db, mut a) = open(&path);
+        for _ in 0..5 {
+            count_up(&db, &mut a);
+        }
+        exchange(&mut a, &mut witness);
+        let earlier = a.current.unwrap();
+        // The earlier run's message, still on its way.
+        let mut late = HeaderMap::new();
+        a.stamp(2, &mut late);
+        let (db, mut a) = open(&path);
+        count_up(&db, &mut a);
+        exchange(&mut a, &mut witness);
+        let later = a.current.unwrap();
+        assert_ne!(later.0, earlier.0);
+        witness.note(1, &late);
+        assert_eq!(
+            witness.peers[&1], later,
+            "the witness went back to the earlier run"
+        );
     }
 
     #[test]

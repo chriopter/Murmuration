@@ -315,6 +315,23 @@ impl Node {
                 if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
                     return Err(err("invite belongs to an unknown leader"));
                 }
+                // Joining with what is left of an earlier run: before the mesh takes it in again, the members say
+                // whether it is the last state of this node. The inviter is one of them.
+                if !saved.peers.is_empty() {
+                    let refreshed = refresh_roster(&cfg, &peer, &identity, &store).await;
+                    if store.stale() {
+                        return Err(err(OLD_COPY));
+                    }
+                    match refreshed {
+                        Err(e) if e.to_string() != REMOVED => return Err(e),
+                        Ok(contacted) if contacted.is_empty() => {
+                            return Err(not_connected(
+                                "no member answered to check this data dir; try again",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 let link = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?;
                 // A node without a roster has no log and no vote either: it must not resume an old identity.
                 let request = (peer.clone(), identity.sign(&peer)?, saved.peers.is_empty());
@@ -341,13 +358,6 @@ impl Node {
             tokio::task::spawn_blocking(move || seeded.seed(roster, through))
                 .await
                 .map_err(err)??;
-            // Joining with what is left of an earlier run: the members know whether it is the last one.
-            if !saved.peers.is_empty() {
-                let _ = refresh_roster(&cfg, &peer, &identity, &store).await;
-                if store.stale() {
-                    return Err(err(OLD_COPY));
-                }
-            }
         }
         let run = store.clone();
         tokio::task::spawn_blocking(move || run.mark())
@@ -1150,19 +1160,23 @@ impl Node {
                 return;
             }
             let count_up = marked.elapsed() >= MARK_INTERVAL;
-            if count_up {
-                marked = Instant::now();
-            }
             let store = self.0.links.store.clone();
+            // Each on its own: a failed mark of this run does not keep the others' marks unsaved, and is tried
+            // again at the next tick, not only after the next interval.
             let saved = tokio::task::spawn_blocking(move || {
-                if count_up {
-                    store.mark()?;
-                }
-                store.save_peer_marks()
+                let own = if count_up { store.mark() } else { Ok(()) };
+                (own, store.save_peer_marks())
             })
             .await;
-            if let Ok(Err(e)) = saved {
-                tracing::warn!(%e, "run not marked");
+            if let Ok((own, peers)) = saved {
+                match own {
+                    Ok(()) if count_up => marked = Instant::now(),
+                    Ok(()) => {}
+                    Err(e) => tracing::warn!(%e, "run not marked"),
+                }
+                if let Err(e) = peers {
+                    tracing::warn!(%e, "marks of other members not saved");
+                }
             }
             self.refresh_members(&mut behind).await;
             // Or the log told it, if it still reached this node.
@@ -3068,6 +3082,11 @@ impl Node {
     /// Stop without requesting a leadership transfer.
     pub async fn stop(&self) -> Result<()> {
         self.0.stop.send_replace(true);
+        // What this node heard of the others' runs, also from the last moments.
+        let store = self.0.links.store.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || store.save_peer_marks()).await {
+            tracing::warn!(%e, "marks of other members not saved");
+        }
         let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
         for t in tasks {
             t.abort();
@@ -4466,6 +4485,122 @@ async fn a_join_whose_answer_was_lost_is_answered_again_with_its_spent_invite() 
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_not_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.cluster.voters = 1;
+    cfg.node.data_dir = dir.path().join("leader");
+    let leader = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    leader
+        .execute_synced("CREATE TABLE account(id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    leader
+        .execute_synced("INSERT INTO account VALUES(7)", &[])
+        .await
+        .unwrap();
+    // The new member can only catch up from a snapshot.
+    let raft = &leader.0.raft;
+    raft.trigger().snapshot().await.unwrap();
+    let id = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = raft.metrics().borrow_watched().snapshot {
+                break id;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    raft.trigger().purge_log(id.index).await.unwrap();
+    let mut joiner = cfg.clone();
+    joiner.node.id = "joiner".into();
+    joiner.node.data_dir = dir.path().join("joiner");
+    let token = leader.invite().await.unwrap();
+    // Its snapshot arrives in full, then waits before it is installed.
+    rpc::HOLD_SNAPSHOTS_FROM
+        .lock()
+        .unwrap()
+        .insert(leader.id(), false);
+    let joiner = Node::join(joiner, &token).await.unwrap();
+    for task in joiner.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    timeout(Duration::from_secs(20), async {
+        while rpc::HOLD_SNAPSHOTS_FROM.lock().unwrap().get(&leader.id()) != Some(&true) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no snapshot was sent");
+    // Meanwhile it learns that it is an older copy of itself.
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("seen", "abc-99".parse().unwrap());
+    joiner.0.links.store.note(leader.id(), &later);
+    assert!(joiner.0.links.store.stale());
+    rpc::HOLD_SNAPSHOTS_FROM
+        .lock()
+        .unwrap()
+        .remove(&leader.id());
+    sleep(Duration::from_secs(5)).await;
+    let rows = joiner
+        .connection()
+        .unwrap()
+        .query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0));
+    assert!(
+        rows.is_err(),
+        "an older copy installed a snapshot: {rows:?}"
+    );
+    assert_eq!(joiner.0.raft.metrics().borrow_watched().snapshot, None);
+    joiner.stop().await.unwrap();
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_copy_acknowledges_nothing_on_a_stream_that_is_already_open() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (gone, old) = (&followers[0], &followers[1]);
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    // It must not wait for its maintenance to stop it: keep that from ever running.
+    for task in old.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    gone.stop().await.unwrap();
+    // The leader's stream to it is open and carries the write above.
+    leader
+        .execute_synced("INSERT INTO t VALUES(1)", &[])
+        .await
+        .unwrap();
+    let mut later = tonic::codegen::http::HeaderMap::new();
+    later.insert("seen", "abc-99".parse().unwrap());
+    old.0.links.store.note(leader.id(), &later);
+    assert!(old.0.links.store.stale());
+    let write = timeout(
+        Duration::from_secs(15),
+        leader.execute_synced("INSERT INTO t VALUES(2)", &[]),
+    )
+    .await
+    .expect("write hangs");
+    assert!(
+        write.is_err(),
+        "confirmed with the acknowledgement of a node that knows it is an older copy"
+    );
+    old.stop().await.unwrap();
+    leader.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

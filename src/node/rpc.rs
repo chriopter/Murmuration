@@ -63,7 +63,24 @@ fn certified_key(
     )
     .map_err(|e| Status::unauthenticated(e.to_string()))
 }
+/// Snapshots from these senders wait at the receiver until they are taken out again; `true` once one waits.
+#[cfg(test)]
+pub(super) static HOLD_SNAPSHOTS_FROM: std::sync::Mutex<BTreeMap<u64, bool>> =
+    std::sync::Mutex::new(BTreeMap::new());
 impl Node {
+    // Checked again before a long request takes effect and before it is answered.
+    fn still_member(&self, sender: u64) -> std::result::Result<(), Status> {
+        if *self.0.stop.borrow() {
+            return Err(Status::unavailable("node stopped"));
+        }
+        if self.0.links.store.stale() {
+            return Err(Status::unavailable(super::OLD_COPY));
+        }
+        if !self.0.links.store.roster().peers.contains_key(&sender) {
+            return Err(Status::permission_denied("inactive member"));
+        }
+        Ok(())
+    }
     fn require_member<T>(&self, req: &Request<T>) -> std::result::Result<u64, Status> {
         let key = peer_key(req)?;
         let roster = self.0.links.store.roster();
@@ -107,6 +124,11 @@ impl Mesh for Node {
                     if *node.0.stop.borrow() {
                         return Err(Status::unavailable("node stopped"));
                     }
+                    // An open stream as well: from the moment this node knows it is an older copy, it takes no
+                    // entry and acknowledges none.
+                    if node.0.links.store.stale() {
+                        return Err(Status::unavailable(super::OLD_COPY));
+                    }
                     if !node.0.links.store.roster().peers.contains_key(&sender) {
                         return Err(Status::permission_denied("inactive member"));
                     }
@@ -148,6 +170,9 @@ impl Mesh for Node {
                         .await
                         .map_err(failed)?
                         .map_err(Into::into);
+                    if node.0.links.store.stale() {
+                        return Err(Status::unavailable(super::OLD_COPY));
+                    }
                     let refused =
                         matches!(ack, Err(openraft::raft::StreamAppendError::HigherVote(_)));
                     if let Some(word) = word
@@ -175,7 +200,7 @@ impl Mesh for Node {
     ) -> std::result::Result<Response<Packet>, Status> {
         let (sender, member) = match self.require_member(&req) {
             Ok(sender) => (sender, true),
-            Err(_) if self.removed_member(&peer_key(&req)?) => {
+            Err(_) if self.removed_member(&peer_key(&req)?) && !self.0.links.store.stale() => {
                 (crate::auth::node_id(&peer_key(&req)?), false)
             }
             Err(e) => return Err(e),
@@ -235,6 +260,20 @@ impl Mesh for Node {
             // before passing a supposedly complete image to the Raft worker.
             file.sync_all().await.map_err(failed)?;
             drop(file);
+            #[cfg(test)]
+            loop {
+                let held = HOLD_SNAPSHOTS_FROM
+                    .lock()
+                    .unwrap()
+                    .get_mut(&sender)
+                    .map(|h| *h = true);
+                if held.is_none() {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            // The transfer took its time: what held when it began need not hold now.
+            self.still_member(sender)?;
             let snapshot = SnapshotImage::received(prefix, path);
             let resp = self
                 .0
@@ -242,6 +281,7 @@ impl Mesh for Node {
                 .install_full_snapshot(v, Snapshot { meta, snapshot })
                 .await
                 .map_err(failed)?;
+            self.still_member(sender)?;
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&resp).map_err(failed)?,
@@ -347,6 +387,9 @@ impl Mesh for Node {
     }
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
         let key = peer_key(&req)?;
+        if self.0.links.store.stale() {
+            return Err(Status::unavailable(super::OLD_COPY));
+        }
         let (headers, _, p) = req.into_parts();
         if p.method == "join" {
             let (peer, signature, fresh): (crate::Peer, Vec<u8>, bool) =
@@ -391,6 +434,10 @@ impl Mesh for Node {
             let data = if p.method == "membership" {
                 let state = if member {
                     self.0.links.store.note(id, headers.as_ref());
+                    // What it just said may be what makes this node an older copy: then it answers nothing more.
+                    if store.stale() {
+                        return Err(Status::unavailable(super::OLD_COPY));
+                    }
                     self.note_inbound_peer(id);
                     Some(
                         store
