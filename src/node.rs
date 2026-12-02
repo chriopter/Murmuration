@@ -2921,7 +2921,8 @@ impl Node {
                     {
                         return Err(not_connected("home is catching up to a committed write"));
                     }
-                    self.0.links.get(id)?.call("write", &statements).await
+                    // Once it may have left, a failure is TimedOut: a write must not run twice.
+                    self.0.links.get(id)?.call_once("write", &statements).await
                 }
                 None => Err(retry_write("leader election in progress")),
             };
@@ -5655,6 +5656,92 @@ async fn two_voters_leaving_at_once_do_not_both_go() {
         if !*n.0.stop.borrow() {
             n.stop().await.unwrap();
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_write_whose_leader_broke_off_after_taking_it_has_an_unknown_outcome() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (asking, other) = (&followers[0], &followers[1]);
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    asking.read_barrier().await.unwrap();
+    rpc::HOLD_WRITE_ANSWERS.lock().unwrap().insert(leader.id());
+    let write = asking.execute_synced("INSERT INTO t VALUES(1)", &[]);
+    tokio::pin!(write);
+    // The leader has taken it; then it is gone before it answers.
+    let taken = timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                done = &mut write => panic!("answered while held: {done:?}"),
+                _ = sleep(Duration::from_millis(20)) => {}
+            }
+            if rpc::HELD_WRITE.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+        }
+    })
+    .await;
+    taken.expect("the leader never took the write");
+    rpc::HOLD_WRITE_ANSWERS.lock().unwrap().remove(&leader.id());
+    let error = timeout(Duration::from_secs(5), write)
+        .await
+        .expect("write hangs")
+        .expect_err("confirmed without an answer");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a write that may have run is said to be safe to send again: {error}"
+    );
+    // And it did run: sending it again would have run it twice.
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if other.read_barrier().await.is_ok() {
+                let rows: i64 = other
+                    .connection()
+                    .unwrap()
+                    .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                    .unwrap();
+                if rows == 1 {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the write was not committed after all");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_write_that_never_left_may_be_sent_again() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let asking = &followers[0];
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    asking.read_barrier().await.unwrap();
+    leader.stop().await.unwrap();
+    // A new connection to where the leader was: refused before anything is sent.
+    asking.0.links.reset_channel(leader.id());
+    assert_eq!(asking.leader(), Some(leader.id()));
+    let error = asking
+        .execute_synced("INSERT INTO t VALUES(1)", &[])
+        .await
+        .expect_err("written without a leader");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::NotConnected,
+        "a write that never left is said to have an unknown outcome: {error}"
+    );
+    for n in followers.iter() {
+        n.stop().await.unwrap();
     }
 }
 

@@ -63,6 +63,13 @@ fn certified_key(
     )
     .map_err(|e| Status::unauthenticated(e.to_string()))
 }
+/// Leaders that take a forwarded write but never answer it; HELD_WRITE once one is held.
+#[cfg(test)]
+pub(super) static HOLD_WRITE_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
+    std::sync::Mutex::new(BTreeSet::new());
+#[cfg(test)]
+pub(super) static HELD_WRITE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Snapshots from these senders wait at the receiver until they are taken out again; `true` once one waits.
 #[cfg(test)]
 pub(super) static HOLD_SNAPSHOTS_FROM: std::sync::Mutex<BTreeMap<u64, bool>> =
@@ -627,7 +634,19 @@ impl Node {
             "invite" => reply!(self.issue_invite().await?),
             "first_copy" => reply!(self.first_copy(arg!()).await?),
             "handoff" => reply!(self.handoff_copy(arg!()).await?),
-            "write" => reply!(self.write_sql(arg!()).await?),
+            "write" => {
+                let written = self.write_sql(arg!()).await?;
+                // Taken; held while the test holds it, then the connection breaks before the answer leaves.
+                #[cfg(test)]
+                if HOLD_WRITE_ANSWERS.lock().unwrap().contains(&self.id()) {
+                    HELD_WRITE.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while HOLD_WRITE_ANSWERS.lock().unwrap().contains(&self.id()) {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("the test breaks the connection here");
+                }
+                reply!(written)
+            }
             "copy_status" => {
                 let (id, deleted): (String, Option<i64>) = arg!();
                 reply!(

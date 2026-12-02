@@ -147,6 +147,29 @@ pub(crate) struct Link {
     rpc_count: Arc<AtomicU64>,
     pub(crate) store: Option<crate::synchronized::Store>,
 }
+/// A connection that failed while it was set up: no request went out on it.
+#[derive(Debug)]
+struct NotSent(String);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotSent {}
+fn never_sent(status: &tonic::Status) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = cause {
+        if e.is::<NotSent>()
+            || e.downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .is_some_and(|inner| inner.is::<NotSent>())
+        {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
+}
 impl Link {
     pub fn new(p: &crate::Peer, identity: &crate::auth::Identity) -> Result<Self> {
         let addr = p.addr;
@@ -161,7 +184,10 @@ impl Link {
                     Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(io))
                 })
                 .await
-                .map_err(crate::timed_out)?
+                .map_err(crate::timed_out)
+                .flatten()
+                // Nothing went out on a connection that was never set up.
+                .map_err(|e| std::io::Error::new(e.kind(), NotSent(e.to_string())))
             }
         });
         let endpoint = Endpoint::from_shared(format!("http://{addr}"))
@@ -303,6 +329,31 @@ impl Link {
     ) -> Result<R> {
         let reply = self.send(m, v).await?;
         let reply = reply.map_err(|s| self.handle_status(s))?;
+        self.note_success();
+        crate::codec::from_slice(&reply.data)
+    }
+    /// For a request that must not run twice. A failure is `NotConnected` (safe to send again) only when the request
+    /// provably did not leave: no connection could be set up, or the peer itself answered so. Any other failure may
+    /// come after the peer took it, and is `TimedOut`: the outcome is unknown.
+    pub async fn call_once<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<R> {
+        let reply = self.send(m, v).await?;
+        let reply = reply.map_err(|status| {
+            // Every answer of a Murmur server, refusals included, names its member list.
+            let answered = status.metadata().contains_key("roster");
+            let unsent = never_sent(&status);
+            let error = self.handle_status(status);
+            if answered || unsent || error.kind() == std::io::ErrorKind::TimedOut {
+                error
+            } else {
+                crate::timed_out(format!(
+                    "{error}; the request may have reached the peer: its outcome is unknown"
+                ))
+            }
+        })?;
         self.note_success();
         crate::codec::from_slice(&reply.data)
     }
