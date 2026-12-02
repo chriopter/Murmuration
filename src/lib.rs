@@ -65,6 +65,7 @@ pub(crate) fn io_to_status(e: std::io::Error) -> tonic::Status {
         std::io::ErrorKind::ResourceBusy => tonic::Status::resource_exhausted(e.to_string()),
         std::io::ErrorKind::NotFound => tonic::Status::not_found(e.to_string()),
         std::io::ErrorKind::TimedOut => tonic::Status::deadline_exceeded(e.to_string()),
+        std::io::ErrorKind::PermissionDenied => tonic::Status::permission_denied(e.to_string()),
         std::io::ErrorKind::NotConnected
         | std::io::ErrorKind::ConnectionRefused
         | std::io::ErrorKind::ConnectionReset

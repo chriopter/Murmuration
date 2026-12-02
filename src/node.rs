@@ -250,13 +250,13 @@ impl Node {
         let saved = store.roster();
         match mode {
             Launch::Start if saved.peers.is_empty() => {
-                return Err(err(format!(
+                return Err(refused(format!(
                     "no mesh in {}: join one with an invite token, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
                     cfg.node.data_dir.display()
                 )));
             }
             Launch::Found if !saved.peers.is_empty() => {
-                return Err(err("data dir already belongs to a mesh; use start"));
+                return Err(refused("data dir already belongs to a mesh; use start"));
             }
             _ => {}
         }
@@ -1576,31 +1576,45 @@ impl Node {
         if let Err(e) = fenced {
             tracing::error!(%e, "cannot fence writes");
         }
-        // Handed over before it was removed.
+        // Handed over before it was removed: by a leave of its owner (no fault, it goes as asked), or not.
         if self.0.handoff_complete.initialized() {
-            let _ = self.0.fault.set(REMOVED.into());
+            if self.staying() {
+                let _ = self.0.fault.set(REMOVED.into());
+            }
             return;
         }
         let node = self.clone();
         let job = tokio::spawn(async move {
             let mut pause = Duration::from_secs(1);
-            while let Err(e) = node.hand_over_removed().await {
-                if e.to_string().contains(TOO_LATE) {
-                    tracing::error!(%e, "the members take nothing from this node any more");
-                    // Nothing more can leave: its owner may stop it, and learns why the rest stayed.
-                    let _ = node.0.fault.set(format!("{REMOVED}; {e}"));
-                    return;
+            let refused = loop {
+                match node.hand_over_removed().await {
+                    Ok(refused) => break refused,
+                    Err(e) if e.to_string().contains(TOO_LATE) => {
+                        tracing::error!(%e, "the members take nothing from this node any more");
+                        // Nothing more can leave: its owner may stop it, and learns why the rest stayed.
+                        let _ = node.0.fault.set(format!("{REMOVED}; {e}"));
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "handing over is pending");
+                        sleep(pause).await;
+                        pause = (pause * 2).min(Duration::from_secs(60));
+                    }
                 }
-                tracing::warn!(%e, "handing over is pending");
-                sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_secs(60));
-            }
-            // Only now may its owner stop it for good: nothing is left here that the others lack.
-            let _ = node.0.fault.set(REMOVED.into());
+            };
+            // Only now may its owner stop it for good: nothing is left here that the others lack, but for rows no
+            // member can take, which the fault names as start would.
+            let _ = node.0.fault.set(match refused {
+                0 => REMOVED.into(),
+                n => format!(
+                    "{REMOVED}; {n} rows contradict a row with the same id at the members and were given up"
+                ),
+            });
         });
         self.0.tasks.lock().unwrap().push(job);
     }
-    async fn hand_over_removed(&self) -> Result<()> {
+    // The number of rows no member could take, once everything else is handed over.
+    async fn hand_over_removed(&self) -> Result<u64> {
         self.index_standalone_rows().await?;
         let (mut slot, mut failed) = self.with_target(|t| t.handover()).await?;
         let mut retried = None;
@@ -1615,7 +1629,7 @@ impl Node {
                 } else {
                     tracing::info!("handed over everything held here");
                 }
-                return Ok(());
+                return Ok(failed);
             };
             let last = *last;
             let (rows, files): (Vec<_>, Vec<_>) = page
@@ -3564,21 +3578,28 @@ async fn refresh_roster(
     .await;
     let mut newest = None;
     let mut contacted = BTreeSet::new();
-    let (mut denied, mut listed) = (false, false);
+    // The newest member list that says "removed", and the newest one that lists this node with its key.
+    let (mut denied, mut listed) = (None, None);
     for (id, reply) in replies.into_iter().flatten() {
         contacted.insert(id);
         let Some((roster, index)) = reply else {
-            denied = true;
+            // A refusal names its member list too.
+            denied = denied.max(Some(store.version_of(id)));
             continue;
         };
-        listed |= roster.peers.get(&me.id).is_some_and(|p| p.key == me.key);
+        if roster.peers.get(&me.id).is_some_and(|p| p.key == me.key) {
+            listed = listed.max(Some(roster.version()));
+        }
         if newest.as_ref().is_none_or(|(_, i)| index > *i) {
             newest = Some((roster, index));
         }
     }
-    // A member that has not yet applied a later admission still says "removed". Only when nobody that answered
-    // lists this node is that the word; otherwise the leader decides, as every start must ask it.
-    if denied && !listed {
+    // A member that has not yet applied a later admission still says "removed", and one that has not yet applied
+    // the removal still lists this node: the later of the two lists is the word. Otherwise the leader decides, as
+    // every start must ask it.
+    if let Some(denied) = denied
+        && listed.is_none_or(|listed| denied > listed)
+    {
         return Err(refused(REMOVED));
     }
     if let Some((roster, index)) = newest {
@@ -3770,7 +3791,7 @@ impl Node {
             return self.0.links.store.admission_async().await;
         }
         if !roster.valid_invite(&secret, crate::auth::now()) {
-            return Err(err("invalid invite"));
+            return Err(refused("invalid invite"));
         }
         if let Some(old) = roster
             .peers
@@ -3799,7 +3820,8 @@ impl Node {
             })
             .await?
         {
-            return Err(err("invalid invite or existing member"));
+            // Spent by another join meanwhile, or the name or address taken: the same join cannot succeed.
+            return Err(refused("invalid invite or existing member"));
         }
         let (members, live, removals) = self.other_members();
         self.with_target(move |t| t.note_members(&members, &live, &removals))
@@ -5588,6 +5610,8 @@ async fn a_join_that_meets_no_majority_is_not_refused_for_good() {
             "{error}"
         );
         kinds.insert(format!("{:?}", error.kind()));
+        // A new connection each time, but not thousands of them.
+        sleep(Duration::from_millis(100)).await;
     }
     assert!(
         kinds.contains("WouldBlock"),
@@ -5649,6 +5673,58 @@ async fn a_member_behind_on_a_readmission_does_not_keep_the_node_from_starting()
     started.stop().await.unwrap();
     behind.stop().await.unwrap();
     leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_behind_on_a_removal_does_not_let_the_removed_node_start() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["fast", "slow"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (behind, z) = (&followers[0], &followers[1]);
+    // A row only it holds: start must say that it was not handed over.
+    z.put_stray("mail", test_row("only"), &["slow"]).await.unwrap();
+    let mut cfg = z.0.cfg.clone();
+    cfg.node.listen = z.0.peer.addr;
+    let listed = (*leader.0.links.store.roster()).clone();
+    z.stop().await.unwrap();
+    leader.remove(&cfg.node.id).await.unwrap();
+    // One member has not applied the removal yet, and still lists the node.
+    for task in behind.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    behind.0.links.store.seed(listed, None).unwrap();
+    let started = Instant::now();
+    let error = Node::start(cfg)
+        .await
+        .map(|_| ())
+        .expect_err("a removed node started");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "a member that has not applied the removal outweighed the ones that have: {error}"
+    );
+    assert!(error.to_string().starts_with(REMOVED), "{error}");
+    // Refused before it started on the old list, with what start owes the operator.
+    assert!(
+        error.to_string().contains("1 rows in this data dir were not handed over"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    behind.stop().await.unwrap();
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("empty");
+    let error = Node::start(cfg.clone()).await.map(|_| ()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    let founded = Node::found(cfg.clone()).await.unwrap();
+    founded.stop().await.unwrap();
+    let error = Node::found(cfg).await.map(|_| ()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
