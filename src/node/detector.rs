@@ -125,7 +125,8 @@ impl Contacts {
         // Kept through the election, until the next leader can say it or the peer is back.
         s.own
             .retain(|id, at| within(Some(at), now, WORD) && !heard_from(id));
-        s.probed.retain(|_, at| within(Some(at), now, RENEW));
+        // Every member's last probe is kept while it is a member: the order of turns must not forget anyone.
+        s.probed.retain(|id, _| roster.peers.contains_key(id));
         let leads = s.leading.is_some();
         let kept: BTreeMap<_, _> = s
             .verdicts
@@ -687,6 +688,48 @@ mod tests {
             }
         }
         assert_eq!(pinged, (1..7).collect(), "some suspects are never pinged");
+    }
+
+    #[test]
+    fn twenty_suspects_of_a_follower_all_get_their_turn() {
+        let roster = roster(&peer(), 22);
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        let mut pinged = BTreeSet::new();
+        for k in 0..120u64 {
+            let now = after(start, k * 500);
+            // More suspects than a follower pings in the six seconds a probe used to be remembered.
+            c.hear(1, (k, (1..21).collect()), now);
+            let seen: Vec<(u64, u64)> = (1..21).map(|id| (id, 2_500)).chain([(21, 0)]).collect();
+            if let Some((id, _)) = tick(&mut c, 0, Some(21), &roster, now, &seen) {
+                pinged.insert(id);
+            }
+        }
+        assert_eq!(pinged, (1..21).collect(), "some suspects are never pinged");
+    }
+
+    #[test]
+    fn every_silent_member_gets_its_turn_with_the_leader() {
+        // 119 silent members, more than the leader probes in six seconds; none is convicted.
+        let roster = roster(&peer(), 130);
+        let start = Instant::now() + Duration::from_secs(100);
+        let mut c = Contacts::default();
+        let mut probed = BTreeSet::new();
+        for k in 0..120u64 {
+            let now = after(start, k * 500);
+            for id in 1..11 {
+                c.answered.insert(id, now);
+            }
+            let (round, own) = c.plan(0, Some(0), &roster, now);
+            assert_eq!(own, None);
+            assert!(round.targets.len() <= TARGETS);
+            probed.extend(round.targets);
+        }
+        assert_eq!(
+            probed,
+            (11..130).collect(),
+            "some silent members are never probed"
+        );
     }
 
     #[test]
