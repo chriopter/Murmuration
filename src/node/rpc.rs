@@ -214,6 +214,7 @@ impl Mesh for Node {
             return Err(Status::permission_denied("unknown member"));
         }
         if !member {
+            self.require_serving()?;
             self.require_may_return(sender).await?;
         }
         if header.method == "handoff" {
@@ -467,6 +468,7 @@ impl Mesh for Node {
         }
         let roster = self.0.links.store.roster();
         if p.method == "salvage" && self.removed_member(&key) {
+            self.require_serving()?;
             self.require_may_return(crate::auth::node_id(&key)).await?;
             let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
             let taken = self.salvage(records).await.map_err(io_to_status)?;
@@ -516,6 +518,16 @@ impl Node {
         let roster = self.0.links.store.roster();
         roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
     }
+    // What `require_member` checks of this node, for a sender that is no member.
+    fn require_serving(&self) -> std::result::Result<(), Status> {
+        if *self.0.stop.borrow() {
+            return Err(Status::unavailable("node stopped"));
+        }
+        if self.0.links.store.stale() {
+            return Err(Status::unavailable(super::OLD_COPY));
+        }
+        Ok(())
+    }
     async fn require_may_return(&self, id: u64) -> std::result::Result<(), Status> {
         if crate::stray::may_return(&self.0.links.store.roster().removals(), id) {
             Ok(())
@@ -523,20 +535,32 @@ impl Node {
             Err(failed(super::TOO_LATE))
         }
     }
-    async fn salvage(&self, records: Vec<Record>) -> Result<Vec<std::result::Result<(), String>>> {
+    async fn salvage(&self, records: Vec<Record>) -> Result<Vec<Salvaged>> {
         if records.len() > PARITY_PAGE {
             return Err(err("too many records to take over"));
         }
-        let taken = join_all(records.into_iter().map(|r| self.handoff_copy(r))).await;
-        let mut replies = Vec::with_capacity(taken.len());
-        for result in taken {
-            match result {
-                // This node cannot take rows now; another one may.
-                Err(e) if is_transport_error(&e) => return Err(e),
-                other => replies.push(other.map_err(|e| e.to_string())),
-            }
+        // Checked again here, after a file has arrived: a node that stopped or knows it is an older copy takes
+        // nothing in.
+        if *self.0.stop.borrow() {
+            return Err(not_connected("node stopped"));
         }
-        Ok(replies)
+        if self.0.links.store.stale() {
+            return Err(not_connected(super::OLD_COPY));
+        }
+        let taken = join_all(records.into_iter().map(|r| async move {
+            let live = r.deleted.is_none();
+            match self.first_copy(r).await {
+                Ok(()) => Salvaged::Taken,
+                // Deleted here: the delete stands, and it reaches the holders from here.
+                Err(e) if live && e.to_string() == "row ID already deleted" => Salvaged::Taken,
+                Err(e) if crate::stray::is_conflict(&e) => Salvaged::Refused(e.to_string()),
+                // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved
+                // here, and another member may take it.
+                Err(e) => Salvaged::Elsewhere(e.to_string()),
+            }
+        }))
+        .await;
+        Ok(taken)
     }
     pub(super) async fn confirm_member(&self, id: u64) -> Result<bool> {
         self.0

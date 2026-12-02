@@ -84,6 +84,21 @@ pub(crate) fn write_time() -> i64 {
     LAST.fetch_max(now, Relaxed);
     LAST.fetch_add(1, Relaxed)
 }
+/// A copy that contradicts the row here (the same id with other contents or keys): no holder can take it.
+pub(crate) fn conflict(e: &'static str) -> std::io::Error {
+    std::io::Error::other(Conflict(e))
+}
+pub(crate) fn is_conflict(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Conflict>())
+}
+#[derive(Debug)]
+struct Conflict(&'static str);
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Conflict {}
 pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1222,7 +1237,7 @@ impl Target {
                     || has_blob
                     || !relation.matches(tx, key, &r.row.value)?
                 {
-                    return Err(err("immutable row ID conflict"));
+                    return Err(conflict("immutable row ID conflict"));
                 }
                 if self.single_member {
                     return Ok(CopyAck::Stored);
@@ -1257,10 +1272,10 @@ impl Target {
         let inserted = old.is_none() && r.deleted.is_none();
         let slot = if let Some((slot, addr, value, blob, deleted, digest, has_nodes)) = old {
             if self.aliases(slot)? != r.aliases {
-                return Err(err("row ID belongs to other keys"));
+                return Err(conflict("row ID belongs to other keys"));
             }
             if addr != r.addr || has_nodes != r.has_nodes {
-                return Err(err("row ID belongs to another address"));
+                return Err(conflict("row ID belongs to another address"));
             }
             if let Some(at) = r.deleted {
                 if deleted.is_none()
@@ -1283,7 +1298,7 @@ impl Target {
                 } || blob != has_blob
                     || (blob && digest != r.digest))
             {
-                return Err(err("immutable row ID conflict"));
+                return Err(conflict("immutable row ID conflict"));
             }
             slot
         } else {

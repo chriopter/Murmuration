@@ -1529,9 +1529,17 @@ impl Node {
         }
         let node = self.clone();
         let job = tokio::spawn(async move {
+            let mut pause = Duration::from_secs(1);
             while let Err(e) = node.hand_over_removed().await {
+                if e.to_string().contains(TOO_LATE) {
+                    tracing::error!(%e, "the members take nothing from this node any more");
+                    // Nothing more can leave: its owner may stop it, and learns why the rest stayed.
+                    let _ = node.0.fault.set(format!("{REMOVED}; {e}"));
+                    return;
+                }
                 tracing::warn!(%e, "handing over is pending");
-                sleep(Duration::from_secs(1)).await;
+                sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(60));
             }
             // Only now may its owner stop it for good: nothing is left here that the others lack.
             let _ = node.0.fault.set(REMOVED.into());
@@ -1562,30 +1570,28 @@ impl Node {
                 .partition(|r| r.path.is_none());
             let mut refused = Vec::new();
             if !rows.is_empty() {
-                let taken: Vec<std::result::Result<(), String>> = self
+                let taken = self
                     .offer_to_members(&rows, |link, rows| {
                         Box::pin(async move { link.call("salvage", rows).await })
                     })
                     .await?;
-                if taken.len() != rows.len() {
-                    return Err(err("incomplete handover reply"));
-                }
-                refused.extend(
-                    rows.iter()
-                        .zip(taken)
-                        .filter_map(|(r, t)| t.err().map(|e| (r.row.id.clone(), e))),
-                );
+                refused.extend(taken.into_iter().map(|(i, e)| (rows[i].row.id.clone(), e)));
             }
             let mut again = false;
             for file in files {
-                let taken: Result<std::result::Result<(), String>> = self
-                    .offer_to_members(&file, |link, file| {
-                        Box::pin(async move { link.copy_record("salvage", file).await })
+                let taken = self
+                    .offer_to_members(std::slice::from_ref(&file), |link, file| {
+                        Box::pin(async move {
+                            link.copy_record("salvage", &file[0])
+                                .await
+                                .map(|taken| vec![taken])
+                        })
                     })
                     .await;
                 match taken {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => refused.push((file.row.id.clone(), e)),
+                    Ok(taken) => {
+                        refused.extend(taken.into_iter().map(|(_, e)| (file.row.id.clone(), e)))
+                    }
                     // Deleted or discarded since the page was read: read it again.
                     Err(_)
                         if file.path.as_ref().is_some_and(|p| !p.exists())
@@ -1609,21 +1615,77 @@ impl Node {
                 .await?;
         }
     }
-    async fn offer_to_members<'a, T, R>(
+    /// Offers `what` to one member after the other, those in reach first, until every item is taken or refused
+    /// for good; returns the refusals by index. A member that cannot take an item now (released here, a busy
+    /// disk, handing off itself) leaves it to the next one; an item no member took makes the whole offer fail,
+    /// to be tried again.
+    async fn offer_to_members<T: Clone + Sync>(
         &self,
-        what: &'a T,
-        send: impl for<'l> Fn(&'l Link, &'l T) -> Pin<Box<dyn Future<Output = Result<R>> + Send + 'l>>,
-    ) -> Result<R> {
+        what: &[T],
+        send: impl for<'l> Fn(
+            &'l Link,
+            &'l Vec<T>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Vec<Salvaged>>> + Send + 'l>>,
+    ) -> Result<Vec<(usize, String)>> {
+        let mut members = self.live_members();
+        let roster = self.0.links.store.roster();
+        let rest: Vec<u64> = roster
+            .peers
+            .keys()
+            .filter(|id| !members.contains(id))
+            .copied()
+            .collect();
+        members.extend(rest);
+        members.retain(|id| *id != self.id());
+        let mut pending: Vec<usize> = (0..what.len()).collect();
+        let mut refused = Vec::new();
         let mut last = not_connected("no member to hand over to");
-        for id in self.live_members() {
-            if id == self.id() {
-                continue;
+        // The removal is too long ago only if every member says so.
+        let (mut asked, mut too_late) = (0, 0);
+        for id in members {
+            asked += 1;
+            let link = match self.0.links.get(id) {
+                Ok(link) => link,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let batch: Vec<T> = pending.iter().map(|&i| what[i].clone()).collect();
+            let replies = match send(&link, &batch).await {
+                Ok(replies) if replies.len() == batch.len() => replies,
+                Ok(_) => {
+                    last = err("incomplete handover reply");
+                    continue;
+                }
+                Err(e) if e.to_string().contains(TOO_LATE) => {
+                    too_late += 1;
+                    continue;
+                }
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let mut left = Vec::new();
+            for (i, reply) in pending.into_iter().zip(replies) {
+                match reply {
+                    Salvaged::Taken => {}
+                    Salvaged::Refused(e) => refused.push((i, e)),
+                    Salvaged::Elsewhere(e) => {
+                        last = err(format!("member {id} took no copy: {e}"));
+                        left.push(i);
+                    }
+                }
             }
-            let link = self.0.links.get(id)?;
-            match send(&link, what).await {
-                Ok(taken) => return Ok(taken),
-                Err(e) => last = e,
+            pending = left;
+            if pending.is_empty() {
+                return Ok(refused);
             }
+        }
+        if asked > 0 && too_late == asked {
+            return Err(err(TOO_LATE));
         }
         Err(last)
     }
@@ -1631,6 +1693,10 @@ impl Node {
     // not heard of, and it never tells a node that it was removed: ask one that named the newer list.
     async fn refresh_members(&self, (since, tries): &mut (Instant, usize)) {
         let store = &self.0.links.store;
+        // Told already that it was removed: there is no newer list for it to learn.
+        if self.0.removed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Some(peer) = store.newer_than(store.roster().version()) else {
             (*since, *tries) = (Instant::now(), 0);
             return;
@@ -3299,6 +3365,16 @@ const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 // A member's refusal of what a node removed too long ago still holds.
 const TOO_LATE: &str = "removed more than 23 hours ago: rows deleted since then would come back";
+/// A member's answer for one row a removed node hands over.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Salvaged {
+    /// Stored here, or deleted here already: in the mesh's hands now.
+    Taken,
+    /// Contradicts the row with that id: no member can take it.
+    Refused(String),
+    /// Not taken here (released here on purpose, a busy disk, a node handing off): offer it to another member.
+    Elsewhere(String),
+}
 /// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
 // Within JOIN_RETRY_SECS, so that the same invite still admits a join tried again after this.
 const JOIN_PATIENCE: Duration = Duration::from_secs(60);
@@ -4348,6 +4424,154 @@ async fn removed_and_alive(by_log: bool) {
         .unwrap();
     back.stop().await.unwrap();
     for n in held() {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
+    // The first member in reach fails to store some rows (as a failing disk would) and released the others on
+    // purpose some time ago, the second in reach can store none: neither saves anything. Only the third, which z
+    // does not count as in reach, holds them afterwards.
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["a", "b", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let z = &followers[2];
+    let ids: Vec<String> = (0..40)
+        .map(|i| format!("{}-{i}", if i % 2 == 0 { "busy" } else { "gone" }))
+        .collect();
+    for id in &ids {
+        z.put_stray("mail", test_row(id), &["z"]).await.unwrap();
+    }
+    let mut others: Vec<&Node> = vec![&leader, &followers[0], &followers[1]];
+    others.sort_by_key(|n| n.id());
+    let [first, second, taker] = others[..] else {
+        panic!()
+    };
+    let db = first.connection().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stray.failing BEFORE INSERT ON records WHEN NEW.id LIKE 'mail_busy-%'
+         BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
+    )
+    .unwrap();
+    for id in ids.iter().filter(|id| id.starts_with("gone")) {
+        db.execute(
+            "INSERT INTO stray.__murm_released VALUES(?)",
+            [format!("mail\0{id}")],
+        )
+        .unwrap();
+    }
+    second
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stray.failing BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
+        )
+        .unwrap();
+    // z's view of who is in reach, held for the whole test.
+    let view = tokio::spawn({
+        let (z, near, far) = (z.clone(), [first.id(), second.id()], taker.id());
+        async move {
+            loop {
+                {
+                    let mut seen = z.0.links.seen.lock().unwrap();
+                    seen.peers.remove(&far);
+                    for id in near {
+                        seen.touch(id);
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+    remove_unheard(&leader, z, taker).await;
+    let held = || {
+        let mut held = BTreeSet::new();
+        for n in [first, second, taker] {
+            let db = n.connection().unwrap();
+            let mut stmt = db
+                .prepare("SELECT id FROM stray.records WHERE deleted IS NULL")
+                .unwrap();
+            held.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|id| id.unwrap()),
+            );
+        }
+        ids.iter()
+            .filter(|id| held.contains(&format!("mail\0{id}")))
+            .count()
+    };
+    let handed = timeout(Duration::from_secs(30), async {
+        loop {
+            let (slot, _) = z.with_target(|t| t.handover()).await.unwrap();
+            if slot > 0 && z.with_target(|t| t.not_handed_over()).await.unwrap() == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    view.abort();
+    let (_, failed) = z.with_target(|t| t.handover()).await.unwrap();
+    assert!(
+        handed.is_ok() && failed == 0 && held() == ids.len(),
+        "{} of {} rows held by a member, {failed} given up",
+        held(),
+        ids.len()
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_copy_takes_nothing_from_a_removed_node() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (old, z) = (&followers[0], &followers[1]);
+    z.put_stray("mail", test_row("only"), &["z"]).await.unwrap();
+    let records = z.with_target(|t| t.batch(0, 10, None)).await.unwrap();
+    let records: Vec<Record> = records.into_iter().map(|(_, r)| r).collect();
+    assert_eq!(records.len(), 1);
+    // Until then `old` would refuse a node it never saw as a member.
+    timeout(Duration::from_secs(10), async {
+        while old
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM stray.__murm_contact", [], |r| {
+                r.get::<_, u32>(0)
+            })
+            .unwrap()
+            < 2
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    remove_unheard(&leader, z, &leader).await;
+    let link = z.0.links.get(old.id()).unwrap();
+    old.0.links.store.marks.lock().unwrap().stale = true;
+    let _ = link.call::<_, Vec<u8>>("salvage", &records).await;
+    let held: u32 = old
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM stray.records WHERE id='mail'||char(0)||'only'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        held, 0,
+        "a node that knows it is an older copy took a row in"
+    );
+    for n in [z, &leader] {
         n.stop().await.unwrap();
     }
 }
