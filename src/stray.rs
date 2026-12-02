@@ -217,6 +217,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover_left(slot INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS __murm_clock_jump(at INTEGER NOT NULL, jump INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -1581,10 +1582,10 @@ impl Target {
                 Some(&(last, clear, None)) => (last, clear),
                 // Joined, or joined again with what it held when it was removed.
                 _ => {
-                    let wait = if removals
-                        .get(&peer)
-                        .is_some_and(|at| now - at < REMOVAL_HOLD)
-                    {
+                    let wait = if match removals.get(&peer) {
+                        Some(&at) => self.since(at, now)? < REMOVAL_HOLD,
+                        None => false,
+                    } {
                         RETURN_MAX
                     } else {
                         RETURN_MIN
@@ -1608,18 +1609,45 @@ impl Target {
                 seen &= clear <= now;
             }
         }
-        // A member no more: the removal times hold its tombstones (the column `gone` is no longer written).
-        for &peer in saved.keys() {
-            if !members.contains(&peer) {
-                self.db
-                    .prepare_cached("DELETE FROM __murm_contact WHERE peer=?")
-                    .map_err(err)?
-                    .execute([peer as i64])
-                    .map_err(err)?;
+        // A member no more: its removal time holds the tombstones. One removed before removal times were kept
+        // has none: it is held as before, from when this node noticed it, for as long as a removal is.
+        for (&peer, &(last, clear, gone)) in &saved {
+            if members.contains(&peer) {
+                continue;
             }
+            match gone {
+                _ if removals.contains_key(&peer) => {}
+                None => {
+                    save(peer, last, clear, Some(now))?;
+                    seen = false;
+                    continue;
+                }
+                Some(gone) if now - gone < REMOVAL_HOLD => {
+                    seen = false;
+                    continue;
+                }
+                Some(_) => {}
+            }
+            self.db
+                .prepare_cached("DELETE FROM __murm_contact WHERE peer=?")
+                .map_err(err)?
+                .execute([peer as i64])
+                .map_err(err)?;
         }
-        seen &= removals.values().all(|at| now - at >= REMOVAL_HOLD);
+        seen &= removals
+            .values()
+            .all(|&at| self.since(at, now).is_ok_and(|age| age >= REMOVAL_HOLD));
         Ok(seen)
+    }
+    // Seconds from `at`, a time of another clock, to `now`: less what this clock jumped forward in between.
+    fn since(&self, at: i64, now: i64) -> Result<i64> {
+        let jumped: i64 = self
+            .db
+            .prepare_cached("SELECT coalesce(sum(jump),0) FROM __murm_clock_jump WHERE at>?")
+            .map_err(err)?
+            .query_row([at], |r| r.get(0))
+            .map_err(err)?;
+        Ok(now - at - jumped)
     }
     /// `members` and `live` without this node; `removals` from the roster.
     pub fn note_members(
@@ -1629,22 +1657,38 @@ impl Target {
         removals: &BTreeMap<u64, i64>,
     ) -> Result<bool> {
         let now = now();
-        // A wall clock set forward makes every tombstone look older than it is: count every member as just back,
-        // which holds them for as long as the jump (up to 12 hours).
-        if let Some((wall, mono)) = self.clock
-            && now - wall > mono.elapsed().as_secs() as i64 + RETURN_MIN
-        {
-            tracing::warn!(
-                jump = now - wall,
-                "the clock was set forward; tombstones are kept longer"
-            );
-            self.present.clear();
-        }
-        self.clock = Some((now, std::time::Instant::now()));
-        let present = live.iter().copied().collect();
         let tx = self.db.unchecked_transaction().map_err(err)?;
+        // A wall clock set forward makes every time noted here look older than it is. The times of tombstones
+        // and contacts move forward with it, the jump is kept to judge removal times (another clock's) by, and
+        // every member counts as just back.
+        if let Some((wall, mono)) = self.clock {
+            let jump = now - wall - mono.elapsed().as_secs() as i64;
+            if jump > RETURN_MIN {
+                tracing::warn!(jump, "the clock was set forward; tombstones are kept longer");
+                for sql in [
+                    "UPDATE records SET deleted=deleted+?1 WHERE deleted IS NOT NULL",
+                    "UPDATE __murm_contact SET last=last+?1, clear=clear+?1, gone=gone+?1",
+                ] {
+                    tx.execute(sql, [jump]).map_err(err)?;
+                }
+                tx.execute(
+                    "INSERT INTO __murm_clock_jump VALUES(?,?)",
+                    params![now, jump],
+                )
+                .map_err(err)?;
+                self.present.clear();
+            }
+        }
+        // Removal times are dropped from the members' list a week after; jumps before that matter no more.
+        tx.execute(
+            "DELETE FROM __murm_clock_jump WHERE at<?",
+            [now - 7 * 86400 - REMOVAL_HOLD],
+        )
+        .map_err(err)?;
+        let present = live.iter().copied().collect();
         let seen = self.all_copies_seen(&present, members, removals, now)?;
         tx.commit().map_err(err)?;
+        self.clock = Some((now, std::time::Instant::now()));
         self.present = present;
         Ok(seen)
     }
@@ -2227,14 +2271,73 @@ fn tombstones_wait_for_removals_and_for_a_clock_set_forward() {
     assert!(clear(&t, 9) > 11 * 3600);
     t.db.execute("DELETE FROM __murm_contact WHERE peer=9", [])
         .unwrap();
-    // As if the wall clock had jumped a day ahead since the last look, in no time.
+    // As if the wall clock had jumped a day ahead since the last look, in no time: the times noted here move
+    // with it (the last contact still a moment ago), and every member counts as just back.
     let (wall, mono) = t.clock.unwrap();
     t.clock = Some((wall - 86_400, mono));
-    t.db.execute("UPDATE __murm_contact SET last=last-86400", [])
+    t.db.execute("UPDATE __murm_contact SET last=last-86400, clear=0", [])
         .unwrap();
     assert!(
         !t.note_members(&[1], &[1], &none).unwrap(),
         "tombstones may expire right after the clock jumped"
     );
-    assert!(clear(&t, 1) > 11 * 3600, "{}", clear(&t, 1));
+    assert!((0..=RETURN_MIN).contains(&(now() - t.db.query_row("SELECT last FROM __murm_contact WHERE peer=1", [], |r| r.get::<_, i64>(0)).unwrap())));
+    assert!(clear(&t, 1) >= RETURN_MIN - 1, "{}", clear(&t, 1));
+}
+
+#[test]
+fn a_clock_set_forward_holds_removals_and_tombstones_by_the_true_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let none = BTreeMap::new();
+    assert!(!t.note_members(&[1], &[1], &none).unwrap());
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    assert!(t.note_members(&[1], &[1], &none).unwrap());
+    // The wall clock jumps two days ahead. Member 9 was removed an hour before, a row deleted half an hour
+    // before: by the clock now, 49 and 48.5 hours ago.
+    let day = 86_400;
+    t.db.execute(
+        "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES('gone','gone','',0,?,0,NULL,0)",
+        [now() - 2 * day - 1800],
+    )
+    .unwrap();
+    let (wall, mono) = t.clock.unwrap();
+    t.clock = Some((wall - 2 * day, mono));
+    let removed = BTreeMap::from([(9, now() - 2 * day - 3600)]);
+    assert!(!t.note_members(&[1], &[1], &removed).unwrap());
+    // Member 1 has been back for long enough: only the removal still holds tombstones.
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    assert!(
+        !t.note_members(&[1], &[1], &removed).unwrap(),
+        "a removal an hour old by the true time no longer holds tombstones"
+    );
+    let deleted: i64 = t
+        .db
+        .query_row("SELECT deleted FROM records WHERE id='gone'", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        now() - deleted < 3600,
+        "the tombstone looks {} s old after the jump",
+        now() - deleted
+    );
+}
+
+#[test]
+fn a_member_removed_before_removal_times_were_kept_still_holds_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let none = BTreeMap::new();
+    assert!(!t.note_members(&[1, 5], &[1, 5], &none).unwrap());
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    assert!(t.note_members(&[1, 5], &[1, 5], &none).unwrap());
+    // Member 5 is gone from the list, with no removal time: removed by an older version.
+    assert!(
+        !t.note_members(&[1], &[1], &none).unwrap(),
+        "tombstones may expire right after a removal without a time"
+    );
+    assert!(!t.note_members(&[1], &[1], &none).unwrap());
+    // Two days later, by this node's note of it.
+    t.db.execute("UPDATE __murm_contact SET gone=gone-2*86400-60 WHERE peer=5", [])
+        .unwrap();
+    assert!(t.note_members(&[1], &[1], &none).unwrap());
 }
