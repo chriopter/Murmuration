@@ -337,15 +337,22 @@ impl Node {
                 let request = (peer.clone(), identity.sign(&peer)?, saved.peers.is_empty());
                 // An election in progress (no leader known, or the inviter unreachable a moment): try again for a
                 // while instead of failing the join, which an operator would then retry by hand.
-                let mut tries = 0;
+                // One deadline for all of them, well within the time the leader answers a repeated join.
+                let deadline = Instant::now() + JOIN_PATIENCE;
                 let (r, index) = loop {
-                    match link.call("join", &request).await {
-                        Err(e) if tries < JOIN_TRIES && join_retryable(&e) => {
-                            tries += 1;
+                    match tokio::time::timeout_at(deadline.into(), link.call("join", &request))
+                        .await
+                    {
+                        Err(_) => {
+                            return Err(crate::timed_out(
+                                "no leader took the join in time; its outcome is unknown, try the same invite again",
+                            ));
+                        }
+                        Ok(Err(e)) if join_retryable(&e) && Instant::now() < deadline => {
                             tracing::warn!(error=%e, "join not taken yet; trying again");
                             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         }
-                        result => break result?,
+                        Ok(result) => break result?,
                     }
                 };
                 tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
@@ -3168,7 +3175,8 @@ pub(crate) const OLD_COPY: &str = "this data dir is an older copy of this node's
 const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 /// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
-const JOIN_TRIES: u32 = 60;
+// Within JOIN_RETRY_SECS, so that the same invite still admits a join tried again after this.
+const JOIN_PATIENCE: Duration = Duration::from_secs(60);
 
 fn join_retryable(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
@@ -3218,14 +3226,22 @@ async fn refresh_roster(
     .await;
     let mut newest = None;
     let mut contacted = BTreeSet::new();
+    let (mut denied, mut listed) = (false, false);
     for (id, reply) in replies.into_iter().flatten() {
         contacted.insert(id);
         let Some((roster, index)) = reply else {
-            return Err(err(REMOVED));
+            denied = true;
+            continue;
         };
+        listed |= roster.peers.get(&me.id).is_some_and(|p| p.key == me.key);
         if newest.as_ref().is_none_or(|(_, i)| index > *i) {
             newest = Some((roster, index));
         }
+    }
+    // A member that has not yet applied a later admission still says "removed". Only when nobody that answered
+    // lists this node is that the word; otherwise the leader decides, as every start must ask it.
+    if denied && !listed {
+        return Err(err(REMOVED));
     }
     if let Some((roster, index)) = newest {
         let store = store.clone();
@@ -4485,6 +4501,60 @@ async fn a_join_whose_answer_was_lost_is_answered_again_with_its_spent_invite() 
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    for f in &followers {
+        f.stop().await.unwrap();
+    }
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.id = "joiner".into();
+    cfg.node.data_dir = dir.path().join("joiner");
+    // Every try ends with TimedOut after the leader's 4 s: not one budget per try, one for the join.
+    let started = Instant::now();
+    let joined = timeout(Duration::from_secs(120), Node::join(cfg, &token))
+        .await
+        .expect("join keeps trying for minutes");
+    let error = joined.err().expect("joined without a majority");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(75),
+        "{:?}",
+        started.elapsed()
+    );
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_behind_on_a_readmission_does_not_keep_the_node_from_starting() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (behind, z) = (&followers[0], &followers[1]);
+    let mut cfg = z.0.cfg.clone();
+    cfg.node.listen = z.0.peer.addr;
+    z.stop().await.unwrap();
+    leader.remove(&cfg.node.id).await.unwrap();
+    let removed = (*leader.0.links.store.roster()).clone();
+    assert!(removed.removed.contains(&z.0.peer.key));
+    // Back with its data dir and an invite.
+    let back = Node::join(cfg.clone(), &leader.invite().await.unwrap())
+        .await
+        .unwrap();
+    back.stop().await.unwrap();
+    // One member has not applied the admission yet, and still knows it as removed.
+    for task in behind.0.tasks.lock().unwrap().drain(2..3) {
+        task.abort();
+    }
+    behind.0.links.store.seed(removed, None).unwrap();
+    let started = Node::start(cfg).await;
+    let started =
+        started.unwrap_or_else(|e| panic!("a member that is admitted again cannot start: {e}"));
+    started.stop().await.unwrap();
+    behind.stop().await.unwrap();
+    leader.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
