@@ -9,11 +9,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use tonic::codegen::http::HeaderMap;
 
 pub(crate) type Mark = (u64, u64);
+/// A member's last mark heard, and the earlier runs heard of it: what a save writes for it.
+pub(crate) type Heard = (u64, Mark, Vec<Mark>);
+// Earlier runs kept per member. A run that comes back after another one (a copy that ran beside the original) is
+// named to both, also after the original's newer mark replaced the copy's as the last one.
+const EARLIER_RUNS: usize = 8;
 #[derive(Default)]
 pub(crate) struct Marks {
     current: Option<Mark>,
     history: BTreeMap<u64, u64>,
     peers: BTreeMap<u64, Mark>,
+    earlier: BTreeMap<u64, BTreeMap<u64, u64>>,
     // Members that know no mark this node does not have: only they are told of this run.
     verified: BTreeSet<u64>,
     unsaved: BTreeSet<u64>,
@@ -22,20 +28,31 @@ pub(crate) struct Marks {
 fn encode(mark: Option<&Mark>) -> String {
     mark.map_or("-".into(), |(run, seq)| format!("{run:x}-{seq:x}"))
 }
+fn parse(value: &str) -> Option<Mark> {
+    let (run, seq) = value.split_once('-')?;
+    let hex = |s| u64::from_str_radix(s, 16).ok();
+    Some((hex(run)?, hex(seq)?))
+}
 fn decode(headers: &HeaderMap, name: &str) -> Option<Option<Mark>> {
     let value = headers.get(name)?.to_str().ok()?;
     if value == "-" {
         return Some(None);
     }
-    let (run, seq) = value.split_once('-')?;
-    let hex = |s| u64::from_str_radix(s, 16).ok();
-    Some(Some((hex(run)?, hex(seq)?)))
+    Some(Some(parse(value)?))
+}
+fn decode_all(headers: &HeaderMap, name: &str) -> Vec<Mark> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').filter_map(parse).collect())
+        .unwrap_or_default()
 }
 impl Marks {
     pub fn load(db: &Connection) -> Result<Self> {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS marks(run INTEGER PRIMARY KEY, seq INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS peer_marks(peer INTEGER PRIMARY KEY, run INTEGER NOT NULL, seq INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS peer_marks(peer INTEGER PRIMARY KEY, run INTEGER NOT NULL, seq INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS peer_runs(peer INTEGER NOT NULL, run INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(peer, run));",
         )
         .map_err(err)?;
         let rows = |sql: &str| -> Result<Vec<(u64, u64, u64)>> {
@@ -52,15 +69,26 @@ impl Marks {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(err)
         };
+        let peers: BTreeMap<u64, Mark> = rows("SELECT peer,run,seq FROM peer_marks")?
+            .into_iter()
+            .map(|(peer, run, seq)| (peer, (run, seq)))
+            .collect();
+        let mut earlier: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
+        for (peer, run, seq) in rows("SELECT peer,run,seq FROM peer_runs")? {
+            if peers.get(&peer).is_some_and(|last| last.0 != run) {
+                earlier.entry(peer).or_default().insert(run, seq);
+            }
+        }
+        for runs in earlier.values_mut() {
+            keep_latest(runs);
+        }
         Ok(Self {
             history: rows("SELECT run,seq,0 FROM marks")?
                 .into_iter()
                 .map(|(run, seq, _)| (run, seq))
                 .collect(),
-            peers: rows("SELECT peer,run,seq FROM peer_marks")?
-                .into_iter()
-                .map(|(peer, run, seq)| (peer, (run, seq)))
-                .collect(),
+            peers,
+            earlier,
             ..Self::default()
         })
     }
@@ -93,18 +121,34 @@ impl Marks {
     pub fn unsave(&mut self, peers: impl Iterator<Item = u64>) {
         self.unsaved.extend(peers);
     }
-    pub fn unsaved(&mut self) -> Vec<(u64, Mark)> {
+    pub fn unsaved(&mut self) -> Vec<Heard> {
         let peers = std::mem::take(&mut self.unsaved);
-        peers.into_iter().map(|p| (p, self.peers[&p])).collect()
+        peers
+            .into_iter()
+            .map(|p| {
+                let earlier = self.earlier.get(&p).into_iter().flatten();
+                (p, self.peers[&p], earlier.map(|(r, s)| (*r, *s)).collect())
+            })
+            .collect()
     }
-    pub fn save(db: &Connection, peers: &[(u64, Mark)]) -> Result<()> {
+    // Saves can overlap and finish in any order: a row only ever moves to a later mark.
+    pub fn save(db: &Connection, peers: &[Heard]) -> Result<()> {
         let tx = db.unchecked_transaction().map_err(err)?;
-        for (peer, (run, seq)) in peers {
+        for (peer, (run, seq), earlier) in peers {
             tx.execute(
-                "REPLACE INTO peer_marks VALUES(?,?,?)",
+                "INSERT INTO peer_marks VALUES(?1,?2,?3) ON CONFLICT(peer) DO UPDATE
+                 SET run=excluded.run, seq=excluded.seq WHERE excluded.seq > peer_marks.seq",
                 params![*peer as i64, *run as i64, *seq as i64],
             )
             .map_err(err)?;
+            for (run, seq) in earlier {
+                tx.execute(
+                    "INSERT INTO peer_runs VALUES(?1,?2,?3) ON CONFLICT(peer, run) DO UPDATE
+                     SET seq=excluded.seq WHERE excluded.seq > peer_runs.seq",
+                    params![*peer as i64, *run as i64, *seq as i64],
+                )
+                .map_err(err)?;
+            }
         }
         tx.commit().map_err(err)
     }
@@ -116,31 +160,52 @@ impl Marks {
             headers.insert(name, value.parse().expect("hexadecimal header"));
         };
         set("seen", encode(self.peers.get(&peer)));
+        if let Some(runs) = self.earlier.get(&peer).filter(|runs| !runs.is_empty()) {
+            let runs: Vec<_> = runs.iter().map(|(r, s)| encode(Some(&(*r, *s)))).collect();
+            set("seen-runs", runs.join(","));
+        }
         if self.verified.contains(&peer) && !self.stale {
             set("mark", encode(self.current.as_ref()));
         }
     }
     pub fn note(&mut self, peer: u64, headers: &HeaderMap) {
-        match decode(headers, "seen") {
-            Some(Some((run, seq))) if self.history.get(&run).is_none_or(|own| *own < seq) => {
-                if !self.stale {
-                    tracing::error!(peer, "this data dir is an older copy of this node's");
-                }
-                self.stale = true;
+        let seen = decode(headers, "seen");
+        // Every run the member heard of this node: one this data dir does not have (or has an earlier mark of) ran
+        // from another copy of it.
+        let heard = seen.flatten().into_iter().chain(decode_all(headers, "seen-runs"));
+        let unknown = heard
+            .into_iter()
+            .any(|(run, seq)| self.history.get(&run).is_none_or(|own| *own < seq));
+        if unknown {
+            if !self.stale {
+                tracing::error!(peer, "this data dir is an older copy of this node's");
             }
-            Some(_) => {
-                self.verified.insert(peer);
-            }
-            None => {}
+            self.stale = true;
+        } else if seen.is_some() {
+            self.verified.insert(peer);
         }
         if let Some(Some((run, seq))) = decode(headers, "mark") {
-            let known = self.peers.entry(peer).or_insert((run, 0));
+            let known = self.peers.get(&peer).copied();
             // A late message of an earlier run must not take back what a later one said.
-            if known.1 < seq {
-                *known = (run, seq);
+            if known.is_none_or(|(_, last)| last < seq) {
+                if let Some((last_run, last_seq)) = known.filter(|(last_run, _)| *last_run != run) {
+                    let runs = self.earlier.entry(peer).or_default();
+                    let kept = runs.entry(last_run).or_default();
+                    *kept = last_seq.max(*kept);
+                    runs.remove(&run);
+                    keep_latest(runs);
+                }
+                self.peers.insert(peer, (run, seq));
                 self.unsaved.insert(peer);
             }
         }
+    }
+}
+
+fn keep_latest(runs: &mut BTreeMap<u64, u64>) {
+    while runs.len() > EARLIER_RUNS {
+        let oldest = runs.iter().min_by_key(|(_, seq)| **seq).map(|(run, _)| *run);
+        runs.remove(&oldest.expect("nonempty"));
     }
 }
 
@@ -194,6 +259,51 @@ mod tests {
             witness.peers[&1], later,
             "the witness went back to the earlier run"
         );
+    }
+
+    #[test]
+    fn a_copy_that_ran_beside_the_original_stops_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, copy) = (dir.path().join("a"), dir.path().join("copy"));
+        let (witness_db, mut witness) = open(&dir.path().join("w"));
+        count_up(&witness_db, &mut witness);
+        let (db, mut original) = open(&path);
+        count_up(&db, &mut original);
+        exchange(&mut original, &mut witness);
+        std::fs::copy(&path, &copy).unwrap();
+        // The original goes on without this witness hearing of it.
+        count_up(&db, &mut original);
+        count_up(&db, &mut original);
+        // The copy runs and only this witness hears it: nothing newer known here, so it goes on.
+        let (copy_db, mut forked) = open(&copy);
+        count_up(&copy_db, &mut forked);
+        exchange(&mut forked, &mut witness);
+        assert!(!forked.stale);
+        // Then the original reaches the witness, with a later mark than the copy's.
+        exchange(&mut original, &mut witness);
+        assert!(
+            original.stale,
+            "the witness took over the original's mark and never named the copy's run to it"
+        );
+        talk(&witness, &mut forked, (2, 1));
+        assert!(forked.stale);
+        // The witness still names both runs after its own restart.
+        Marks::save(&witness_db, &witness.unsaved()).unwrap();
+        let (_, witness) = open(&dir.path().join("w"));
+        let (_, mut restarted) = open(&path);
+        talk(&witness, &mut restarted, (2, 1));
+        assert!(restarted.stale);
+    }
+
+    #[test]
+    fn saves_that_finish_out_of_order_keep_the_later_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = open(&dir.path().join("w"));
+        Marks::save(&db, &[(1, (9, 5), vec![])]).unwrap();
+        // A save of an earlier snapshot of the marks that finishes last.
+        Marks::save(&db, &[(1, (8, 4), vec![])]).unwrap();
+        let (_, witness) = open(&dir.path().join("w"));
+        assert_eq!(witness.peers[&1], (9, 5), "an earlier save took back a later mark");
     }
 
     #[test]

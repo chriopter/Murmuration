@@ -3379,17 +3379,21 @@ impl Node {
     /// Stop without requesting a leadership transfer.
     pub async fn stop(&self) -> Result<()> {
         self.0.stop.send_replace(true);
-        // What this node heard of the others' runs, also from the last moments.
-        let store = self.0.links.store.clone();
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || store.save_peer_marks()).await {
-            tracing::warn!(%e, "marks of other members not saved");
-        }
         let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
         for t in tasks {
             t.abort();
             let _ = t.await;
         }
         let stopped = self.0.raft.shutdown().await.map_err(err);
+        // What this node heard of the others' runs, also in its last moments: saved once it hears no more.
+        let store = self.0.links.store.clone();
+        let marks = tokio::task::spawn_blocking(move || store.save_peer_marks())
+            .await
+            .map_err(err)
+            .flatten();
+        if let Err(e) = &marks {
+            tracing::warn!(%e, "marks of other members not saved");
+        }
         let checkpoints = std::mem::take(&mut *self.0.checkpoints.lock().unwrap());
         let writer = self.0.writer.lock().unwrap().take();
         tokio::task::spawn_blocking(move || {
@@ -3400,7 +3404,8 @@ impl Node {
         })
         .await
         .map_err(err)?;
-        stopped
+        stopped?;
+        marks
     }
 }
 

@@ -1642,7 +1642,7 @@ impl Store {
             self.marks
                 .lock()
                 .unwrap()
-                .unsave(marks.into_iter().map(|(peer, _)| peer));
+                .unsave(marks.into_iter().map(|(peer, _, _)| peer));
         }
         saved
     }
