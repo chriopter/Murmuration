@@ -670,12 +670,28 @@ impl Node {
     /// anywhere before it was called is applied here, so a read on this node that follows sees it. The leader
     /// confirms its office with a majority (Raft ReadIndex) and names its commit index; this node waits until it has
     /// applied that index. Fails like a write when no majority answers the leader (`TimedOut`, after 4 s) or no
-    /// leader is reachable (`NotConnected`), and with `NotConnected` when this node cannot catch up within 5 s.
-    /// Callers that arrive while a round runs share the next one.
+    /// leader is reachable within 5 s of the call, a change of leader included (`NotConnected`), and with
+    /// `NotConnected` when this node cannot catch up within 5 s after that. Callers that arrive while a round runs
+    /// share the next one; waiting for it counts against the caller's own 5 s.
     pub async fn read_barrier(&self) -> Result<()> {
         self.read_point().await.map(|_| ())
     }
     pub(super) async fn read_point(&self) -> Result<u64> {
+        // One deadline for this caller, its wait for a round that is already out included.
+        let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS + 1000);
+        let index = tokio::time::timeout_at(deadline.into(), self.shared_read_index())
+            .await
+            .unwrap_or_else(|_| Err(not_connected("no leader gave a read point within 5 s")))?;
+        // Outside the round: a slow apply on this node holds up no other caller's round.
+        self.0
+            .links
+            .store
+            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+            .await?;
+        Ok(index)
+    }
+    // The read index of a round that began after this call, shared by the callers that wait for it.
+    async fn shared_read_index(&self) -> Result<u64> {
         use std::sync::atomic::Ordering::SeqCst;
         // A round that began before this call may have taken its index before a write this caller saw confirmed:
         // only a round that begins after it counts.
@@ -707,34 +723,71 @@ impl Node {
             let index = match leader {
                 Some(id) if id == self.id() => self.leader_read_index().await,
                 Some(id) => {
-                    let link = self.0.links.get(id)?;
-                    let ask = link.call::<_, u64>("read_index", &());
-                    match tokio::time::timeout_at(deadline.into(), ask).await {
-                        Ok(answer) => answer,
-                        Err(_) => Err(timed_out("the leader gave no read point in time")),
+                    let ask = async { self.0.links.get(id)?.call::<_, u64>("read_index", &()).await };
+                    tokio::select! {
+                        answer = ask => answer,
+                        // A leader that went silent is not waited for once another one leads.
+                        _ = self.led_by_other_than(Some(id)) => Err(retry_write("leader changed")),
+                        _ = tokio::time::sleep_until(deadline.into()) => {
+                            Err(not_connected("the leader gave no read point within 5 s"))
+                        }
                     }
                 }
                 None => Err(retry_write("leader election in progress")),
             };
             match index {
-                Ok(index) => {
-                    if leader != Some(self.id()) {
-                        self.0
-                            .links
-                            .store
-                            .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
-                            .await?;
-                    }
-                    return Ok(index);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Ok(index) => return Ok(index),
+                // A leader that has gone, or steps down: the next one is asked, until the deadline.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
                     if Instant::now() >= deadline {
                         return Err(not_connected(format!("no leader gives a read point: {e}")));
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
+                // TimedOut is the leader's own answer: no majority answers it.
                 Err(e) => return Err(e),
             }
+        }
+    }
+    // Resolves once the leader this node knows is a known one other than `leader`.
+    async fn led_by_other_than(&self, leader: Option<u64>) {
+        let mut rx = self.0.raft.metrics();
+        loop {
+            let now = rx.borrow_watched().current_leader;
+            if now.is_some() && now != leader {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+    // A read index for a member that asks this node as its leader. Once this node no longer leads, the member is
+    // sent on at once instead of waiting here for a round that may forward or wait for an election.
+    pub(super) async fn read_index_for_member(&self) -> Result<u64> {
+        let stepped_down = async {
+            let mut rx = self.0.raft.metrics();
+            loop {
+                if rx.borrow_watched().current_leader != Some(self.id()) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            index = self.shared_read_index() => index,
+            _ = stepped_down => Err(retry_write("forward to leader: no longer the leader")),
         }
     }
     // The leader's commit index, once a majority confirmed that it still leads, and applied here.
@@ -5426,6 +5479,68 @@ async fn callers_that_arrive_together_share_one_read_round() {
         let rounds = node.0.read_started.load(SeqCst) - before;
         // The first caller's round, and the one that all others share.
         assert!(rounds <= 2, "{rounds} rounds for 20 callers");
+    }
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_whose_leader_is_gone_gets_its_read_point_from_the_next_leader() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let asking = &followers[0];
+    asking.read_barrier().await.unwrap();
+    leader.stop().await.unwrap();
+    // Its leader is still the one that is gone: the barrier waits for the next one (for its 5 s) instead of failing
+    // at once.
+    assert_eq!(asking.leader(), Some(leader.id()));
+    let started = Instant::now();
+    let first = asking.read_barrier().await;
+    let took = started.elapsed();
+    assert!(
+        first.is_ok() || took >= Duration::from_millis(4500),
+        "failed after {took:?} without waiting for the next leader: {first:?}"
+    );
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    // An election of two can take longer; the next leader gives it in the end.
+    timeout(Duration::from_secs(20), async {
+        while asking.read_barrier().await.is_err() {}
+    })
+    .await
+    .expect("no read point from the next leader");
+    assert_ne!(asking.leader(), Some(leader.id()));
+    for n in followers.iter() {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_barrier_callers_cut_off_from_the_leader_fail_within_their_own_five_seconds() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let away = &followers[0];
+    away.read_barrier().await.unwrap();
+    cut(away, &leader, 1000);
+    cut(&leader, away, 1000);
+    let timed = |delay: u64| async move {
+        sleep(Duration::from_millis(delay)).await;
+        let started = Instant::now();
+        let result = away.read_barrier().await;
+        (result, started.elapsed())
+    };
+    // The second caller comes while the first one's round is out, and must not wait for that round and then its own.
+    let ((first, first_took), (second, second_took)) = tokio::join!(timed(0), timed(2000));
+    for (result, took) in [(first, first_took), (second, second_took)] {
+        let error = result.expect_err("passed without its leader");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotConnected,
+            "no leader reachable is NotConnected: {error}"
+        );
+        assert!(took < Duration::from_millis(5600), "{took:?}");
     }
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();

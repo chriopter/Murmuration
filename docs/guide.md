@@ -191,7 +191,7 @@ Use it to wake long polls when a row arrives on this node.
 
 ### Reads that must see everything
 
-A local read sees what this node has applied, which may be behind. When it must see every synced write confirmed anywhere, call `read_barrier()` first. It writes nothing to the log and fails like a write: `TimedOut` or `NotConnected`.
+A local read sees what this node has applied, which may be behind. When it must see every synced write confirmed anywhere, call `read_barrier()` first. It writes nothing to the log and fails like a write: `TimedOut` when the leader has no majority, `NotConnected` when no leader answers within 5 s of the call.
 
 ```rust
 node.read_barrier().await?;

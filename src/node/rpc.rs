@@ -616,7 +616,7 @@ impl Node {
                         "forward to leader: not the leader",
                     ));
                 }
-                reply!(self.read_point().await?)
+                reply!(self.read_index_for_member().await?)
             }
             "staying" => reply!(self.staying()),
             "probe" => reply!(self.witness(arg!()).await?),
