@@ -44,6 +44,16 @@ pub enum Command {
         id: u64,
         at: u64,
     },
+    /// An admission that also records which invite admitted the member, and when, so that a join whose answer was
+    /// lost can be repeated. An `Admit` written before there was this record applies as it did then, without it:
+    /// a member that replays the log must end with the same member list as the members that applied it then.
+    Admitted {
+        token: Vec<u8>,
+        admitted: u64,
+        peer: crate::Peer,
+        signer: u64,
+        signature: Vec<u8>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation {
@@ -54,7 +64,7 @@ impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
             Self::Sql { .. } | Self::SqlNext(_) => "synced SQL",
-            Self::Admit { .. } => "admit",
+            Self::Admit { .. } | Self::Admitted { .. } => "admit",
             Self::Remove(_) | Self::Removal { .. } => "remove",
             Self::Retire { .. } => "retire",
             Self::Invite { .. } => "invite",
@@ -1228,6 +1238,7 @@ impl RaftStateMachine<C> for Store {
                         Normal(
                             cmd @ (Command::Invite { .. }
                             | Command::Admit { .. }
+                            | Command::Admitted { .. }
                             | Command::Remove(_)
                             | Command::Removal { .. }
                             | Command::Retire { .. }),
@@ -1237,6 +1248,7 @@ impl RaftStateMachine<C> for Store {
                             } else {
                                 let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
                                 let invite = matches!(cmd, Command::Invite { .. });
+                                let receipt = matches!(cmd, Command::Admitted { .. });
                                 let changed = match cmd {
                                     Command::Invite { key, issued } => {
                                         r.invites.retain(|(_, expires)| *expires > issued);
@@ -1262,6 +1274,13 @@ impl RaftStateMachine<C> for Store {
                                         peer,
                                         signer,
                                         signature,
+                                    }
+                                    | Command::Admitted {
+                                        token,
+                                        admitted,
+                                        peer,
+                                        signer,
+                                        signature,
                                     } => {
                                         let valid = r.peers.get(&signer).is_some_and(|p| {
                                             aws_lc_rs::signature::UnparsedPublicKey::new(
@@ -1282,7 +1301,11 @@ impl RaftStateMachine<C> for Store {
                                             r.invites.retain(|(k, _)| *k != token);
                                             r.aliases.remove(&peer.id.to_string());
                                             r.removed.remove(&peer.key);
-                                            r.admitted(peer.id, &token, admitted);
+                                            if receipt {
+                                                // By the time in the entry: the same on every member.
+                                                r.forget_admissions_before(admitted);
+                                                r.admitted(peer.id, &token, admitted);
+                                            }
                                             r.register(peer);
                                             true
                                         } else {
@@ -1452,6 +1475,19 @@ impl Roster {
         let tag = u64::from_be_bytes(crate::auth::hash(token)[..8].try_into().unwrap());
         self.aliases.insert(format!("admitted:{id}"), tag);
         self.aliases.insert(format!("admitted at:{id}"), at);
+    }
+    // Records of admissions that can no longer be repeated at `now`.
+    fn forget_admissions_before(&mut self, now: u64) {
+        let spent: Vec<String> = self
+            .aliases
+            .range("admitted at:".to_string().."admitted at;".to_string())
+            .filter(|(_, at)| now.saturating_sub(**at) >= JOIN_RETRY_SECS)
+            .map(|(k, _)| k["admitted at:".len()..].to_string())
+            .collect();
+        for id in spent {
+            self.aliases.remove(&format!("admitted:{id}"));
+            self.aliases.remove(&format!("admitted at:{id}"));
+        }
     }
     /// Whether this invite admitted a member shortly before: its join may be tried again.
     pub fn admitted_with(&self, token: &[u8], now: u64) -> bool {
@@ -2285,4 +2321,130 @@ async fn concurrent_snapshots_keep_large_images_on_disk() {
         std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
         0
     );
+}
+
+// The log of a member that admitted a node under the version before admissions were recorded.
+#[cfg(test)]
+fn admitted_under(
+    command: impl Fn(Vec<u8>, u64, crate::Peer, u64, Vec<u8>) -> Command,
+    at_time: u64,
+    earlier: bool,
+) -> (Roster, Vec<EntryOf<C>>, crate::Peer, Vec<u8>) {
+    use openraft::vote::RaftLeaderIdExt;
+    let identity = |name: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::auth::Identity::open(&dir.path().join("key")).unwrap();
+        let key = id.key();
+        let peer = crate::Peer {
+            id: crate::auth::node_id(&key),
+            name: name.into(),
+            zone: "z".into(),
+            addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
+            key,
+        };
+        (id, peer)
+    };
+    let (a, a_peer) = identity("a");
+    let (_, joiner) = identity("joiner");
+    let mut start = Roster::default();
+    start.register(a_peer.clone());
+    if earlier {
+        // Admitted longer ago than a join can be repeated.
+        let (_, old) = identity("older");
+        start.admitted(old.id, b"earlier", at_time - JOIN_RETRY_SECS - 1);
+        start.register(old);
+    }
+    let token = b"token".to_vec();
+    let at = |index| {
+        openraft::LogId::new(
+            <<C as openraft::RaftTypeConfig>::LeaderId as RaftLeaderIdExt>::new_committed(
+                1, a_peer.id,
+            ),
+            index,
+        )
+    };
+    let log = vec![
+        EntryOf::<C>::new_normal(
+            at(1),
+            Command::Invite {
+                key: token.clone(),
+                issued: at_time,
+            },
+        ),
+        EntryOf::<C>::new_normal(
+            at(2),
+            command(
+                token.clone(),
+                at_time,
+                joiner.clone(),
+                a_peer.id,
+                a.sign(&joiner).unwrap(),
+            ),
+        ),
+    ];
+    (start, log, joiner, token)
+}
+
+#[cfg(test)]
+async fn replayed(start: Roster, log: &[EntryOf<C>]) -> (tempfile::TempDir, Arc<Roster>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let mut store = Store::init_at(
+        path.clone(),
+        Connection::open(dir.path().join("meta.db")).unwrap(),
+        Connection::open(&path).unwrap(),
+    )
+    .unwrap();
+    store.seed(start, None).unwrap();
+    store
+        .apply(futures_util::stream::iter(
+            log.iter().cloned().map(|e| Ok((e, None))),
+        ))
+        .await
+        .unwrap();
+    let roster = store.roster();
+    (dir, roster)
+}
+
+#[tokio::test]
+async fn an_admission_of_the_version_before_replays_as_it_was_applied_then() {
+    let now = crate::auth::now();
+    let (start, log, joiner, token) = admitted_under(
+        |token, admitted, peer, signer, signature| Command::Admit {
+            token,
+            admitted,
+            peer,
+            signer,
+            signature,
+        },
+        now,
+        false,
+    );
+    let (_dir, roster) = replayed(start, &log).await;
+    assert!(roster.peers.contains_key(&joiner.id));
+    // The members that applied it then have no record of the invite: one that replays it now must not either.
+    assert!(
+        !roster.same_admission(joiner.id, &token, now) && !roster.admitted_with(&token, now),
+        "a replayed admission differs from the one applied before"
+    );
+}
+
+#[tokio::test]
+async fn an_admission_records_its_invite_and_forgets_those_that_can_no_longer_be_repeated() {
+    let now = crate::auth::now();
+    let (start, log, joiner, token) = admitted_under(
+        |token, admitted, peer, signer, signature| Command::Admitted {
+            token,
+            admitted,
+            peer,
+            signer,
+            signature,
+        },
+        now,
+        true,
+    );
+    let (_dir, roster) = replayed(start, &log).await;
+    assert!(roster.same_admission(joiner.id, &token, now));
+    let records = roster.aliases.keys().filter(|k| k.starts_with("admitted")).count();
+    assert_eq!(records, 2, "{:?}", roster.aliases);
 }

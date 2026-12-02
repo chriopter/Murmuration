@@ -403,10 +403,10 @@ impl Mesh for Node {
             let (peer, signature, fresh): (crate::Peer, Vec<u8>, bool) =
                 crate::codec::from_slice(&p.data)
                     .map_err(|_| Status::invalid_argument("invalid join"))?;
-            // A spent invite still serves the join it admitted, tried again after a lost answer.
+            // A spent invite still serves the join it admitted, tried again after a lost answer, and no other.
             let roster = self.0.links.store.roster();
             let now = crate::auth::now();
-            if !(roster.valid_invite(&key, now) || roster.admitted_with(&key, now))
+            if !(roster.valid_invite(&key, now) || roster.same_admission(peer.id, &key, now))
                 || peer.id != crate::auth::node_id(&peer.key)
                 || aws_lc_rs::signature::UnparsedPublicKey::new(
                     &aws_lc_rs::signature::ED25519,

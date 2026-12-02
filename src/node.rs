@@ -3790,7 +3790,7 @@ impl Node {
         }
         let signature = self.0.links.identity.sign(&peer)?;
         if !self
-            .write(Command::Admit {
+            .write(Command::Admitted {
                 peer,
                 signature,
                 signer: self.id(),
