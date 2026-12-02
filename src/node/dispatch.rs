@@ -351,6 +351,12 @@ impl Node {
         roster: Arc<Roster>,
         live: Vec<u64>,
     ) -> Result<bool> {
+        // A receiver that named newer members judged these copies by them: an acknowledgement of a removed node
+        // must not stand in for that of its successor. Deliver again once this node has the list too.
+        if self.0.links.store.newer_than(roster.version()).is_some() {
+            sleep(Duration::from_millis(250)).await;
+            return Ok(true);
+        }
         let mut retry_soon = false;
         let mut completed = Vec::new();
         for (slot, r, (dest, deps), stored) in rows {

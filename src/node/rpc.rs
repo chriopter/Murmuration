@@ -160,15 +160,24 @@ impl Mesh for Node {
         &self,
         req: Request<tonic::Streaming<Packet>>,
     ) -> std::result::Result<Response<Packet>, Status> {
-        let sender = self.require_member(&req)?;
+        let (sender, member) = match self.require_member(&req) {
+            Ok(sender) => (sender, true),
+            Err(_) if self.removed_member(&peer_key(&req)?) => {
+                (crate::auth::node_id(&peer_key(&req)?), false)
+            }
+            Err(e) => return Err(e),
+        };
         let mut stream = req.into_inner();
         let header = stream
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("missing header"))?;
+        if member == (header.method == "salvage") {
+            return Err(Status::permission_denied("unknown member"));
+        }
         if header.method == "handoff" {
             self.0.links.seen.lock().unwrap().leave(sender);
-        } else {
+        } else if member {
             self.note_inbound_peer(sender)
         }
         if header.method == "snapshot" {
@@ -262,6 +271,10 @@ impl Mesh for Node {
             }
             "handoff" => {
                 crate::codec::to_vec(&self.handoff_copy(record).await.map_err(io_to_status)?)
+            }
+            "salvage" => {
+                let taken = self.salvage(vec![record]).await.map_err(io_to_status)?;
+                crate::codec::to_vec(&taken[0])
             }
             _ => return Err(invalid("unknown upload")),
         }
@@ -390,6 +403,14 @@ impl Mesh for Node {
             }));
         }
         let roster = self.0.links.store.roster();
+        if p.method == "salvage" && self.removed_member(&key) {
+            let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
+            let taken = self.salvage(records).await.map_err(io_to_status)?;
+            return Ok(Response::new(Packet {
+                method: String::new(),
+                data: crate::codec::to_vec(&taken).map_err(failed)?,
+            }));
+        }
         if !roster.peers.values().any(|p| p.key == key) {
             return Err(Status::permission_denied("unknown member"));
         }
@@ -425,6 +446,26 @@ impl Node {
         if ms > 0 && windows > 0 {
             sleep(Duration::from_millis(ms * windows as u64)).await;
         }
+    }
+    // A removed node may hand over what it holds; its copies count from here on like first copies of this node.
+    fn removed_member(&self, key: &Vec<u8>) -> bool {
+        let roster = self.0.links.store.roster();
+        roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
+    }
+    async fn salvage(&self, records: Vec<Record>) -> Result<Vec<std::result::Result<(), String>>> {
+        if records.len() > PARITY_PAGE {
+            return Err(err("too many records to take over"));
+        }
+        let taken = join_all(records.into_iter().map(|r| self.handoff_copy(r))).await;
+        let mut replies = Vec::with_capacity(taken.len());
+        for result in taken {
+            match result {
+                // This node cannot take rows now; another one may.
+                Err(e) if is_transport_error(&e) => return Err(e),
+                other => replies.push(other.map_err(|e| e.to_string())),
+            }
+        }
+        Ok(replies)
     }
     pub(super) async fn confirm_member(&self, id: u64) -> Result<bool> {
         self.0

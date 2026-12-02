@@ -179,6 +179,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS spread(slot INTEGER PRIMARY KEY REFERENCES records(slot) ON DELETE CASCADE,known_holders TEXT);
             CREATE TABLE IF NOT EXISTS __murm_repair_view(id INTEGER PRIMARY KEY, view BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
             ").map_err(err)?;
@@ -1409,6 +1410,46 @@ impl Target {
             fs::remove_file(self.dir.join(slot.to_string()))?
         }
         Ok(())
+    }
+    /// Handing over to the mesh: what is done (up to this slot) and how many rows nobody could take.
+    pub fn handover(&self) -> Result<(i64, u64)> {
+        self.db
+            .query_row("SELECT slot,failed FROM __murm_handover", [], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+            })
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(err)
+    }
+    pub fn set_handover(&self, slot: i64, failed: u64) -> Result<()> {
+        self.db
+            .execute(
+                "REPLACE INTO __murm_handover VALUES(1,?,?)",
+                params![slot, failed as i64],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+    pub fn not_handed_over(&self) -> Result<u64> {
+        let (slot, failed) = self.handover()?;
+        let mut rest: u64 = self
+            .db
+            .query_row(
+                "SELECT count(*) FROM records WHERE deleted IS NULL AND slot>?",
+                [slot],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
+            .map_err(err)?;
+        for relation in self.tables.values().filter(|t| t.compact) {
+            let sql = format!("SELECT count(*) FROM {} WHERE _rowid_ < ?", relation.table);
+            rest += self
+                .db
+                .query_row(&sql, [i64::MIN / 2], |r| {
+                    r.get::<_, i64>(0).map(|n| n as u64)
+                })
+                .map_err(err)?;
+        }
+        Ok(rest + failed)
     }
     pub fn expire(&mut self) -> Result<()> {
         let tx = self.db.transaction().map_err(err)?;

@@ -1561,6 +1561,39 @@ impl Store {
             *known = version.max(*known);
         }
     }
+    pub(crate) fn version_of(&self, peer: u64) -> u64 {
+        self.rosters
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .copied()
+            .unwrap_or(0)
+    }
+    /// A member that named a newer member list than the given one.
+    pub(crate) fn newer_than(&self, version: u64) -> Option<u64> {
+        let rosters = self.rosters.lock().unwrap();
+        let newest = rosters.iter().max_by_key(|(_, version)| **version);
+        newest
+            .filter(|(_, newest)| **newest > version)
+            .map(|(peer, _)| *peer)
+            // A list this node has taken over in the meantime.
+            .or((self.roster().version() > version).then_some(0))
+    }
+    // Members and log move on their own: compare and replace under the lock that apply holds.
+    pub(crate) fn seed_newer(&self, r: Roster, index: u64) -> Result<bool> {
+        let mut c = self.meta.lock().unwrap();
+        let through = meta::<u64>(&c, "roster_through")?.unwrap_or(0);
+        let applied = applied(&c)?.0.map_or(0, |id| id.index);
+        if index < through.max(applied) || r.version() <= self.roster().version() {
+            return Ok(false);
+        }
+        let tx = c.transaction().map_err(err)?;
+        set(&tx, "roster", &r)?;
+        set(&tx, "roster_through", &index)?;
+        tx.commit().map_err(err)?;
+        *self.roster.write().unwrap() = Arc::new(r);
+        Ok(true)
+    }
     pub(crate) fn membership_index(&self) -> Result<u64> {
         let c = self.meta.lock().unwrap();
         Ok(meta::<u64>(&c, "roster_through")?
