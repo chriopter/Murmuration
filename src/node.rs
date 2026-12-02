@@ -2081,6 +2081,23 @@ impl Node {
         limit: usize,
         hint_nodes: &[&str],
     ) -> Result<StrayQueryResult> {
+        let known = self.0.links.store.roster().version();
+        let mut page = self
+            .query_members(table, where_sql, params, order_by, limit, hint_nodes)
+            .await?;
+        // Somebody who was asked knows members this node does not: one of them may hold more rows.
+        page.complete &= self.0.links.store.newer_than(known).is_none();
+        Ok(page)
+    }
+    async fn query_members(
+        &self,
+        table: &str,
+        where_sql: &str,
+        params: &[crate::Value],
+        order_by: &str,
+        limit: usize,
+        hint_nodes: &[&str],
+    ) -> Result<StrayQueryResult> {
         use crate::query::Query;
         if !matches!(self.0.cfg.table(table), crate::Table::Stray { .. }) {
             return Err(err("expected stray table"));
@@ -2366,7 +2383,7 @@ impl Node {
         if let Some(e) = failure {
             return Err(e);
         }
-        if incomplete {
+        if incomplete || self.0.links.store.newer_than(roster.version()).is_some() {
             return Err(not_connected("incomplete file lookup"));
         }
         Err(not_found("file not found on reachable holders"))
@@ -2494,7 +2511,8 @@ impl Node {
         if let Some(error) = unavailable {
             return Err(error);
         }
-        if incomplete {
+        // The peers that answered name the member list they know.
+        if incomplete || self.0.links.store.newer_than(roster.version()).is_some() {
             return Err(not_connected("incomplete row lookup"));
         }
         Ok(None)
@@ -2525,6 +2543,7 @@ impl Node {
         }
     }
     async fn remote_delete_source(&self, id: &str, hints: &[u64]) -> Result<(Record, Vec<u64>)> {
+        let known = self.0.links.store.roster().version();
         let (peers, incomplete) = self.point_peers(id, hints, usize::MAX);
         let mut unavailable = None;
         for group in peers.chunks(POINT_PROBES) {
@@ -2546,7 +2565,7 @@ impl Node {
             }
         }
         Err(unavailable.unwrap_or_else(|| {
-            if incomplete {
+            if incomplete || self.0.links.store.newer_than(known).is_some() {
                 not_connected("incomplete delete lookup")
             } else {
                 not_found("row ID not found on reachable holders")
@@ -4105,6 +4124,78 @@ async fn a_node_follows_a_leader_that_is_not_in_its_member_list() {
         .execute_synced("INSERT INTO while_away VALUES(1)", &[])
         .await
         .unwrap();
+    for n in followers.iter().chain([&leader, &joined]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_member_list_makes_no_row_absent() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "b"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let reader = &followers[1];
+    let old = (*reader.0.links.store.roster()).clone();
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "joined".into();
+    cfg.node.data_dir = leader.0.cfg.node.data_dir.with_file_name("joined");
+    let token = leader.invite().await.unwrap();
+    let joined = Node::join(cfg, &token).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while reader.0.links.store.roster().peers.len() != 4
+            || [&leader, reader, &joined]
+                .iter()
+                .any(|n| n.live_members().len() != 4)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let row = Row {
+        id: "kept".into(),
+        value: "body".into(),
+        blob: None,
+    };
+    joined
+        .put_stray("mail", row.clone(), &["joined"])
+        .await
+        .unwrap();
+    let all = |n: &Node| {
+        let n = n.clone();
+        async move { n.query_stray("mail", "", &[], "id", 10, &[]).await }
+    };
+    // As after a split in which that node joined.
+    for round in 0..5 {
+        reader.0.links.store.seed(old.clone(), None).unwrap();
+        let answer = match round {
+            0 | 1 => reader.get_stray_from("mail", "kept", &[]).await,
+            2 => all(reader).await.map(|page| {
+                page.rows
+                    .into_iter()
+                    .next()
+                    .or((!page.complete).then(|| row.clone()))
+            }),
+            3 => match reader.open_stray_file_from("mail", "kept", None).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+                Ok(_) => unreachable!(),
+            },
+            _ => match reader.delete_stray("mail", "kept").await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                other => other.map(|_| Some(row.clone())),
+            },
+        };
+        match answer {
+            Ok(found) => assert_eq!(found, Some(row.clone()), "absent in round {round}"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}"),
+        }
+    }
+    // A node whose list is current still answers definitely.
+    assert_eq!(
+        leader.get_stray_from("mail", "none", &[]).await.unwrap(),
+        None
+    );
+    assert!(all(&leader).await.unwrap().complete);
     for n in followers.iter().chain([&leader, &joined]) {
         n.stop().await.unwrap();
     }
