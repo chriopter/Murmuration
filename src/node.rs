@@ -1789,7 +1789,7 @@ impl Node {
         let mut pending: Vec<usize> = (0..what.len()).collect();
         let mut refused = Vec::new();
         let mut last = not_connected("no member to hand over to");
-        let (mut answered, mut too_late) = (0, 0);
+        let (mut answered, mut too_late, asked) = (0, 0, members.len());
         for id in members {
             let link = match self.0.links.get(id) {
                 Ok(link) => link,
@@ -1837,7 +1837,9 @@ impl Node {
                 left: pending,
             });
         }
-        if too_late > 0 {
+        // Over for good only when most members it knows say so: one member with a fast clock, while the others
+        // are away for a moment, does not end it.
+        if too_late * 2 > asked {
             return Err(err(TOO_LATE));
         }
         Err(last)
@@ -5103,6 +5105,44 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
     );
     assert_eq!(leader.get_stray_from("mail", "gone", &[]).await.unwrap(), None);
     for n in [z, a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_member_that_says_too_late_does_not_end_the_handover() {
+    // One member's clock runs ahead and says the removal is too long ago; the others are away for a moment.
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["a", "b", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [a, b, z] = &followers[..] else { panic!() };
+    z.put_stray("mail", test_row("only"), &["z"]).await.unwrap();
+    {
+        let mut tasks = z.0.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 7, "launch starts other tasks now");
+        tasks.remove(2).abort();
+    }
+    remove_unheard(&leader, z, &leader).await;
+    timeout(Duration::from_secs(10), async {
+        while leader.0.links.store.roster().peers.contains_key(&z.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut roster = (*leader.0.links.store.roster()).clone();
+    roster.age_removals(24 * 3600);
+    leader.0.links.store.seed(roster, None).unwrap();
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+    let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
+    assert!(
+        matches!(&handed, Ok(Err(e)) if !e.to_string().contains(TOO_LATE)),
+        "{handed:?}"
+    );
+    for n in [z, &leader] {
         n.stop().await.unwrap();
     }
 }
