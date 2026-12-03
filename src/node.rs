@@ -5109,6 +5109,66 @@ async fn members_that_say_too_late_end_the_handover_though_one_is_away() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_holder_holds_back_only_its_own_rows() {
+    // The leader takes in z's rows. One holder (a) takes calls but never answers; the rows it holds wait, the
+    // others (held by b, and a delete) are taken in within the removed node's own deadline.
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["a", "b", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [a, b, z] = &followers[..] else { panic!() };
+    a.put_stray("mail", test_row("at-a"), &["a"]).await.unwrap();
+    b.put_stray("mail", test_row("at-b"), &["b"]).await.unwrap();
+    b.put_stray("mail", test_row("deleted"), &["b"]).await.unwrap();
+    b.delete_stray("mail", "deleted").await.unwrap();
+    let lookup = |n: &Node, id: &'static str| {
+        let n = n.clone();
+        async move { n.with_target(move |t| t.lookup(id)).await.unwrap().unwrap() }
+    };
+    let records = vec![
+        lookup(a, "mail\0at-a").await,
+        lookup(b, "mail\0at-b").await,
+        lookup(b, "mail\0deleted").await,
+    ];
+    assert!(records[2].deleted.is_some());
+    remove_unheard(&leader, z, &leader).await;
+    timeout(Duration::from_secs(10), async {
+        while leader.0.links.store.roster().peers.contains_key(&z.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // From now on a swallows what the leader sends it.
+    let to_a = leader.0.links.get(a.id()).unwrap();
+    to_a.lost[0].store(1000, std::sync::atomic::Ordering::Relaxed);
+    let started = Instant::now();
+    let answer = z
+        .0
+        .links
+        .get(leader.id())
+        .unwrap()
+        .call::<_, Vec<Salvaged>>("salvage", &records)
+        .await;
+    let took = started.elapsed();
+    to_a.lost[0].store(0, std::sync::atomic::Ordering::Relaxed);
+    let answer = answer.unwrap_or_else(|e| panic!("no answer after {took:?}: {e}"));
+    assert!(
+        matches!(
+            &answer[..],
+            [Salvaged::Elsewhere(_), Salvaged::Taken, Salvaged::Taken]
+        ),
+        "{answer:?}"
+    );
+    assert!(took < Duration::from_secs(8), "answered after {took:?}");
+    assert_eq!(live_copies(&leader, "at-a"), 0, "took in a row whose holder did not answer");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
     // z held a copy of a row whose holder is a. The row is deleted at a after z was cut off and removed; z's copy
     // arrives late at the leader, which never held the row and has no tombstone for it. Had the leader taken it
@@ -5117,11 +5177,15 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
         wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
     let (a, z) = (&followers[0], &followers[1]);
     a.put_stray("mail", test_row("gone"), &["a"]).await.unwrap();
-    let copy: Record = a
-        .with_target(|t| t.lookup("mail\0gone"))
-        .await
-        .unwrap()
-        .expect("a holds the row");
+    a.put_stray("mail", test_row("kept"), &["a"]).await.unwrap();
+    let held = |id: &'static str| async move {
+        a.with_target(move |t| t.lookup(id))
+            .await
+            .unwrap()
+            .expect("a holds the row")
+    };
+    let copy: Record = held("mail\0gone").await;
+    let kept: Record = held("mail\0kept").await;
     remove_unheard(&leader, z, &leader).await;
     a.delete_stray("mail", "gone").await.unwrap();
     let records = |n: &Node| {
@@ -5145,8 +5209,13 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
     // The leader's copies reach a late; meanwhile a's tombstone ends.
     let to_a = leader.0.links.get(a.id()).unwrap();
     to_a.copy_delay_ms.store(3000, std::sync::atomic::Ordering::Relaxed);
-    let taken = leader.salvage(&z.0.peer.key, vec![copy]).await;
-    assert!(matches!(taken.as_deref(), Ok([Salvaged::Taken])), "{taken:?}");
+    let taken = leader.salvage(&z.0.peer.key, vec![copy, kept]).await;
+    assert!(
+        matches!(taken.as_deref(), Ok([Salvaged::Taken, Salvaged::Taken])),
+        "{taken:?}"
+    );
+    // The row that was not deleted is taken in: the leader holds it.
+    assert_eq!(live_copies(&leader, "kept"), 1, "a row its holders still have was not taken in");
     a.connection()
         .unwrap()
         .execute(

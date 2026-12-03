@@ -642,6 +642,8 @@ impl Node {
         // A row deleted since its holders last saw this copy must not come back through it, however late it
         // arrives: what its current holders say decides, before it is taken in.
         let verdicts = self.deleted_at_holders(&records).await;
+        // Asking took time: the removal may be too long ago by now, or this node an older copy.
+        self.may_take_from(from)?;
         // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved here, and
         // another member may take it.
         let taken = join_all(records.into_iter().zip(verdicts).map(|(r, verdict)| async move {
@@ -665,29 +667,49 @@ impl Node {
         }
         Ok(taken)
     }
-    /// For each live record: whether one of the other current holders of its row holds a tombstone for it. A
-    /// holder that cannot be asked leaves it unknown. Tombstones handed over and rows held here already are
-    /// judged by `first_copy` itself.
+    /// For each live record: whether this node or one of the other current holders of its row holds a tombstone
+    /// for it. A holder out of reach, or that does not answer within `HOLDER_ASK`, leaves only the rows it holds
+    /// unknown: well within the removed node's own deadline for the whole request, so the other rows are taken in
+    /// and answered. Tombstones handed over are judged by `first_copy` itself.
     async fn deleted_at_holders(&self, records: &[Record]) -> Vec<Holders> {
+        let live = self.live_members();
+        let mut verdicts: Vec<Holders> = records.iter().map(|_| Holders::NotDeleted).collect();
         let mut asked = BTreeMap::<u64, Vec<usize>>::new();
         for (i, r) in records.iter().enumerate() {
-            if r.deleted.is_none() {
-                for holder in self.ideal_holders(r) {
-                    if holder != self.id() {
-                        asked.entry(holder).or_default().push(i);
-                    }
+            if r.deleted.is_some() {
+                continue;
+            }
+            let id = r.row.id.clone();
+            if self
+                .with_target(move |t| t.lookup(&id))
+                .await
+                .is_ok_and(|here| here.is_some_and(|here| here.deleted.is_some()))
+            {
+                verdicts[i] = Holders::Deleted;
+                continue;
+            }
+            for holder in self.ideal_holders(r) {
+                if holder == self.id() {
+                    continue;
+                }
+                if live.contains(&holder) {
+                    asked.entry(holder).or_default().push(i);
+                } else if !matches!(verdicts[i], Holders::Unknown(_)) {
+                    verdicts[i] = Holders::Unknown(format!(
+                        "holder {holder} is out of reach: whether the row was deleted is unknown"
+                    ));
                 }
             }
         }
-        let mut verdicts: Vec<Holders> = records.iter().map(|_| Holders::NotDeleted).collect();
         let replies = join_all(asked.into_iter().map(|(holder, indices)| async move {
             let mut deleted = BTreeSet::new();
             for chunk in indices.chunks(crate::query::PAGE_LIMIT as usize) {
                 let ids: Vec<String> = chunk.iter().map(|&i| records[i].row.id.clone()).collect();
-                let reply: Result<Vec<String>> = async {
+                let reply: Result<Vec<String>> = timeout(HOLDER_ASK, async {
                     self.0.links.get(holder)?.call("deleted_ids", &ids).await
-                }
-                .await;
+                })
+                .await
+                .unwrap_or_else(|_| Err(timed_out("no answer in time")));
                 match reply {
                     Ok(ids) => deleted.extend(ids),
                     Err(e) => return (indices, Err(format!(
@@ -922,6 +944,9 @@ impl Node {
     }
 }
 
+// How long a member taking in a removed node's rows waits for one holder's answer: well below the 10 s the
+// removed node waits for the whole request.
+const HOLDER_ASK: Duration = Duration::from_secs(3);
 // What the current holders of a salvaged row say of it.
 enum Holders {
     NotDeleted,
