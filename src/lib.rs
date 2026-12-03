@@ -14,7 +14,7 @@ pub mod stray;
 mod synchronized;
 mod value;
 pub use config::{ClusterConfig, Config, NodeConfig, Parity, Peer, Table};
-pub use node::{Member, Node, StrayQueryResult};
+pub use node::{Member, Node, StrayQueryResult, SyncProgress};
 pub use rusqlite::types::Value;
 pub use stray::Row;
 pub use value::WriteResult;

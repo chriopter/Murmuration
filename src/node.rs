@@ -85,6 +85,20 @@ pub struct StrayQueryResult {
     pub rows: Vec<Row>,
     pub complete: bool,
 }
+/// How far this node's state is behind the leader. Raft's own commit index on a follower only counts entries it
+/// already has, so a follower that receives nothing looks caught up by it; `leader_committed` is what the leader
+/// last said it had committed, with any append or heartbeat this node accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncProgress {
+    /// Log index applied here.
+    pub applied: u64,
+    /// Committed index the leader last reported (on the leader: its own).
+    pub leader_committed: u64,
+    /// `leader_committed - applied`, 0 if not behind.
+    pub behind: u64,
+    /// Since the leader was last heard (a follower), or since a majority last answered (the leader).
+    pub leader_heard: Option<Duration>,
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
     pub id: u64,
@@ -869,6 +883,29 @@ impl Node {
     pub fn leaving(&self) -> bool {
         self.0.links.store.roster().is_retired(self.id())
             || self.0.removed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// See [`SyncProgress`].
+    pub fn sync_progress(&self) -> SyncProgress {
+        use openraft::Instant as _;
+        let metrics = self.0.raft.metrics();
+        let m = metrics.borrow_watched();
+        let applied = m.last_applied.as_ref().map_or(0, |id| id.index);
+        let committed = |id: &Option<_>| {
+            id.as_ref()
+                .map_or(0, |id: &openraft::type_config::alias::LogIdOf<C>| id.index)
+        };
+        let leader_committed = committed(&m.cluster_committed).max(committed(&m.local_committed));
+        let leader_heard = if m.current_leader == Some(self.id()) {
+            m.last_quorum_acked.as_ref().map(|at| at.elapsed())
+        } else {
+            m.last_leader_contact.as_ref().map(|at| at.elapsed())
+        };
+        SyncProgress {
+            applied,
+            leader_committed,
+            behind: leader_committed.saturating_sub(applied),
+            leader_heard,
+        }
     }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
@@ -9001,6 +9038,81 @@ async fn a_leader_tries_a_stopped_peer_with_pauses_and_takes_it_back_at_once() {
     .expect("the restarted peer did not catch up within 3 s");
     eprintln!("caught up {:?} after the last write", started.elapsed());
     for n in [&leader, &followers[0], &back] {
+        n.stop().await.unwrap();
+    }
+}
+
+// A follower that the leader cannot send to looks caught up by its own commit index: the leader's word tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_that_receives_no_entries_says_how_far_behind_it_is() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let slow = &followers[1];
+    timeout(Duration::from_secs(3), async {
+        while slow.sync_progress().behind != 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("not caught up at the start");
+    // Entries to it stall on the way; heartbeats, which carry the leader's commit index, still arrive.
+    leader
+        .0
+        .links
+        .get(slow.id())
+        .unwrap()
+        .entry_delay_ms
+        .store(60_000, Relaxed);
+    for i in 0..5 {
+        leader
+            .execute_synced(&format!("INSERT INTO t VALUES({i})"), &[])
+            .await
+            .unwrap();
+    }
+    let behind = timeout(Duration::from_secs(5), async {
+        loop {
+            let p = slow.sync_progress();
+            if p.behind >= 5 {
+                return p;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the follower does not say it is behind");
+    assert!(
+        behind
+            .leader_heard
+            .is_some_and(|d| d < Duration::from_secs(2)),
+        "{behind:?}"
+    );
+    // What the hub showed as lag: this node's own commit index minus what it applied. Nothing to apply, so 0.
+    let own = {
+        let metrics = slow.0.raft.metrics();
+        let m = metrics.borrow_watched();
+        let index = |id: Option<u64>| id.unwrap_or(0);
+        index(m.local_committed.as_ref().map(|id| id.index))
+            .saturating_sub(index(m.last_applied.as_ref().map(|id| id.index)))
+    };
+    assert_eq!(own, 0, "the follower's own commit index already showed it");
+    let leader_view = leader.sync_progress();
+    assert_eq!(leader_view.behind, 0, "{leader_view:?}");
+    assert_eq!(
+        behind.leader_committed, leader_view.leader_committed,
+        "{behind:?}"
+    );
+    leader
+        .0
+        .links
+        .get(slow.id())
+        .unwrap()
+        .entry_delay_ms
+        .store(0, Relaxed);
+    for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
 }

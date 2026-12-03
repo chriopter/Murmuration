@@ -150,6 +150,9 @@ pub(crate) struct Link {
     pub lost: Arc<[AtomicU64; 2]>,
     #[cfg(test)]
     pub stream_opens: Arc<Mutex<BTreeMap<u64, u64>>>,
+    // Milliseconds by which each append frame that carries entries is held back (heartbeats are not).
+    #[cfg(test)]
+    pub entry_delay_ms: Arc<AtomicU64>,
     // When the next append stream may be tried, after streams failed to open; shared by all clones.
     retry: Arc<Mutex<Retry>>,
     // A peer that answers again ends the wait at once.
@@ -679,6 +682,19 @@ impl RaftNetworkV2<C> for Link {
             let input = input.take_while(move |_| {
                 std::future::ready(current.as_ref().is_none_or(|s| !s.stale()))
             });
+            #[cfg(test)]
+            let input = {
+                let delay = self.entry_delay_ms.clone();
+                input.then(move |r| {
+                    let ms = delay.load(Ordering::Relaxed);
+                    async move {
+                        if ms > 0 && !r.entries.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                        }
+                        r
+                    }
+                })
+            };
             let packets = input.map(move |r| {
                 let word = seen.lock().unwrap().word();
                 Packet {
