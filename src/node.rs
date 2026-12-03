@@ -830,7 +830,11 @@ impl Node {
         use openraft::error::{LinearizableReadError, RaftError};
         tokio::select! {
             read = self.0.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex) => match read {
-                Ok(read) => Ok(read.log_id().index),
+                Ok(read) => {
+                    #[cfg(test)]
+                    rpc::HIDE_INVITES.lock().unwrap().remove(&self.id());
+                    Ok(read.log_id().index)
+                }
                 Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
                     Err(retry_write(format!("forward to leader: {f}")))
                 }

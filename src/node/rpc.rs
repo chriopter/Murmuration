@@ -543,6 +543,10 @@ impl Node {
     // The joining key signed its member record, and the invite it came with is valid here (or admitted it shortly
     // before: a spent invite still serves the join it admitted, tried again after a lost answer, and no other).
     fn join_is_signed(&self, peer: &crate::Peer, signature: &[u8], invite: &[u8]) -> bool {
+        #[cfg(test)]
+        if HIDE_INVITES.lock().unwrap().contains(&self.id()) {
+            return false;
+        }
         let roster = self.0.links.store.roster();
         let now = crate::auth::now();
         (roster.valid_invite(invite, now) || roster.same_admission(peer.id, invite, now))
@@ -775,11 +779,17 @@ impl Node {
             // A join a member received and sends on: checked again here, admitted only by the leader.
             "admit" => {
                 let (peer, signature, invite, fresh): (crate::Peer, Vec<u8>, Vec<u8>, bool) = arg!();
-                if !self.join_is_signed(&peer, &signature, &invite) {
-                    return Err(crate::refused("identity mismatch"));
-                }
+                // Only the leader judges the invite: a member that does not lead may not have applied it yet.
                 if self.leader() != Some(self.id()) {
                     return Err(super::retry_write("forward to leader: not the leader"));
+                }
+                if !self.join_is_signed(&peer, &signature, &invite) {
+                    // A leader just elected may not have applied the invite yet: refused for good only once it
+                    // applied everything it committed.
+                    self.leader_read_index().await?;
+                    if !self.join_is_signed(&peer, &signature, &invite) {
+                        return Err(crate::refused("identity mismatch"));
+                    }
                 }
                 reply!(self.admit(peer, invite, fresh).await?)
             }
