@@ -6992,6 +6992,8 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
     .unwrap();
     for sql in [
         "CREATE TABLE ops(id TEXT PRIMARY KEY)",
+        // A column that would skip a duplicate on its own: INSERT OR ABORT overrides it.
+        "CREATE TABLE skips(id TEXT PRIMARY KEY ON CONFLICT IGNORE)",
         "CREATE TABLE acct(n INTEGER)",
         "INSERT INTO acct VALUES(0)",
     ] {
@@ -7009,20 +7011,30 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
             ("UPDATE acct SET n = n + 1".to_owned(), Vec::new()),
         ])
     };
-    // SPEC: the id first, a plain INSERT; the second run fails on it and changes nothing.
-    run("INSERT INTO ops(id) VALUES('op-1')").await.unwrap();
-    let Err(again) = run("INSERT INTO ops(id) VALUES('op-1')").await else {
+    // SPEC: the id first, with INSERT OR ABORT; the second run fails on it and changes nothing.
+    run("INSERT OR ABORT INTO ops(id) VALUES('op-1')").await.unwrap();
+    let Err(again) = run("INSERT OR ABORT INTO ops(id) VALUES('op-1')").await else {
         panic!("the same write ran twice");
     };
     assert!(again.to_string().contains("UNIQUE"), "{again}");
     assert_eq!(balance(), 1);
+    // Also on a column declared ON CONFLICT IGNORE.
+    for _ in 0..2 {
+        let _ = run("INSERT OR ABORT INTO skips(id) VALUES('op-3')").await;
+    }
+    assert_eq!(balance(), 2);
+    // Without OR ABORT that column skips the duplicate, and the increment runs again.
+    for _ in 0..2 {
+        run("INSERT INTO skips(id) VALUES('op-4')").await.unwrap();
+    }
+    assert_eq!(balance(), 4);
     // What the SPEC said before: with ON CONFLICT DO NOTHING the second run increments again.
     for _ in 0..2 {
         run("INSERT INTO ops(id) VALUES('op-2') ON CONFLICT DO NOTHING")
             .await
             .unwrap();
     }
-    assert_eq!(balance(), 3);
+    assert_eq!(balance(), 6);
     node.stop().await.unwrap();
 }
 

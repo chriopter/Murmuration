@@ -228,10 +228,10 @@ Local tables (`local.db`), each node's private key and its config file. A node a
 
 Operational rules:
 
-- **One version:** every member runs the same Murmur version. Mixed versions are not supported, so there are no rolling updates: a new version goes on all nodes together.
+- **One version:** every member runs the same Murmur version. Mixed versions are not supported, so there are no rolling updates: a new version goes on all nodes together. Stop all nodes only when no node joined in the last 5 minutes.
 - **Lost disk or backup:** a node that lost its data dir, or whose data dir was restored from a backup or VM snapshot, cannot come back as itself. Run `murmur remove <id>`, then join it with a new key and an empty data dir. Its key alone is of no use.
 - **Founder backup:** a copy of the first node, taken while it was the only member, cannot be detected. Started, it runs a second mesh of its own. Never start one.
-- **Unknown outcome:** a synced write that fails with `TimedOut` may have run (also one the leader confirmed that this follower could not apply in time). It may also still run later, so a read that does not show it proves nothing. Send it again only if it is idempotent: the first statement of the transaction a plain `INSERT` of a client-chosen id into a `UNIQUE` column (not `ON CONFLICT DO NOTHING`), so a second run fails and changes nothing. `NotConnected` and `WouldBlock` mean it did not run.
+- **Unknown outcome:** a synced write that fails with `TimedOut` may have run (also one the leader confirmed that this follower could not apply in time). It may also still run later, so a read that does not show it proves nothing. Send it again only if it is idempotent: the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with a client-chosen id, `ops` declared `CREATE TABLE ops(id TEXT PRIMARY KEY)`, so a second run fails and changes nothing (`OR ABORT` also holds if the column says `ON CONFLICT IGNORE`; `ON CONFLICT DO NOTHING` does not). `NotConnected` and `WouldBlock` mean it did not run.
 - **Local reads can lag:** a read sees what this node has applied. Call `read_barrier()` first when it must see every write confirmed anywhere.
 - **Refused for good:** `start` and `join` return `PermissionDenied` when no retry can help (older copy, removed node, lost disk, spent or expired invite). Do not restart in a loop; tell the operator. `Node::fault()` says why a running node stopped on its own.
 - **Removed nodes:** tombstones stay 48 hours after a removal. A removed node may come back with its data dir for 23 hours; after that only with a new key and an empty data dir.
@@ -239,6 +239,15 @@ Operational rules:
 - **Failure detection:** every node suspected a dead member after 2.6–3.3 s, measured in one process on one machine with 20 and 40 members; not yet measured in the cloud. Suspicion only changes the order in which reads and copies try members, never membership or copies.
 
 </details>
+
+## Pilot operating rules
+
+- A removed or lost node rejoins with a new key and an empty data dir, never with an old data dir (backup, VM snapshot, removed node).
+- One membership change at a time. After `TimedOut`, check `members()`, then repeat a removal only with `remove_id(id, generation)`.
+- No name reuse during recovery.
+- Keep clocks on NTP. A large clock correction is an incident.
+- Update by stopping all nodes, only when no node joined in the last 5 minutes. No rolling updates.
+- Limits (SPEC): elections take about 6 s, up to about 100 nodes, clock skew well under 25 h, and lost or restored disks never return.
 
 ## Development
 
