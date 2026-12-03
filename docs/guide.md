@@ -52,7 +52,7 @@ parity.zones = 2         # in at least 2 zones
 | Invite | any node | `murmur invite` prints a token: single use, valid 24 h |
 | Join | new server | `murmur join <token>`; it catches up on its own |
 | Restart a node | that node | `murmur leave`, then `murmur start` |
-| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates |
+| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First make sure no node joined in the last 5 minutes |
 | Retire a dead node | any node | `murmur remove <id>` |
 | Replace a lost or restored disk | any node, then that server | `murmur remove <id>`, then `murmur join <token>` with a new key and an empty `data_dir` |
 
@@ -93,7 +93,7 @@ let node = Node::found(cfg).await?;        // First node of a new mesh
 
 Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart a node with its saved roster.
 
-All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run, or may still run later: a read that does not show it proves nothing. Send it again only if running it twice does no harm, for example with an id chosen by the client in a `UNIQUE` column of the same transaction, so that the second run fails or does nothing. That includes a write the leader confirmed but this follower could not apply within 5 s, and a write whose leader stopped while committing it. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone, a removal more than 23 hours ago, an invite from a leader this data dir does not know, an invite that is spent or expired): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
+All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run, or may still run later: a read that does not show it proves nothing. Send it again only if running it twice does no harm: make the first statement of the transaction a plain `INSERT` of an id chosen by the client into a `UNIQUE` column (no `ON CONFLICT`), so that a second run fails on it and, all or nothing, changes nothing. That includes a write the leader confirmed but this follower could not apply within 5 s, and a write whose leader stopped while committing it. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone, a removal more than 23 hours ago, an invite from a leader this data dir does not know, an invite that is spent or expired): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
 
 ### Synced: unique and ordered
 
