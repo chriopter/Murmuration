@@ -7363,7 +7363,9 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
     .await
     .unwrap();
     for sql in [
-        "CREATE TABLE ops(id TEXT PRIMARY KEY)",
+        "CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)",
+        // What the example said before: a TEXT PRIMARY KEY of an ordinary table takes NULL, every one distinct.
+        "CREATE TABLE nullable(id TEXT PRIMARY KEY)",
         // A column that would skip a duplicate on its own: INSERT OR ABORT overrides it.
         "CREATE TABLE skips(id TEXT PRIMARY KEY ON CONFLICT IGNORE)",
         "CREATE TABLE acct(n INTEGER)",
@@ -7390,6 +7392,12 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
     };
     assert!(again.to_string().contains("UNIQUE"), "{again}");
     assert_eq!(balance(), 1);
+    // A receipt without an id is refused, and the write changes nothing.
+    let Err(null) = run("INSERT OR ABORT INTO ops(id) VALUES(NULL)").await else {
+        panic!("a receipt without an id was taken");
+    };
+    assert!(null.to_string().contains("NOT NULL"), "{null}");
+    assert_eq!(balance(), 1);
     // Also on a column declared ON CONFLICT IGNORE.
     for _ in 0..2 {
         let _ = run("INSERT OR ABORT INTO skips(id) VALUES('op-3')").await;
@@ -7407,6 +7415,13 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
             .unwrap();
     }
     assert_eq!(balance(), 6);
+    // Without NOT NULL both runs with a NULL id are taken, and the increment runs twice.
+    for _ in 0..2 {
+        run("INSERT OR ABORT INTO nullable(id) VALUES(NULL)")
+            .await
+            .unwrap();
+    }
+    assert_eq!(balance(), 8);
     node.stop().await.unwrap();
 }
 
