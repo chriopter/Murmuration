@@ -126,6 +126,8 @@ struct Inner {
     read_done: Mutex<ReadDone>,
     // Told by a member that the mesh has removed this node.
     removed: std::sync::atomic::AtomicBool,
+    // A removed node's handover is under way and has not ended (nor been given up).
+    handing_over: std::sync::atomic::AtomicBool,
     // Leaves under way on this node; while one is, it does not count as a voter that stays.
     departing: std::sync::atomic::AtomicUsize,
     links: Links,
@@ -555,6 +557,7 @@ impl Node {
             read_started: Default::default(),
             read_done: Mutex::new((0, Ok(0))),
             removed: Default::default(),
+            handing_over: Default::default(),
             departing: Default::default(),
             links,
             raft,
@@ -847,6 +850,14 @@ impl Node {
     /// set, and its kind is `PermissionDenied`: starting the same data dir again is refused too. The cases: its
     /// data dir turned out to be an older copy (the text is the one start gives), or it was removed from the mesh
     /// and has handed over the rows only it held (the text begins with the one start gives).
+    /// While this node, removed from the mesh, still hands over what only it holds: how many rows (deletes
+    /// included) are left. Its owner should keep it running meanwhile; `fault` tells when it has ended.
+    pub async fn handover_pending(&self) -> Option<u64> {
+        if !self.0.handing_over.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        self.with_target(|t| t.not_handed_over()).await.ok()
+    }
     pub fn fault(&self) -> Option<std::io::Error> {
         self.0.fault.get().map(refused)
     }
@@ -1623,15 +1634,21 @@ impl Node {
             return;
         }
         let node = self.clone();
+        self.0
+            .handing_over
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let job = tokio::spawn(async move {
             let mut pause = Duration::from_secs(1);
             let refused = loop {
                 match node.hand_over_removed().await {
                     Ok(refused) => break refused,
-                    Err(e) if e.to_string().contains(TOO_LATE) => {
+                    Err(e) if is_too_late(&e) => {
                         tracing::error!(%e, "the members take nothing from this node any more");
                         // Nothing more can leave: its owner may stop it, and learns why the rest stayed.
                         node.handover_fault(Some(e.to_string())).await;
+                        node.0
+                            .handing_over
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         return;
                     }
                     Err(e) => {
@@ -1647,8 +1664,43 @@ impl Node {
                 format!("{refused} of them contradict a row with the same id at the members and were given up")
             }))
             .await;
+            node.0
+                .handing_over
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         });
         self.0.tasks.lock().unwrap().push(job);
+    }
+    // A removed node asks a member for the members of now (its own list stopped at its removal), so that it can
+    // hand over to a member that joined meanwhile, and count the members of now when they say it is too late.
+    async fn refresh_removed_roster(&self) {
+        let roster = self.0.links.store.roster();
+        let mut members = self.live_members();
+        members.extend(roster.peers.keys().filter(|id| !members.contains(id)).copied().collect::<Vec<_>>());
+        members.retain(|id| *id != self.id());
+        for id in members {
+            let reply = timeout(Duration::from_secs(2), async {
+                self.0
+                    .links
+                    .get(id)?
+                    .call::<_, (Roster, u64)>("removal_roster", &())
+                    .await
+            })
+            .await;
+            if let Ok(Ok((roster, index))) = reply {
+                let store = self.0.links.store.clone();
+                match tokio::task::spawn_blocking(move || store.seed_newer(roster, index)).await {
+                    Ok(Ok(true)) => tracing::info!(id, "took over the members of now"),
+                    Ok(Err(e)) => tracing::warn!(%e, "members of now not saved"),
+                    _ => {}
+                }
+                return;
+            }
+        }
+    }
+    /// Whether removed member `id` may still come back with its data dir or hand over what it holds.
+    async fn return_open(&self, id: u64) -> Result<bool> {
+        let removals = self.0.links.store.roster().removals();
+        self.with_target(move |t| t.return_open(&removals, id)).await
     }
     // What the owner of a removed node learns once it hands over no more, in the words of a start of this data dir.
     async fn handover_fault(&self, why: Option<String>) {
@@ -1668,6 +1720,8 @@ impl Node {
     // The number of rows no member could take, once everything else is handed over.
     async fn hand_over_removed(&self) -> Result<u64> {
         self.index_standalone_rows().await?;
+        // Members may have been replaced while this node was cut off: offer to those of now.
+        self.refresh_removed_roster().await;
         let (mut slot, mut failed) = self.with_target(|t| t.handover()).await?;
         let mut retried = None;
         // First every row once, from the saved point on; rows no member keeps yet are noted and tried again at
@@ -1809,7 +1863,7 @@ impl Node {
                     last = err("incomplete handover reply");
                     continue;
                 }
-                Err(e) if e.to_string().contains(TOO_LATE) => {
+                Err(e) if is_too_late(&e) => {
                     too_late += 1;
                     continue;
                 }
@@ -1844,7 +1898,7 @@ impl Node {
         // Over for good only when most members it knows say so: one member with a fast clock, while the others
         // are away for a moment, does not end it.
         if too_late * 2 > asked {
-            return Err(err(TOO_LATE));
+            return Err(crate::node::too_late());
         }
         Err(last)
     }
@@ -3542,6 +3596,9 @@ impl Node {
                 )));
             }
             slot = k;
+            // Handed over up to here: what lies before may be let go and its tombstones expire, also if this
+            // leave fails and the node stays retired.
+            self.with_target(move |t| t.set_handover(k, 0, &[])).await?;
             tokio::task::yield_now().await;
         }
     }
@@ -3671,6 +3728,22 @@ const MARK_INTERVAL: Duration = Duration::from_secs(30);
 const REMOVED: &str = "removed from the mesh; join again with a new token";
 // A member's refusal of what a node removed too long ago still holds.
 const TOO_LATE: &str = "removed more than 23 hours ago: rows deleted since then would come back";
+/// A member's refusal of what a removed node hands over because its return window is over: typed, so that no
+/// other error that happens to say the same can count as one, also when it comes over the wire.
+#[derive(Debug)]
+pub(crate) struct TooLate;
+impl std::fmt::Display for TooLate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TOO_LATE)
+    }
+}
+impl std::error::Error for TooLate {}
+pub(crate) fn too_late() -> std::io::Error {
+    std::io::Error::other(TooLate)
+}
+pub(crate) fn is_too_late(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<TooLate>())
+}
 // What one offer of rows to the members came to.
 struct Offer {
     // Refused for good by a member: by index, with why.
@@ -3938,7 +4011,7 @@ impl Node {
         }
         if !fresh
             && roster.removed.contains(&peer.key)
-            && !crate::stray::may_return(&roster.removals(), peer.id)
+            && !self.return_open(peer.id).await?
         {
             return Err(refused(
                 "removed more than 23 hours ago: rows deleted since then would come back with this data dir; join with an empty one and a new key",
@@ -5059,10 +5132,11 @@ async fn a_row_no_member_keeps_holds_back_no_other() {
         .filter(|id| live_copies(&leader, id) + live_copies(a, id) == 0)
         .collect();
     assert!(arrived.is_ok(), "held back behind a row no member keeps: {missing:?}");
-    // The row nobody keeps is still z's to hand over, and counted so.
+    // The row nobody keeps is still z's to hand over, and counted so; its owner can see that it is pending.
     let left = z.with_target(|t| t.not_handed_over()).await.unwrap();
     assert_eq!(left, 1);
     assert!(z.fault().is_none());
+    assert_eq!(z.handover_pending().await, Some(1));
     for n in [z, a, &leader] {
         n.stop().await.unwrap();
     }
@@ -5100,7 +5174,7 @@ async fn members_that_say_too_late_end_the_handover_though_one_is_away() {
     b.stop().await.unwrap();
     let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
     assert!(
-        matches!(&handed, Ok(Err(e)) if e.to_string().contains(TOO_LATE)),
+        matches!(&handed, Ok(Err(e)) if is_too_late(e)),
         "{handed:?}"
     );
     for n in [z, a, &leader] {
@@ -5164,6 +5238,47 @@ async fn a_silent_holder_holds_back_only_its_own_rows() {
     assert!(took < Duration::from_secs(8), "answered after {took:?}");
     assert_eq!(live_copies(&leader, "at-a"), 0, "took in a row whose holder did not answer");
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_window_once_over_stays_over_when_the_clock_goes_back() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let z = &followers[1];
+    let mut cfg = z.0.cfg.clone();
+    cfg.node.listen = z.0.peer.addr;
+    z.stop().await.unwrap();
+    leader.remove("z").await.unwrap();
+    // A day after the removal by the leader's clock: too late.
+    let mut aged = (*leader.0.links.store.roster()).clone();
+    aged.age_removals(24 * 3600);
+    leader.0.links.store.seed(aged, None).unwrap();
+    let joined = Node::join(cfg.clone(), &leader.invite().await.unwrap()).await;
+    let refused = |joined: &Result<Node>| {
+        matches!(joined, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("23 hours"))
+    };
+    assert!(refused(&joined), "{:?}", joined.as_ref().map(|_| ()));
+    // The clock is set back a day: by it the removal is minutes old again.
+    struct SetBack;
+    impl Drop for SetBack {
+        fn drop(&mut self) {
+            crate::stray::CLOCK_SET.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _back = SetBack;
+    crate::stray::CLOCK_SET.store(-24 * 3600, std::sync::atomic::Ordering::Relaxed);
+    let joined = Node::join(cfg, &leader.invite().await.unwrap()).await;
+    let outcome = joined.as_ref().map(|_| ()).map_err(|e| e.to_string());
+    if let Ok(n) = joined {
+        n.stop().await.unwrap();
+    }
+    assert!(
+        matches!(&outcome, Err(e) if e.contains("23 hours")),
+        "came back with its data dir after its window had closed: {outcome:?}"
+    );
+    for n in [&followers[0], &leader] {
         n.stop().await.unwrap();
     }
 }
@@ -5237,6 +5352,79 @@ async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_counts_the_members_of_now() {
+    // z's own member list stopped at its removal: the leader, a and b. While z was cut off, a and b were removed
+    // and d joined. Of z's list only the leader answers; the members of now (leader and d) both say z's removal
+    // is too long ago: that ends it.
+    let (dir, leader, followers) = wan_cluster_configured(
+        &["a", "b", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [a, b, z] = &followers[..] else { panic!() };
+    z.put_stray("mail", test_row("only"), &["z"]).await.unwrap();
+    {
+        let mut tasks = z.0.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 7, "launch starts other tasks now");
+        tasks.remove(2).abort();
+    }
+    remove_unheard(&leader, z, &leader).await;
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "d".into();
+    cfg.node.data_dir = dir.path().join("d");
+    let d = Node::join(cfg, &leader.invite().await.unwrap()).await.unwrap();
+    let voter = |n: &Node| {
+        leader
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|id| id == n.id())
+    };
+    for gone in [a, b] {
+        gone.stop().await.unwrap();
+        timeout(Duration::from_secs(30), async {
+            while leader.remove(&gone.0.cfg.node.id).await.is_err() {
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("member not removed");
+        timeout(Duration::from_secs(30), async {
+            while !voter(&d) {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("d never became a voter");
+    }
+    for n in [&leader, &d] {
+        timeout(Duration::from_secs(10), async {
+            while n.0.links.store.roster().peers.contains_key(&z.id()) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut roster = (*n.0.links.store.roster()).clone();
+        roster.age_removals(24 * 3600);
+        n.0.links.store.seed(roster, None).unwrap();
+    }
+    assert!(!z.0.links.store.roster().peers.contains_key(&d.id()), "z knows d already");
+    let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
+    assert!(
+        matches!(&handed, Ok(Err(e)) if is_too_late(e)),
+        "{handed:?}"
+    );
+    for n in [z, &d, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_member_that_says_too_late_does_not_end_the_handover() {
     // One member's clock runs ahead and says the removal is too long ago; the others are away for a moment.
     let (_dir, leader, followers) = wan_cluster_configured(
@@ -5266,7 +5454,8 @@ async fn one_member_that_says_too_late_does_not_end_the_handover() {
     b.stop().await.unwrap();
     let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
     assert!(
-        matches!(&handed, Ok(Err(e)) if !e.to_string().contains(TOO_LATE)),
+        // Not over: the members away could not be reached, which says nothing of the removal.
+        matches!(&handed, Ok(Err(e)) if !is_too_late(e) && e.kind() == std::io::ErrorKind::NotConnected),
         "{handed:?}"
     );
     for n in [z, &leader] {
@@ -5297,7 +5486,7 @@ async fn custody_is_taken_only_within_the_return_window() {
     a.0.links.store.seed(roster, None).unwrap();
     let taken = a.salvage(&z.0.peer.key, records).await;
     assert!(
-        taken.as_ref().is_err_and(|e| e.to_string().contains(TOO_LATE)),
+        taken.as_ref().is_err_and(is_too_late),
         "{taken:?}"
     );
     assert_eq!(live_copies(a, "late"), 0, "took a row in after the window closed");

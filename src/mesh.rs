@@ -196,6 +196,8 @@ fn handshake_refused(status: &tonic::Status) -> bool {
 /// Set by a Murmur server on every error its handler returns (`Mesh::call`), and on nothing else: an error status that
 /// carries it is the handler's own answer, not a transport failure.
 pub(crate) const ANSWERED: &str = "answered";
+/// On a refusal: which one, where the caller acts on it (`too-late`: a removed node's return window is over).
+pub(crate) const REFUSAL: &str = "refusal";
 // The connection broke as soon as it was used (broken pipe, reset), before any answer.
 fn closed_at_once(status: &tonic::Status) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
@@ -313,6 +315,13 @@ impl Link {
     }
     pub(crate) fn handle_status(&self, status: tonic::Status) -> std::io::Error {
         self.note(status.metadata());
+        if status
+            .metadata()
+            .get(REFUSAL)
+            .is_some_and(|v| v.as_bytes() == b"too-late")
+        {
+            return crate::node::too_late();
+        }
         let error = status_err(status);
         if crate::is_transport_error(&error) {
             self.seen.lock().unwrap().evict(self.id);

@@ -437,17 +437,14 @@ async fn leave_finishes_only_once_a_member_keeps_each_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leave_finishes_only_once_a_member_keeps_each_delete() {
-    // The leaving node holds the delete of a row the others still hold live, and every other member fails to
-    // store a delete (a failing disk): the leave must not finish, or the row is back once it is gone.
-    let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\nparity.nodes=3").await;
+    // The leaving node holds the delete of a row another member still holds live, and every other member (the
+    // holders of the row once it is gone, and the one asked after them) fails to store a delete (a failing
+    // disk): the leave must not finish, or the row is back once it is gone.
+    let c = Cluster::configured(4, "[tables.queue]\ntype='stray'\nparity.nodes=2").await;
     let home = &c.nodes[1];
-    home.put_stray("queue", row(4), &[]).await.unwrap();
-    eventually(|| {
-        [0, 2]
-            .iter()
-            .all(|&i| count(&c.nodes[i], "SELECT count(*) FROM stray.queue") == 1)
-    })
-    .await;
+    home.put_stray("queue", row(4), &["peer-1", "peer-0"]).await.unwrap();
+    eventually(|| count(&c.nodes[0], "SELECT count(*) FROM stray.queue") == 1).await;
+    let others = [0, 2, 3];
     let failing = |n: &Node, on: bool| {
         let sql = if on {
             "CREATE TRIGGER stray.no_delete_u BEFORE UPDATE ON records WHEN NEW.deleted IS NOT NULL
@@ -459,7 +456,7 @@ async fn leave_finishes_only_once_a_member_keeps_each_delete() {
         };
         n.connection().unwrap().execute_batch(sql).unwrap();
     };
-    for i in [0, 2] {
+    for i in others {
         failing(&c.nodes[i], true);
     }
     let _ = home.delete_stray("queue", &row(4).id).await;
@@ -467,18 +464,25 @@ async fn leave_finishes_only_once_a_member_keeps_each_delete() {
     assert_eq!(count(home, tombstones), 1, "the delete is held by the leaving node");
     let left = timeout(Duration::from_secs(30), home.leave()).await;
     let live = |c: &Cluster| {
-        [0, 2]
+        others
             .iter()
             .map(|&i| count(&c.nodes[i], "SELECT count(*) FROM stray.queue"))
             .sum::<usize>()
     };
+    let refusal = match &left {
+        Ok(Err(e)) => e.to_string(),
+        other => panic!(
+            "leave: {:?} ({} live copies elsewhere)",
+            other.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
+            live(&c)
+        ),
+    };
     assert!(
-        !matches!(left, Ok(Ok(()))),
-        "left while no member keeps its delete ({} live copies elsewhere)",
-        live(&c)
+        refusal.contains("no member keeps row") && refusal.contains(&row(4).id),
+        "{refusal}"
     );
     // The members store deletes again: the leave goes on, and the row is gone everywhere.
-    for i in [0, 2] {
+    for i in others {
         failing(&c.nodes[i], false);
     }
     home.leave().await.unwrap();

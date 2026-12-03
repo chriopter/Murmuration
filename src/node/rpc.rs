@@ -351,7 +351,7 @@ impl Mesh for Node {
                 let taken = self
                     .salvage(&key, vec![record])
                     .await
-                    .map_err(io_to_status)?;
+                    .map_err(salvage_status)?;
                 crate::codec::to_vec(&taken[0])
             }
             _ => return Err(invalid("unknown upload")),
@@ -487,11 +487,26 @@ impl Node {
             }));
         }
         let roster = self.0.links.store.roster();
+        // A removed node that hands over learns the members of now: those it may offer its rows to.
+        if p.method == "removal_roster" && self.removed_member(&key) {
+            self.require_serving()?;
+            let state = self
+                .0
+                .links
+                .store
+                .admission_async()
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            return Ok(Response::new(Packet {
+                method: String::new(),
+                data: crate::codec::to_vec(&state).map_err(failed)?,
+            }));
+        }
         if p.method == "salvage" && self.removed_member(&key) {
             self.require_serving()?;
             self.require_may_return(crate::auth::node_id(&key)).await?;
             let records: Vec<Record> = crate::codec::from_slice(&p.data).map_err(invalid)?;
-            let taken = self.salvage(&key, records).await.map_err(io_to_status)?;
+            let taken = self.salvage(&key, records).await.map_err(salvage_status)?;
             self.answer_current("salvage")?;
             return Ok(Response::new(Packet {
                 method: String::new(),
@@ -608,15 +623,15 @@ impl Node {
         Ok(())
     }
     async fn require_may_return(&self, id: u64) -> std::result::Result<(), Status> {
-        if crate::stray::may_return(&self.0.links.store.roster().removals(), id) {
+        if self.return_open(id).await.map_err(io_to_status)? {
             Ok(())
         } else {
-            Err(failed(super::TOO_LATE))
+            Err(salvage_status(super::too_late()))
         }
     }
     // Whether this node may take custody of what `from` hands over, now: checked where custody is taken, after a
     // file has arrived, and not only when the request began.
-    fn may_take_from(&self, from: &Vec<u8>) -> Result<()> {
+    async fn may_take_from(&self, from: &Vec<u8>) -> Result<()> {
         if *self.0.stop.borrow() {
             return Err(not_connected("node stopped"));
         }
@@ -626,11 +641,8 @@ impl Node {
         if !self.removed_member(from) {
             return Err(err("not a removed member"));
         }
-        if !crate::stray::may_return(
-            &self.0.links.store.roster().removals(),
-            crate::auth::node_id(from),
-        ) {
-            return Err(err(super::TOO_LATE));
+        if !self.return_open(crate::auth::node_id(from)).await? {
+            return Err(super::too_late());
         }
         Ok(())
     }
@@ -638,12 +650,12 @@ impl Node {
         if records.len() > PARITY_PAGE {
             return Err(err("too many records to take over"));
         }
-        self.may_take_from(from)?;
+        self.may_take_from(from).await?;
         // A row deleted since its holders last saw this copy must not come back through it, however late it
         // arrives: what its current holders say decides, before it is taken in.
         let verdicts = self.deleted_at_holders(&records).await;
         // Asking took time: the removal may be too long ago by now, or this node an older copy.
-        self.may_take_from(from)?;
+        self.may_take_from(from).await?;
         // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved here, and
         // another member may take it.
         let taken = join_all(records.into_iter().zip(verdicts).map(|(r, verdict)| async move {
@@ -944,6 +956,19 @@ impl Node {
     }
 }
 
+// A failure of taking in a removed node's rows, as the removed node sees it: the end of its return window typed.
+fn salvage_status(e: std::io::Error) -> Status {
+    if super::is_too_late(&e) {
+        let mut status = failed(super::TOO_LATE);
+        status.metadata_mut().insert(
+            crate::mesh::REFUSAL,
+            tonic::metadata::MetadataValue::from_static("too-late"),
+        );
+        status
+    } else {
+        io_to_status(e)
+    }
+}
 // How long a member taking in a removed node's rows waits for one holder's answer: well below the 10 s the
 // removed node waits for the whole request.
 const HOLDER_ASK: Duration = Duration::from_secs(3);

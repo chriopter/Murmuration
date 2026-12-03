@@ -100,11 +100,17 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 pub(crate) fn now() -> i64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_secs() as i64;
+    #[cfg(test)]
+    let now = now + CLOCK_SET.load(std::sync::atomic::Ordering::Relaxed);
+    now
 }
+/// Test only: seconds the wall clock of every node in this process is set forward (negative: back).
+#[cfg(test)]
+pub(crate) static CLOCK_SET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum CopyAck {
     Released,
@@ -147,13 +153,6 @@ const RETURN_MAX: i64 = 12 * 60 * 60;
 const MAY_RETURN: i64 = 23 * 60 * 60;
 const REMOVAL_HOLD: i64 = 48 * 60 * 60;
 
-/// Whether a removed member may still bring back what it held: every row deleted since still has its tombstone.
-/// `removals` are the leader's times of them, the same on every member.
-pub(crate) fn may_return(removals: &BTreeMap<u64, i64>, peer: u64) -> bool {
-    removals
-        .get(&peer)
-        .is_some_and(|at| now() - at < MAY_RETURN)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -218,6 +217,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover_left(slot INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS __murm_clock_jump(at INTEGER NOT NULL, jump INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS __murm_return_closed(peer INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(peer, at)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
             CREATE TABLE IF NOT EXISTS __murm_released(id TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_rowid_tables(name TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -1514,9 +1514,16 @@ impl Target {
         let mut q = self.db.prepare_cached("SELECT slot,id,addr,value,blob,deleted,written,has_nodes,NULL, (SELECT json_group_array(addr ORDER BY addr) FROM aliases WHERE slot=records.slot) FROM records WHERE slot IN (SELECT slot FROM __murm_handover_left WHERE slot>?1) ORDER BY slot LIMIT ?2").map_err(err)?;
         let mut rows = q.query(params![after, limit as i64]).map_err(err)?;
         let mut out = Vec::new();
+        let mut bytes = 0;
         while let Some(row) = rows.next().map_err(err)? {
             let aliases: String = row.get(9).map_err(err)?;
             let record = self.record(row, Some(serde_json::from_str(&aliases).map_err(err)?))?;
+            // As much as one page of the scan: large rows come a few at a time.
+            let size = record.wire_budget();
+            if !out.is_empty() && bytes + size > 1 << 20 {
+                break;
+            }
+            bytes += size;
             out.push((row.get(0).map_err(err)?, record));
         }
         Ok(out)
@@ -1648,7 +1655,58 @@ impl Target {
         seen &= removals
             .values()
             .all(|&at| self.since(at, now).is_ok_and(|age| age >= REMOVAL_HOLD));
+        // Return windows that ended are noted for good; those of removals no longer listed are forgotten.
+        for (&peer, &at) in removals {
+            self.return_open_at(peer, at, now)?;
+        }
+        let listed: Vec<(i64, i64)> = removals.iter().map(|(&p, &at)| (p as i64, at)).collect();
+        let closed = self
+            .db
+            .prepare_cached("SELECT peer, at FROM __murm_return_closed")
+            .map_err(err)?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        for key in closed {
+            if !listed.contains(&key) {
+                self.db
+                    .prepare_cached("DELETE FROM __murm_return_closed WHERE peer=? AND at=?")
+                    .map_err(err)?
+                    .execute(params![key.0, key.1])
+                    .map_err(err)?;
+            }
+        }
         Ok(seen)
+    }
+    /// Whether a removed member may still bring back what it held: every row deleted since still has its
+    /// tombstone. `removals` are the leader's times of them, the same on every member. Once over here, it stays
+    /// over for that removal: a clock set back, or a restart, does not open it again.
+    pub fn return_open(&self, removals: &BTreeMap<u64, i64>, peer: u64) -> Result<bool> {
+        let Some(&at) = removals.get(&peer) else {
+            return Ok(false);
+        };
+        self.return_open_at(peer, at, now())
+    }
+    fn return_open_at(&self, peer: u64, at: i64, now: i64) -> Result<bool> {
+        let closed = self
+            .db
+            .prepare_cached("SELECT 1 FROM __murm_return_closed WHERE peer=? AND at=?")
+            .map_err(err)?
+            .exists(params![peer as i64, at])
+            .map_err(err)?;
+        if closed {
+            return Ok(false);
+        }
+        if self.since(at, now)? < MAY_RETURN {
+            return Ok(true);
+        }
+        self.db
+            .prepare_cached("INSERT OR IGNORE INTO __murm_return_closed VALUES(?,?)")
+            .map_err(err)?
+            .execute(params![peer as i64, at])
+            .map_err(err)?;
+        Ok(false)
     }
     // Seconds from `at`, a time of another clock, to `now`: less what this clock jumped forward in between.
     fn since(&self, at: i64, now: i64) -> Result<i64> {
@@ -1726,16 +1784,19 @@ impl Target {
         if !self.note_members(members, live, removals)? {
             return Ok(());
         }
-        // Handing over (leaving, or removed): its tombstones go to the members first.
-        if self.draining {
-            return Ok(());
-        }
+        // Handing over (leaving, or removed): the tombstones not handed over yet go to the members first; those
+        // handed over expire as anywhere.
+        let held_from: Option<i64> = if self.draining {
+            Some(self.handover()?.0)
+        } else {
+            None
+        };
         let tx = self.db.transaction().map_err(err)?;
         let cutoff = now().saturating_sub(TOMBSTONE);
         {
-            let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due)").map_err(err)?;
+            let mut stmt = tx.prepare_cached("SELECT id FROM records WHERE deleted < ?1 AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due) AND (?2 IS NULL OR (slot <= ?2 AND slot NOT IN (SELECT slot FROM __murm_handover_left)))").map_err(err)?;
             for id in stmt
-                .query_map([cutoff], |r| r.get::<_, String>(0))
+                .query_map(params![cutoff, held_from], |r| r.get::<_, String>(0))
                 .map_err(err)?
             {
                 if let Some((_, key, relation)) = named(&self.tables, &id.map_err(err)?) {
@@ -1744,10 +1805,10 @@ impl Target {
             }
         }
         tx.prepare_cached(
-            "DELETE FROM records WHERE deleted < ? AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due)",
+            "DELETE FROM records WHERE deleted < ?1 AND slot NOT IN (SELECT slot FROM spread) AND slot NOT IN (SELECT slot FROM __murm_home_due) AND (?2 IS NULL OR (slot <= ?2 AND slot NOT IN (SELECT slot FROM __murm_handover_left)))",
         )
         .map_err(err)?
-        .execute([cutoff])
+        .execute(params![cutoff, held_from])
         .map_err(err)?;
         tx.commit().map_err(err)
     }
@@ -2423,4 +2484,73 @@ fn a_node_that_hands_over_lets_nothing_go_before_it_is_handed_over() {
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{id}: {e}");
     }
     assert_eq!(t.not_handed_over().unwrap(), 2);
+    // A row handed over already may go.
+    t.db.execute(
+        "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES('done','done','v',0,NULL,0,NULL,0)",
+        [],
+    )
+    .unwrap();
+    let done: i64 = t
+        .db
+        .query_row("SELECT slot FROM records WHERE id='done'", [], |r| r.get(0))
+        .unwrap();
+    t.reset_handover(done).unwrap();
+    t.discard("done", None, true).unwrap();
+}
+
+#[test]
+fn a_node_that_stays_in_handover_expires_the_tombstones_it_handed_over() {
+    // A retired node whose leave failed keeps handing over, also after a restart: what it handed over must not
+    // stay for good.
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let none = BTreeMap::new();
+    assert!(!t.note_members(&[1], &[1], &none).unwrap());
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    for id in ["handed", "pending"] {
+        t.db.execute(
+            "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES(?1,?1,'',0,1,0,NULL,0)",
+            [id],
+        )
+        .unwrap();
+    }
+    let handed: i64 = t
+        .db
+        .query_row("SELECT slot FROM records WHERE id='handed'", [], |r| r.get(0))
+        .unwrap();
+    t.set_handover(handed, 0, &[]).unwrap();
+    t.draining = true;
+    t.expire(&[1], &[1], &none).unwrap();
+    let left = |id: &str| {
+        t.db.query_row("SELECT count(*) FROM records WHERE id=?", [id], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        (left("handed"), left("pending")),
+        (0, 1),
+        "tombstones a handing-over node handed over stay, or one not handed over went"
+    );
+}
+
+#[test]
+fn rows_left_over_are_read_back_a_page_of_bytes_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let big = "x".repeat(400_000);
+    let mut slots = Vec::new();
+    for i in 0..5 {
+        t.db.execute(
+            "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES(?1,?1,?2,0,NULL,0,NULL,0)",
+            params![format!("big-{i}"), big],
+        )
+        .unwrap();
+        slots.push(t.db.last_insert_rowid());
+    }
+    t.set_handover(i64::MAX / 2, 0, &slots).unwrap();
+    let page = t.left_over(i64::MIN, 256).unwrap();
+    assert!(
+        (1..5).contains(&page.len()),
+        "{} rows of 400 kB read back at once",
+        page.len()
+    );
 }
