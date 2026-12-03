@@ -350,7 +350,7 @@ impl Node {
                 // One deadline for all of them, well within the time the leader answers a repeated join.
                 let deadline = Instant::now() + JOIN_PATIENCE;
                 let (r, index) = loop {
-                    match tokio::time::timeout_at(deadline.into(), link.call("join", &request))
+                    match tokio::time::timeout_at(deadline.into(), link.call_as_guest("join", &request))
                         .await
                     {
                         Err(_) => {

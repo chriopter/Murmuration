@@ -400,7 +400,19 @@ impl Mesh for Node {
             crate::mesh::file_chunks(tokio::fs::File::from_std(file)).map(|r| r.map_err(failed)),
         )))
     }
+    // Every error this handler returns says so (`ANSWERED`): only such an error tells the caller what became of its
+    // request. A failure on the way (or of the reply's body after its headers) carries no mark.
     async fn call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
+        self.answer_call(req).await.map_err(|mut status| {
+            status
+                .metadata_mut()
+                .insert(crate::mesh::ANSWERED, tonic::metadata::MetadataValue::from_static("1"));
+            status
+        })
+    }
+}
+impl Node {
+    async fn answer_call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
         let key = peer_key(&req)?;
         if self.0.links.store.stale() {
             return Err(Status::unavailable(super::OLD_COPY));

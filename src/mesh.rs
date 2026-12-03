@@ -156,6 +156,59 @@ impl std::fmt::Display for NotSent {
     }
 }
 impl std::error::Error for NotSent {}
+// The peer refused this side's certificate. TLS 1.3 sends that alert after the client finished its handshake, so it
+// comes with the first exchange, as an I/O error whose text is rustls' own (the error itself does not survive).
+fn handshake_refused(status: &tonic::Status) -> bool {
+    use rustls::AlertDescription::*;
+    let refusals: Vec<String> = [
+        AccessDenied,
+        BadCertificate,
+        CertificateUnknown,
+        UnknownCA,
+        CertificateRevoked,
+        CertificateExpired,
+        UnsupportedCertificate,
+        CertificateRequired,
+    ]
+    .into_iter()
+    .map(|alert| rustls::Error::AlertReceived(alert).to_string())
+    .collect();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::InvalidData
+            && refusals.contains(&io.to_string())
+        {
+            return true;
+        }
+        if let Some(rustls::Error::AlertReceived(alert)) = e.downcast_ref::<rustls::Error>()
+            && refusals.contains(&rustls::Error::AlertReceived(*alert).to_string())
+        {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
+}
+/// Set by a Murmur server on every error its handler returns (`Mesh::call`), and on nothing else: an error status that
+/// carries it is the handler's own answer, not a transport failure.
+pub(crate) const ANSWERED: &str = "answered";
+// The connection broke as soon as it was used (broken pipe, reset), before any answer.
+fn closed_at_once(status: &tonic::Status) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
+}
 fn never_sent(status: &tonic::Status) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
     while let Some(e) = cause {
@@ -341,17 +394,43 @@ impl Link {
         v: &T,
     ) -> Result<R> {
         let reply = self.send(m, v).await?;
+        let reply = reply.map_err(|status| self.once_failure(status))?;
+        self.note_success();
+        crate::codec::from_slice(&reply.data)
+    }
+    /// What a failed `call_once` says. Only an error the peer's handler wrote itself (marked `answered`) keeps its
+    /// kind. Response headers say nothing: tonic copies them onto an error of the body that follows (a stream reset
+    /// after the reply headers comes back as Cancelled with them), when the request has run.
+    pub(crate) fn once_failure(&self, status: tonic::Status) -> std::io::Error {
+        let answered = status.metadata().contains_key(ANSWERED);
+        let unsent = never_sent(&status);
+        let error = self.handle_status(status);
+        if answered || unsent || error.kind() == std::io::ErrorKind::TimedOut {
+            error
+        } else {
+            crate::timed_out(format!(
+                "{error}; the request may have reached the peer: its outcome is unknown"
+            ))
+        }
+    }
+    /// For a node that is no member (a joiner with its invite key): a member that refuses the key in the TLS handshake
+    /// does not know the invite (spent, expired or never issued), and no retry changes that.
+    pub async fn call_as_guest<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<R> {
+        let reply = self.send(m, v).await?;
         let reply = reply.map_err(|status| {
-            // Every answer of a Murmur server, refusals included, names its member list.
-            let answered = status.metadata().contains_key("roster");
-            let unsent = never_sent(&status);
-            let error = self.handle_status(status);
-            if answered || unsent || error.kind() == std::io::ErrorKind::TimedOut {
-                error
-            } else {
-                crate::timed_out(format!(
-                    "{error}; the request may have reached the peer: its outcome is unknown"
+            if handshake_refused(&status) {
+                crate::refused(format!(
+                    "the member refused the invite key: it is spent, expired or unknown there ({status})"
                 ))
+            } else if closed_at_once(&status) {
+                // A refusal can lose its alert when the member closes before this side reads it: tried again.
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, status.to_string())
+            } else {
+                self.handle_status(status)
             }
         })?;
         self.note_success();
@@ -805,5 +884,52 @@ async fn an_older_copy_sends_not_even_the_rest_of_an_entry_on_its_way() {
     assert!(
         frames.next().await.is_none(),
         "the rest of an entry left a node that knows it is an older copy"
+    );
+}
+
+// Codex's check (third review): the leader ran the write and sent its reply headers, stamped with its member list;
+// then the reply's body is reset (HTTP/2 CANCEL). tonic gives Cancelled, with the headers.
+#[tokio::test]
+async fn a_reply_whose_body_fails_after_its_headers_has_an_unknown_outcome() {
+    use tonic::codegen::{Bytes, http};
+    let service = tower::service_fn(|_request: http::Request<tonic::body::Body>| async {
+        let frame = Err::<http_body::Frame<Bytes>, _>(h2::Error::from(h2::Reason::CANCEL));
+        let body = http_body_util::StreamBody::new(futures_util::stream::iter([frame]));
+        Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("roster", "17")
+                .body(body)
+                .unwrap(),
+        )
+    });
+    let mut client = tonic::client::Grpc::new(service);
+    client.ready().await.unwrap();
+    let reply: std::result::Result<tonic::Response<()>, _> = client
+        .unary(
+            tonic::Request::new(()),
+            http::uri::PathAndQuery::from_static("/mesh.Mesh/Call"),
+            tonic_prost::ProstCodec::new(),
+        )
+        .await;
+    let status = reply.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+    assert!(status.metadata().contains_key("roster"));
+    let error = Link::default().once_failure(status);
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a write that ran is said to be safe to send again: {error}"
+    );
+    // The handler's own refusal keeps its kind.
+    let mut refusal = tonic::Status::unavailable("node stopped");
+    refusal.metadata_mut().insert(
+        ANSWERED,
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    assert_eq!(
+        Link::default().once_failure(refusal).kind(),
+        std::io::ErrorKind::NotConnected
     );
 }

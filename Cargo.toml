@@ -36,5 +36,10 @@ hyper-util = {version="0.1",features=["tokio"]}
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
 
+[dev-dependencies]
+h2 = "0.4"
+http-body = "1"
+http-body-util = "0.1"
+
 [build-dependencies]
 tonic-prost-build = "0.14"
