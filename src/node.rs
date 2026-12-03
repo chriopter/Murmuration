@@ -5049,6 +5049,65 @@ async fn members_that_say_too_late_end_the_handover_though_one_is_away() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
+    // z held a copy of a row whose holder is a. The row is deleted at a after z was cut off and removed; z's copy
+    // arrives late at the leader, which never held the row and has no tombstone for it. Had the leader taken it
+    // in, its copy would reach a only after a's tombstone is gone (its hold over), and the row would be back.
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let (a, z) = (&followers[0], &followers[1]);
+    a.put_stray("mail", test_row("gone"), &["a"]).await.unwrap();
+    let copy: Record = a
+        .with_target(|t| t.lookup("mail\0gone"))
+        .await
+        .unwrap()
+        .expect("a holds the row");
+    remove_unheard(&leader, z, &leader).await;
+    a.delete_stray("mail", "gone").await.unwrap();
+    let records = |n: &Node| {
+        n.connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM stray.records WHERE id='mail'||char(0)||'gone'",
+                [],
+                |r| r.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(records(&leader), 0, "the leader is no holder of the row");
+    timeout(Duration::from_secs(10), async {
+        while leader.0.links.store.roster().peers.contains_key(&z.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The leader's copies reach a late; meanwhile a's tombstone ends.
+    let to_a = leader.0.links.get(a.id()).unwrap();
+    to_a.copy_delay_ms.store(3000, std::sync::atomic::Ordering::Relaxed);
+    let taken = leader.salvage(&z.0.peer.key, vec![copy]).await;
+    assert!(matches!(taken.as_deref(), Ok([Salvaged::Taken])), "{taken:?}");
+    a.connection()
+        .unwrap()
+        .execute(
+            "DELETE FROM stray.records WHERE id='mail'||char(0)||'gone' AND deleted IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    to_a.copy_delay_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        (live_copies(&leader, "gone"), live_copies(a, "gone")),
+        (0, 0),
+        "a late copy brought a deleted row back"
+    );
+    assert_eq!(leader.get_stray_from("mail", "gone", &[]).await.unwrap(), None);
+    for n in [z, a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn custody_is_taken_only_within_the_return_window() {
     // The request of a removed node passed the check of its removal time when it began; the rows are taken in
     // only after the window closed (a long upload): they must not be.

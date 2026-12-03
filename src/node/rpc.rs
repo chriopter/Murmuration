@@ -626,12 +626,21 @@ impl Node {
             return Err(err("too many records to take over"));
         }
         self.may_take_from(from)?;
+        // A row deleted since its holders last saw this copy must not come back through it, however late it
+        // arrives: what its current holders say decides, before it is taken in.
+        let verdicts = self.deleted_at_holders(&records).await;
         // Released here on purpose, a busy or failing disk, a node handing off: nothing is saved here, and
         // another member may take it.
-        let taken = join_all(records.into_iter().map(|r| async move {
-            self.handoff_copy(r)
-                .await
-                .unwrap_or_else(|e| Salvaged::Elsewhere(e.to_string()))
+        let taken = join_all(records.into_iter().zip(verdicts).map(|(r, verdict)| async move {
+            match verdict {
+                Holders::NotDeleted => self
+                    .handoff_copy(r)
+                    .await
+                    .unwrap_or_else(|e| Salvaged::Elsewhere(e.to_string())),
+                // The delete stands at its holders: nothing to take in.
+                Holders::Deleted => Salvaged::Taken,
+                Holders::Unknown(e) => Salvaged::Elsewhere(e),
+            }
         }))
         .await;
         // A node that stopped or learned it is an older copy meanwhile may not pass these on: they go elsewhere.
@@ -642,6 +651,54 @@ impl Node {
             return Err(not_connected(super::OLD_COPY));
         }
         Ok(taken)
+    }
+    /// For each live record: whether one of the other current holders of its row holds a tombstone for it. A
+    /// holder that cannot be asked leaves it unknown. Tombstones handed over and rows held here already are
+    /// judged by `first_copy` itself.
+    async fn deleted_at_holders(&self, records: &[Record]) -> Vec<Holders> {
+        let mut asked = BTreeMap::<u64, Vec<usize>>::new();
+        for (i, r) in records.iter().enumerate() {
+            if r.deleted.is_none() {
+                for holder in self.ideal_holders(r) {
+                    if holder != self.id() {
+                        asked.entry(holder).or_default().push(i);
+                    }
+                }
+            }
+        }
+        let mut verdicts: Vec<Holders> = records.iter().map(|_| Holders::NotDeleted).collect();
+        let replies = join_all(asked.into_iter().map(|(holder, indices)| async move {
+            let mut deleted = BTreeSet::new();
+            for chunk in indices.chunks(crate::query::PAGE_LIMIT as usize) {
+                let ids: Vec<String> = chunk.iter().map(|&i| records[i].row.id.clone()).collect();
+                let reply: Result<Vec<String>> = async {
+                    self.0.links.get(holder)?.call("deleted_ids", &ids).await
+                }
+                .await;
+                match reply {
+                    Ok(ids) => deleted.extend(ids),
+                    Err(e) => return (indices, Err(format!(
+                        "cannot ask holder {holder} whether the row was deleted: {e}"
+                    ))),
+                }
+            }
+            (indices, Ok(deleted))
+        }))
+        .await;
+        for (indices, reply) in replies {
+            for i in indices {
+                let verdict = match &reply {
+                    Ok(deleted) if deleted.contains(&records[i].row.id) => Holders::Deleted,
+                    Ok(_) => continue,
+                    Err(e) => Holders::Unknown(e.clone()),
+                };
+                // A tombstone anywhere decides; unknown only where none was found.
+                if !matches!(verdicts[i], Holders::Deleted) {
+                    verdicts[i] = verdict;
+                }
+            }
+        }
+        verdicts
     }
     pub(super) async fn confirm_member(&self, id: u64) -> Result<bool> {
         self.0
@@ -832,6 +889,13 @@ impl Node {
             _ => Err(err("unknown method")),
         }
     }
+}
+
+// What the current holders of a salvaged row say of it.
+enum Holders {
+    NotDeleted,
+    Deleted,
+    Unknown(String),
 }
 
 struct RepairOffer<'a> {
