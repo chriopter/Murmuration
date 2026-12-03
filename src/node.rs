@@ -430,6 +430,8 @@ impl Node {
             cache: Default::default(),
             seen,
             rpc_count: Default::default(),
+            #[cfg(test)]
+            stream_opens: Default::default(),
         };
         let settings = openraft::Config {
             cluster_name: "murmur".into(),
@@ -8934,4 +8936,71 @@ async fn three_new_followers_stream_a_purged_database() {
         follower.stop().await.unwrap();
     }
     leader.stop().await.unwrap();
+}
+
+// A stopped peer refuses every connection at once: the leader must not try it in a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_tries_a_stopped_peer_with_pauses_and_takes_it_back_at_once() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let gone = &followers[1];
+    let mut cfg = gone.0.cfg.clone();
+    cfg.node.listen = gone.0.peer.addr;
+    gone.stop().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let id = gone.id();
+    let opens = || {
+        leader
+            .0
+            .links
+            .stream_opens
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = opens();
+    // New entries keep the leader wanting to reach it.
+    for i in 0..10 {
+        leader
+            .execute_synced(&format!("INSERT INTO t VALUES({i})"), &[])
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(500)).await;
+    }
+    let tries = opens() - before;
+    eprintln!("{tries} append streams tried in 5 s towards a stopped peer");
+    // Heartbeats and entries both; with pauses of up to a second.
+    assert!(
+        tries <= 20,
+        "{tries} append streams tried in 5 s towards a stopped peer"
+    );
+    assert!(tries >= 3, "the stopped peer is not tried any more");
+    let back = Node::start(cfg).await.unwrap();
+    leader
+        .execute_synced("INSERT INTO t VALUES(10)", &[])
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let count = |n: &Node| {
+        n.connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    };
+    timeout(Duration::from_secs(3), async {
+        while count(&back) != 11 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restarted peer did not catch up within 3 s");
+    eprintln!("caught up {:?} after the last write", started.elapsed());
+    for n in [&leader, &followers[0], &back] {
+        n.stop().await.unwrap();
+    }
 }

@@ -81,6 +81,9 @@ pub(crate) struct Links {
     pub cache: Arc<Mutex<BTreeMap<u64, Link>>>,
     pub seen: SeenMap,
     pub rpc_count: Arc<AtomicU64>,
+    // Raft append streams (entries and heartbeats) this node tried to open, per peer.
+    #[cfg(test)]
+    pub stream_opens: Arc<Mutex<BTreeMap<u64, u64>>>,
 }
 
 impl Links {
@@ -98,6 +101,8 @@ impl Links {
             seen: self.seen.clone(),
             rpc_count: self.rpc_count.clone(),
             store: Some(self.store.clone()),
+            #[cfg(test)]
+            stream_opens: self.stream_opens.clone(),
             ..Link::new(p, &self.identity)?
         };
         cache.insert(id, link.clone());
@@ -143,12 +148,65 @@ pub(crate) struct Link {
     // Per mille of requests (and of replies) that never arrive.
     #[cfg(test)]
     pub lost: Arc<[AtomicU64; 2]>,
+    #[cfg(test)]
+    pub stream_opens: Arc<Mutex<BTreeMap<u64, u64>>>,
+    // When the next append stream may be tried, after streams failed to open; shared by all clones.
+    retry: Arc<Mutex<Retry>>,
+    // A peer that answers again ends the wait at once.
+    wake: Arc<tokio::sync::Notify>,
     control: Option<Channel>,
     bulk: Option<Channel>,
     id: u64,
     pub seen: SeenMap,
     rpc_count: Arc<AtomicU64>,
     pub(crate) store: Option<crate::synchronized::Store>,
+}
+/// Append streams to a peer that cannot be reached are tried again after a growing pause, not at once:
+/// openraft starts the next stream as soon as one fails to open, and waits only between requests of
+/// an open stream.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    until: Option<Instant>,
+}
+const RETRY_FIRST: Duration = Duration::from_millis(50);
+const RETRY_MAX: Duration = Duration::from_secs(1);
+impl Retry {
+    /// How long to wait before trying; `None`: try now, and the next one waits a pause.
+    fn turn(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(wait) = self
+            .until
+            .and_then(|until| until.checked_duration_since(now))
+        {
+            return Some(wait);
+        }
+        if self.failures > 0 {
+            self.until = Some(now + self.pause());
+        }
+        None
+    }
+    // Doubling up to RETRY_MAX; half of it, plus a random part of the other half, so that streams that failed
+    // together do not retry together.
+    fn pause(&self) -> Duration {
+        let full = (RETRY_FIRST * 2u32.pow(self.failures.clamp(1, 8) - 1)).min(RETRY_MAX);
+        let mut dice = [0; 8];
+        aws_lc_rs::rand::fill(&mut dice).expect("system randomness");
+        let half = full.as_micros() as u64 / 2;
+        Duration::from_micros(half + u64::from_ne_bytes(dice) % (half + 1))
+    }
+    fn failed(&mut self, peer: u64, error: &dyn std::fmt::Display, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.until = Some(now + self.pause());
+        if self.failures == 1 {
+            tracing::warn!(peer, %error, "Raft stream cannot be opened; trying again with a pause of up to {RETRY_MAX:?}");
+        }
+    }
+    fn opened(&mut self, peer: u64) {
+        if self.failures > 0 {
+            tracing::info!(peer, tries = self.failures, "Raft stream open again");
+        }
+        *self = Self::default();
+    }
 }
 /// A connection that failed while it was set up: no request went out on it.
 #[derive(Debug)]
@@ -286,9 +344,16 @@ impl Link {
         self.rpc_count.fetch_add(1, Ordering::Relaxed);
     }
     pub(crate) fn note_success(&self) {
-        let mut seen = self.seen.lock().unwrap();
-        seen.touch(self.id);
-        seen.answered.insert(self.id, Instant::now());
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.touch(self.id);
+            seen.answered.insert(self.id, Instant::now());
+        }
+        // It answers: a stream waiting to be tried again is tried now.
+        let waiting = self.retry.lock().unwrap().until.take().is_some();
+        if waiting {
+            self.wake.notify_waiters();
+        }
     }
     // Also after an answer: one that shows this node to be an old copy must not be counted.
     fn require_current(&self) -> Result<()> {
@@ -586,6 +651,26 @@ impl RaftNetworkV2<C> for Link {
         Box::pin(async move {
             let unreachable = |e: std::io::Error| RPCError::Unreachable(Unreachable::new(&e));
             self.require_current().map_err(unreachable)?;
+            // Entry and heartbeat streams share the pause; whoever comes first takes the turn, the others wait the
+            // next pause.
+            loop {
+                let woken = self.wake.notified();
+                let pause = self.retry.lock().unwrap().turn(Instant::now());
+                let Some(pause) = pause else { break };
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = woken => {}
+                }
+            }
+            #[cfg(test)]
+            {
+                *self
+                    .stream_opens
+                    .lock()
+                    .unwrap()
+                    .entry(self.id)
+                    .or_default() += 1;
+            }
             let mut client = Self::client(&self.control).map_err(unreachable)?;
             let (sent, sent_count) = tokio::sync::watch::channel(0u64);
             let seen = self.seen.clone();
@@ -631,10 +716,23 @@ impl RaftNetworkV2<C> for Link {
             let packets = fenced_frames(packets, self.store.clone())
                 .inspect(move |_| sent.send_modify(|n| *n += 1));
             let setup = option.soft_ttl().max(Duration::from_secs(3));
-            let response = tokio::time::timeout(setup, client.append(self.request(packets)))
+            let opened = tokio::time::timeout(setup, client.append(self.request(packets)))
                 .await
-                .map_err(|e| unreachable(crate::timed_out(e)))?
-                .map_err(|s| unreachable(self.handle_status(s)))?;
+                .map_err(crate::timed_out)
+                .and_then(|r| r.map_err(|s| self.handle_status(s)));
+            let response = match opened {
+                Ok(response) => {
+                    self.retry.lock().unwrap().opened(self.id);
+                    response
+                }
+                Err(e) => {
+                    self.retry
+                        .lock()
+                        .unwrap()
+                        .failed(self.id, &e, Instant::now());
+                    return Err(unreachable(e));
+                }
+            };
             let response = self.answer(response);
             self.require_current().map_err(unreachable)?;
             let link = &*self;
