@@ -31,8 +31,8 @@ A messenger in three locations, sender on Frankfurt:
 ## Features
 
 - 📎 **Files:** any size on stray records, e.g. attachments; stored where the record is
-- 🔐 **Sync service:** one port, mutual TLS, key per node, no CA
-- ➕ **Nodes:** `invite` / `join`, `leave` / `remove`
+- 🔐 **Sync service:** one port, mutual TLS 1.3 with ML-KEM-1024 only, ML-DSA-87 key per node, no CA
+- ➕ **Nodes:** `authorize` / `join`, `leave` / `remove`; joins signed by an operator key
 - 🩹 **Self-healing:** new leader in seconds, copies rebuilt, nodes catch up
 - ⚙️ **One TOML config:** [murmur.example.toml](murmur.example.toml)
 
@@ -81,8 +81,10 @@ Murmur is a Rust library; your app runs the node in its own process.
 
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
 2. **Configure:** one `murmur.toml` per server, see below
-3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart one.
-4. **Grow:** `murmur invite` on any node, `murmur leave` before a restart, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both)
+3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, &authorization)` to add a server and `Node::start(cfg)` to restart one.
+4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`; `murmur leave` before a restart, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both)
+
+**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key.
 
 ### murmur.toml
 
@@ -96,9 +98,12 @@ id       = "fra-1"                  # unique name in the mesh
 zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
 data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
-key      = "node.key"               # own key, created on first start
+key      = "node.key"               # own key (murmur node-key new), never copied
 
 [cluster]
+mesh   = "example"                  # the mesh's name; join authorizations name it
+# SHA-256 of each operator public key whose join authorizations count (murmur operator-key public)
+operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
 voters = 5                          # the closest nodes elect the leader
 seeds  = ["fra-1.example.net:7400"] # nodes to contact at start
 
@@ -141,7 +146,10 @@ node.put_stray("message", murmur::Row {
 
 ```sh
 cargo install --git https://github.com/chriopter/murmur
-murmur invite          # on any node: a token for the next one (single use, 24 h)
+murmur operator-key new op.key   # on the operator's machine: prints the pin for operator_keys
+murmur node-key new    # on a new server: its key, prints the key id
+murmur authorize --operator-key op.key --node-pub <key id> --name fra-2 --via fra-1.example.net:7400=<key id of fra-1> --out fra-2.auth
+murmur join fra-2.auth # on the new server, with an empty data dir
 murmur leave           # before a restart: hands over leadership and its copies
 murmur members         # id, generation, name, zone, live, retired of every member
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
@@ -159,18 +167,19 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 
 #### Who may connect
 
-- **Own key per node:** every node creates its key pair on first start. There is no certificate authority.
-- **Mutual TLS only:** a node accepts a connection only from a key in the member list, or from an invite key: single use, valid for 24 hours.
+- **Own key per node:** ML-DSA-87, made on its machine (`murmur node-key new`); the file holds only the 32-byte seed, owner-readable, and is never copied. There is no certificate authority. The member list names a node by the SHA-256 of its public key.
+- **Mutual TLS only:** TLS 1.3 with ML-KEM-1024 as the only key exchange (no X25519, no hybrid, nothing to downgrade to) and ML-DSA-87 certificates. A node accepts a connection only from a key in the member list, a removed key (to hand over), or a joiner whose certificate carries an operator authorization for exactly its key.
+- **Operator key:** ML-DSA-87, kept in the operator's password manager. Every node's config pins its SHA-256 (`operator_keys`). It signs join authorizations; nodes never hold it.
 
 #### Membership
 
-- **Add:** `murmur invite` on any node, then `murmur join <token>` on the new node. The leader signs the new key into the member list.
+- **Add:** `murmur node-key new` on the new server, `murmur authorize` on the operator's machine (key, name, members to join through, valid 1 hour by default), then `murmur join <file>` on the new server. The leader checks the operator's signature and that the key was never a member, then signs the new key into the member list. A key that was a member never joins again.
 - **Remove:** `murmur members`, note the member's id and generation, then `murmur remove <id> <generation>`. Refused when the voters that answer would no longer be a majority. If it times out, it prints the exact command to repeat.
 - **Restart:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
 
 #### What is not protected
 
-- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and invite or remove nodes. Encrypt and sign what must survive that in your app.
+- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and remove nodes; it cannot admit one the operator did not authorize. Encrypt and sign what must survive that in your app.
 
 </details>
 
@@ -207,14 +216,14 @@ A repair sends only id and deleted first; the other node asks for what it does n
 
 | Field | What it is |
 |---|---|
-| member | id, name, zone, address, public key |
-| removed keys | keys of removed nodes and when they were removed; they need a new invite to come back, and after 23 hours a new key |
-| invites | public key and expiry of every open invite |
+| member | id, name, zone, address, key id (SHA-256 of the public key) |
+| removed keys | key ids of removed nodes and when they were removed; they never join again |
+| admissions | for 5 minutes, which authorization admitted a member: a join repeated after a lost answer gets the same answer |
 | heirs and names | which node took over a removed node's rows, and which node a name means |
 
 #### Not synced
 
-Local tables (`local.db`), each node's private key and its config file. A node also keeps its own notes on which copies it still owes.
+Local tables (`local.db`), each node's private key, the operator key and the config file (with the operator pins). A node also keeps its own notes on which copies it still owes.
 
 </details>
 
@@ -235,8 +244,8 @@ Operational rules:
 - **Founder backup:** a copy of the first node, taken while it was the only member, cannot be detected. Started, it runs a second mesh of its own. Never start one.
 - **Unknown outcome:** a synced write that fails with `TimedOut` may have run (also one the leader confirmed that this follower could not apply in time). It may also still run later, so a read that does not show it proves nothing. Send it again only if it is idempotent: the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with a client-chosen id, `ops` declared `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), so a second run fails and changes nothing (`OR ABORT` also holds if the column says `ON CONFLICT IGNORE`; `ON CONFLICT DO NOTHING` does not). `NotConnected` and `WouldBlock` mean it did not run.
 - **Local reads can lag:** a read sees what this node has applied. Call `read_barrier()` first when it must see every write confirmed anywhere.
-- **Refused for good:** `start` and `join` return `PermissionDenied` when no retry can help (older copy, removed node, lost disk, spent or expired invite). Do not restart in a loop; tell the operator. `Node::fault()` says why a running node stopped on its own.
-- **Removed nodes:** tombstones stay 48 hours after a removal. Murmur lets a removed node come back with its data dir for 23 hours; the pilot rules do not: keep a removed node running until it has handed over (`handover_pending()` is `None`, `fault()` set), then stop it for good, and join the server anew with a new key and an empty data dir.
+- **Refused for good:** `start` and `join` return `PermissionDenied` when no retry can help (no node key, older copy, removed node, a key that was a member, an authorization that is expired, for another key, name or mesh, or signed by an operator key nobody pins). Do not restart in a loop; tell the operator. `Node::fault()` says why a running node stopped on its own.
+- **Removed nodes:** tombstones stay 48 hours after a removal. A removed key never joins again. Keep a removed node running until it has handed over (`handover_pending()` is `None`, `fault()` set), then stop it for good, and join the server anew with a new key and an empty data dir.
 - **Majority first:** `remove` and `leave` of a voter are refused when the voters that answer would be no majority.
 - **Failure detection:** every node suspected a dead member after 2.6–3.3 s, measured in one process on one machine with 20 and 40 members; not yet measured in the cloud. Suspicion only changes the order in which reads and copies try members, never membership or copies.
 
@@ -246,7 +255,9 @@ Operational rules:
 
 The full list, with the reasons, is in SPEC (Pilot operating rules).
 
-- A removed or lost node rejoins only with a new key and an empty data dir, never with an old data dir (backup, VM snapshot, removed node). A removed node that still runs stays running until `handover_pending()` is `None` and `fault()` is set; then stop it, and never start it again.
+- Join: `murmur node-key new` on the new server, `murmur authorize` (valid no longer than needed, two or more `--via` members), `murmur join <file>` with an empty data dir.
+- The operator key lives in the password manager, never on a node; every node's config pins its SHA-256. Lost: make a new one, put its pin into every node's config over SSH, remove the old one, restart the nodes one at a time.
+- A removed or lost node rejoins only as a new node: new key, empty data dir, new authorization; never with an old data dir (backup, VM snapshot, removed node). A removed node that still runs stays running until `handover_pending()` is `None` and `fault()` is set; then stop it, and never start it again.
 - Remove dead members promptly. Stop a removed node that still hands over 23 hours after its removal.
 - One membership change at a time. Note id and generation (`murmur members`) before a remove. After `TimedOut`: `read_barrier()`, then `members()`; a member still listed proves nothing yet; repeat only `remove_id(id, generation)` (the CLI prints the command).
 - Finish a failed leave (a member shown `retired`) before any other membership change; no `forget_local` on a retired node.

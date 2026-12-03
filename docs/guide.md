@@ -27,9 +27,11 @@ id       = "fra-1"            # unique name in the mesh
 zone     = "eu"               # where it stands
 listen   = "0.0.0.0:7400"     # the one sync port
 data_dir = "/var/lib/murmur"  # SQLite files and the Raft log
-key      = "node.key"         # created on first start
+key      = "node.key"         # murmur node-key new; the founder's is made on its first start
 
 [cluster]
+mesh          = "example"     # the mesh's name; join authorizations name it
+operator_keys = ["<64 hex>"]  # SHA-256 of each operator public key (murmur operator-key public)
 voters = 5
 seeds  = ["fra-1.example.net:7400"]
 
@@ -48,24 +50,28 @@ parity.zones = 2         # in at least 2 zones
 
 | Step | Where | Command |
 |---|---|---|
-| First node | new server | `murmur start --new-mesh` (becomes leader) |
-| Invite | any node | `murmur invite` prints a token: single use, valid 24 h |
-| Join | new server | `murmur join <token>`; it catches up on its own |
+| Operator key | operator's machine, once | `murmur operator-key new op.key` prints the pin for `operator_keys`; keep the file's seed in a password manager, not on a node |
+| First node | new server | `murmur start --new-mesh` (becomes leader; makes its key) |
+| Node key | new server | `murmur node-key new` prints the key id (`murmur node-key public` again later) |
+| Authorize | operator's machine | `murmur authorize --operator-key op.key --node-pub <key id> --name <name> --via <host:port>=<key id of a member> [--via ...] [--valid 1h] --out <file>` |
+| Join | new server | `murmur join <file>` with an empty `data_dir`; it catches up on its own |
 | Restart a node | that node | `murmur leave`, then `murmur start` |
 | Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First `murmur status` must say `safe to upgrade: yes` |
 | List the members | any node | `murmur members`: id, generation, name, zone, live, retired |
 | Retire a dead node | any node | `murmur remove <id> <generation>`, both from `murmur members` |
-| Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then `murmur join <token>` with a new key and an empty `data_dir` |
+| Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then a new key, a new authorization and `murmur join <file>` with an empty `data_dir` |
+| Replace the operator key | every node | new `murmur operator-key new`, its pin into `operator_keys` of every node, the old pin out, restart each node (`murmur leave` first) |
 
-`invite`, `members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`. A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
+`members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`; `operator-key` and `authorize` need no node and no config (`authorize` takes `--mesh`, or reads it from the config if there is one). A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
 
-`remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may hand over what it holds for 23 hours (Murmur would also let it join again with its data dir in that time; the pilot rules do not: keep it running until it has handed over, then stop it and join the server anew with a new key and an empty data dir). Tombstones stay 48 hours after a removal. See SPEC, Pilot operating rules.
+`remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may hand over what it holds for 23 hours; its key never joins again: keep it running until it has handed over, then stop it and join the server anew with a new key, an empty data dir and a new authorization. Tombstones stay 48 hours after a removal. See SPEC, Pilot operating rules.
 
 ### Network
 
 - Open one TCP port per node, the `listen` port, between all nodes.
 - Every node links to every other node, so all nodes must reach each other.
-- No certificates to manage: each node has its own key; the leader signs new keys into the member list.
+- No certificates to manage: each node has its own ML-DSA-87 key; the leader signs new keys into the member list after it checked the operator's authorization.
+- TLS 1.3 with ML-KEM-1024 only: a peer that offers no ML-KEM-1024 (X25519 only, or a hybrid only) gets no handshake.
 
 ### Files on disk
 
@@ -75,7 +81,7 @@ parity.zones = 2         # in at least 2 zones
 | `stray.db` | stray rows and their bookkeeping |
 | `local.db` | local tables |
 | Raft log | the synced write log |
-| `node.key` | the node's private key; it belongs to this data dir |
+| `node.key` | the node's ML-DSA-87 seed (32 bytes, mode 0600); it belongs to this machine and this data dir, never copy it |
 
 Do not restore a data dir from a backup or snapshot: once the members have heard of a later state of the node, the old copy is refused ("older copy"). Remove the member and join with an empty data dir and a new key. The same holds for a lost disk: the old key without its data dir is refused, except to repeat its own join within 5 minutes. Above all, never start a copy of the first node taken before others joined: it knows no other member, so nothing can refuse it, and it runs a second mesh of its own with its own writes, which cannot be merged back.
 
@@ -92,9 +98,9 @@ let cfg = Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
 let node = Node::found(cfg).await?;        // First node of a new mesh
 ```
 
-Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart a node with its saved roster.
+Use `Node::join(cfg, &authorization)` to add a server (`murmur::Authorization::from_text` reads the file `murmur authorize` wrote; `murmur::OperatorKey::authorize` makes one in code, `Node::contact()` gives a member to name in its `via`) and `Node::start(cfg)` to restart a node with its saved roster. `murmur::new_node_key(path)` makes a node key.
 
-All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run, or may still run later: a read that does not show it proves nothing. Send it again only if running it twice does no harm: keep receipts in a table such as `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), and make the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with an id chosen by the client before the first try, so that a second run fails on it and, all or nothing, changes nothing. Write `OR ABORT`: a column declared `ON CONFLICT IGNORE` or `REPLACE` would otherwise skip the duplicate and let the rest run again. That includes a write the leader confirmed but this follower could not apply within 5 s, and a write whose leader stopped while committing it. `start` and `join` refuse with `PermissionDenied` when no retry can help (an older copy of the data dir, a removed node, a key whose disk is gone, a removal more than 23 hours ago, an invite from a leader this data dir does not know, an invite that is spent or expired): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
+All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run, or may still run later: a read that does not show it proves nothing. Send it again only if running it twice does no harm: keep receipts in a table such as `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), and make the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with an id chosen by the client before the first try, so that a second run fails on it and, all or nothing, changes nothing. Write `OR ABORT`: a column declared `ON CONFLICT IGNORE` or `REPLACE` would otherwise skip the duplicate and let the rest run again. That includes a write the leader confirmed but this follower could not apply within 5 s, and a write whose leader stopped while committing it. `start` and `join` refuse with `PermissionDenied` when no retry can help (no node key, an older copy of the data dir, a removed node, a key that was a member, a data dir that already has a member list, an authorization that is expired, for another key, name or mesh, or signed by an operator key that is not pinned): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
 
 ### Synced: unique and ordered
 
