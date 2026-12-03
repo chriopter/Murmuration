@@ -1679,12 +1679,26 @@ impl Target {
                 self.present.clear();
             }
         }
-        // Removal times are dropped from the members' list a week after; jumps before that matter no more.
-        tx.execute(
-            "DELETE FROM __murm_clock_jump WHERE at<?",
-            [now - 7 * 86400 - REMOVAL_HOLD],
-        )
-        .map_err(err)?;
+        // Removal times are dropped from the members' list a week after; jumps before that matter no more. A
+        // jump's age is counted without the jumps after it: a later big jump does not make an earlier one look
+        // old enough to drop.
+        {
+            let jumps = tx
+                .prepare_cached("SELECT rowid, at, jump FROM __murm_clock_jump ORDER BY at DESC")
+                .map_err(err)?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            let mut later = 0;
+            for (rowid, at, jump) in jumps {
+                if now - at - later > 7 * 86400 + REMOVAL_HOLD {
+                    tx.execute("DELETE FROM __murm_clock_jump WHERE rowid=?", [rowid])
+                        .map_err(err)?;
+                }
+                later += jump;
+            }
+        }
         let present = live.iter().copied().collect();
         let seen = self.all_copies_seen(&present, members, removals, now)?;
         tx.commit().map_err(err)?;
@@ -2340,4 +2354,31 @@ fn a_member_removed_before_removal_times_were_kept_still_holds_tombstones() {
     t.db.execute("UPDATE __murm_contact SET gone=gone-2*86400-60 WHERE peer=5", [])
         .unwrap();
     assert!(t.note_members(&[1], &[1], &none).unwrap());
+}
+
+#[test]
+fn a_second_big_clock_jump_keeps_the_first_one_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let none = BTreeMap::new();
+    assert!(!t.note_members(&[1], &[1], &none).unwrap());
+    t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    assert!(t.note_members(&[1], &[1], &none).unwrap());
+    let day = 86_400;
+    // Member 9 was removed an hour before the first jump (two days ahead); minutes later the clock jumps ten
+    // days ahead. By the clock now the removal looks 12 days and an hour old; truly it is an hour old.
+    let removed = BTreeMap::from([(9, now() - 12 * day - 3600)]);
+    for jump in [2 * day, 10 * day] {
+        let (wall, mono) = t.clock.unwrap();
+        t.clock = Some((wall - jump, mono));
+        assert!(!t.note_members(&[1], &[1], &removed).unwrap());
+        t.db.execute("UPDATE __murm_contact SET clear=0", []).unwrap();
+    }
+    // Simulated: the first jump was noted 10 days before now by the clock after both.
+    t.db.execute("UPDATE __murm_clock_jump SET at=at-? WHERE jump=?", [10 * day, 2 * day])
+        .unwrap();
+    assert!(
+        !t.note_members(&[1], &[1], &removed).unwrap(),
+        "a removal an hour old by the true time no longer holds tombstones after a second jump"
+    );
 }
