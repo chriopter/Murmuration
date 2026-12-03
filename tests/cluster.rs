@@ -1509,7 +1509,34 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         broken.write_all(&[0xff]).unwrap();
         drop(broken);
         let _idle = std::os::unix::net::UnixStream::connect(socket).unwrap();
-        for args in [vec!["remove", "cli"], vec!["leave"]] {
+        // The members with id and generation; a remove names both, not a name.
+        let listed = command().arg("members").output().unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout).to_string();
+        let Some(line) = text.lines().find(|l| l.split('\t').nth(2) == Some("cli")) else {
+            eprintln!("murmur members returned {listed:?}");
+            return false;
+        };
+        let fields: Vec<String> = line.split('\t').map(String::from).collect();
+        let (id, generation) = (fields[0].clone(), fields[1].clone());
+        if fields[4..] != ["true", "false"] {
+            eprintln!("murmur members returned {line}");
+            return false;
+        }
+        let status = command().arg("status").output().unwrap();
+        let said = String::from_utf8_lossy(&status.stdout).to_string();
+        if !status.status.success()
+            || !said.contains("safe to upgrade: no")
+            || !said.contains("joined less than 5 minutes ago")
+        {
+            eprintln!("murmur status returned {status:?}");
+            return false;
+        }
+        let by_name = command().args(["remove", "cli"]).output().unwrap();
+        if by_name.status.success() {
+            eprintln!("murmur remove by name returned {by_name:?}");
+            return false;
+        }
+        for args in [vec!["remove", id.as_str(), generation.as_str()], vec!["leave"]] {
             let output = command().args(&args).output().unwrap();
             if !output.status.success() || output.stdout != b"ok\n" {
                 eprintln!("murmur {args:?} returned {output:?}");

@@ -52,11 +52,12 @@ parity.zones = 2         # in at least 2 zones
 | Invite | any node | `murmur invite` prints a token: single use, valid 24 h |
 | Join | new server | `murmur join <token>`; it catches up on its own |
 | Restart a node | that node | `murmur leave`, then `murmur start` |
-| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First make sure no node joined in the last 5 minutes |
-| Retire a dead node | any node | `murmur remove <id>` |
-| Replace a lost or restored disk | any node, then that server | `murmur remove <id>`, then `murmur join <token>` with a new key and an empty `data_dir` |
+| Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First `murmur status` must say `safe to upgrade: yes` |
+| List the members | any node | `murmur members`: id, generation, name, zone, live, retired |
+| Retire a dead node | any node | `murmur remove <id> <generation>`, both from `murmur members` |
+| Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then `murmur join <token>` with a new key and an empty `data_dir` |
 
-`invite`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`.
+`invite`, `members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`. A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
 
 `remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may join again with its data dir, or hand over what it holds, for 23 hours. After that it needs a new key and an empty data dir. Tombstones stay 48 hours after a removal.
 

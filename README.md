@@ -82,7 +82,7 @@ Murmur is a Rust library; your app runs the node in its own process.
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
 2. **Configure:** one `murmur.toml` per server, see below
 3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, token)` to add a server and `Node::start(cfg)` to restart one.
-4. **Grow:** `murmur invite` on any node, `murmur leave` before a restart, `murmur remove <id>` for a dead node
+4. **Grow:** `murmur invite` on any node, `murmur leave` before a restart, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both)
 
 ### murmur.toml
 
@@ -143,7 +143,9 @@ node.put_stray("message", murmur::Row {
 cargo install --git https://github.com/chriopter/murmur
 murmur invite          # on any node: a token for the next one (single use, 24 h)
 murmur leave           # before a restart: hands over leadership and its copies
-murmur remove <id>     # retire a dead node
+murmur members         # id, generation, name, zone, live, retired of every member
+murmur remove <id> <generation>  # retire a dead node: that admission of it only
+murmur status          # members, this node, and "safe to upgrade: yes/no" with the reasons
 ```
 
 </details>
@@ -163,7 +165,7 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 #### Membership
 
 - **Add:** `murmur invite` on any node, then `murmur join <token>` on the new node. The leader signs the new key into the member list.
-- **Remove:** `murmur remove <id>`. Refused when the voters that answer would no longer be a majority.
+- **Remove:** `murmur members`, note the member's id and generation, then `murmur remove <id> <generation>`. Refused when the voters that answer would no longer be a majority. If it times out, it prints the exact command to repeat.
 - **Restart:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
 
 #### What is not protected
