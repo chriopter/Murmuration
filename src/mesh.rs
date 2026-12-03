@@ -145,6 +145,9 @@ pub(crate) struct Link {
     // Read index requests sent on this link.
     #[cfg(test)]
     pub read_asks: Arc<AtomicU64>,
+    // Delay before each read index request on this link.
+    #[cfg(test)]
+    pub read_delay_ms: Arc<AtomicU64>,
     // Per mille of requests (and of replies) that never arrive.
     #[cfg(test)]
     pub lost: Arc<[AtomicU64; 2]>,
@@ -549,6 +552,11 @@ impl Link {
         #[cfg(test)]
         if m == "read_index" {
             self.read_asks.fetch_add(1, Ordering::Relaxed);
+            // A far or slow leader: each read index takes this long.
+            let ms = self.read_delay_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
         }
         #[cfg(test)]
         if matches!(m, "merge_batch" | "offer" | "send_missing") {

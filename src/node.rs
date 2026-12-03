@@ -135,7 +135,9 @@ struct Inner {
     // Why it stopped on its own; set once.
     fault: std::sync::OnceLock<String>,
     // Read points: one round at a time; whoever arrives while one runs shares the next.
-    read_rounds: tokio::sync::Mutex<()>,
+    // A read round is running (in a task of its own); its end is announced on read_finished.
+    read_running: Mutex<bool>,
+    read_finished: tokio::sync::watch::Sender<u64>,
     // The leader the detector held unreachable, and when it last did: no read or write is sent to it until it
     // answers again (the detector's verdict on a silent leader lapses between renewals).
     shunned: Mutex<Option<(u64, Instant)>>,
@@ -571,7 +573,8 @@ impl Node {
             copy_count: Default::default(),
             handoff_complete: Default::default(),
             fault: Default::default(),
-            read_rounds: Default::default(),
+            read_running: Mutex::new(false),
+            read_finished: tokio::sync::watch::Sender::new(0),
             shunned: Default::default(),
             read_started: Default::default(),
             read_done: Mutex::new((0, Ok(0))),
@@ -707,40 +710,83 @@ impl Node {
         let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS + 1000);
         let index = tokio::time::timeout_at(deadline.into(), self.shared_read_index())
             .await
-            .unwrap_or_else(|_| Err(not_connected("no leader gave a read point within 5 s")))?;
+            .unwrap_or_else(|_| {
+                Err(not_connected(format!(
+                    "no read point within 5 s: {}",
+                    self.read_wait_reason()
+                )))
+            })?;
         // Outside the round: a slow apply on this node holds up no other caller's round.
         self.0
             .links
             .store
             .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
-            .await?;
+            .await
+            .map_err(|e| {
+                not_connected(format!(
+                    "this node is applying behind: read point {index}, applied {} ({e})",
+                    self.0.links.store.applied_index()
+                ))
+            })?;
         Ok(index)
     }
     // The read index of a round that began after this call, shared by the callers that wait for it.
     async fn shared_read_index(&self) -> Result<u64> {
         use std::sync::atomic::Ordering::SeqCst;
+        let mut finished = self.0.read_finished.subscribe();
         // A round that began before this call may have taken its index before a write this caller saw confirmed:
-        // only a round that begins after it counts.
-        let wanted = self.0.read_started.load(SeqCst) + 1;
-        let _round = self.0.read_rounds.lock().await;
-        {
-            let (round, result) = &*self.0.read_done.lock().unwrap();
-            if *round >= wanted {
-                return result
-                    .clone()
-                    .map_err(|(kind, text)| std::io::Error::new(kind, text));
+        // only a round that begins after it counts. The round runs in a task of its own: a caller that gives up
+        // (its own 5 s) does not cancel it for the others. Otherwise, after a slow round, every next round would be
+        // run by the waiter with the least time left, cancelled at its deadline, and none would ever finish.
+        let wanted = {
+            let mut running = self.0.read_running.lock().unwrap();
+            let next = self.0.read_started.load(SeqCst) + 1;
+            if !*running {
+                self.start_read_round(&mut running);
+            }
+            next
+        };
+        loop {
+            {
+                let (round, result) = &*self.0.read_done.lock().unwrap();
+                if *round >= wanted {
+                    return result
+                        .clone()
+                        .map_err(|(kind, text)| std::io::Error::new(kind, text));
+                }
+            }
+            {
+                // The round that was running when this call came has ended: the next one is this caller's.
+                let mut running = self.0.read_running.lock().unwrap();
+                if !*running {
+                    self.start_read_round(&mut running);
+                }
+            }
+            if finished.changed().await.is_err() {
+                return Err(not_connected("node stopped"));
             }
         }
+    }
+    fn start_read_round(&self, running: &mut bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        *running = true;
         let round = self.0.read_started.fetch_add(1, SeqCst) + 1;
-        let result = self.read_round().await;
-        *self.0.read_done.lock().unwrap() = (
-            round,
-            result
-                .as_ref()
-                .copied()
-                .map_err(|e| (e.kind(), e.to_string())),
-        );
-        result
+        let node = self.clone();
+        tokio::spawn(async move {
+            let result = node.read_round().await;
+            *node.0.read_done.lock().unwrap() = (round, result.map_err(|e| (e.kind(), e.to_string())));
+            *node.0.read_running.lock().unwrap() = false;
+            node.0.read_finished.send_replace(round);
+        });
+    }
+    // Why no read point came in time, for the error a caller gets: no leader, an unreachable one, or a slow one.
+    fn read_wait_reason(&self) -> String {
+        match self.leader() {
+            None => "no leader is known (an election is under way)".into(),
+            Some(l) if l == self.id() => "this node leads, but no majority confirmed it in time".into(),
+            Some(l) if self.suspects().contains(&l) => format!("the leader {l:x} is held unreachable"),
+            Some(l) => format!("the leader {l:x} gave no read point in time"),
+        }
     }
     async fn read_round(&self) -> Result<u64> {
         let deadline = Instant::now() + Duration::from_millis(ELECTION_MAX_MS + 1000);
@@ -6765,6 +6811,57 @@ async fn a_read_barrier_asks_nothing_of_a_leader_the_detector_holds_unreachable(
         link.read_asks.load(std::sync::atomic::Ordering::Relaxed),
         before,
         "asked a leader the detector holds unreachable"
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_barriers_recover_from_a_slow_spell_under_steady_load() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    let (i, _, _) = learner_of(&leader, &followers);
+    let far = followers[i].clone();
+    timeout(Duration::from_secs(20), async {
+        while far.read_barrier().await.is_err() {}
+    })
+    .await
+    .expect("no read point before the test began");
+    let link = far.0.links.get(leader.id()).unwrap();
+    // A slow spell: each read index takes longer than a caller waits (as through an election).
+    link.read_delay_ms.store(6000, std::sync::atomic::Ordering::Relaxed);
+    let began = Instant::now();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    // Steady load, as a hub's posts: a barrier every 10 ms.
+    let mut callers = Vec::new();
+    while began.elapsed() < Duration::from_secs(16) {
+        if began.elapsed() >= Duration::from_secs(4) {
+            // Then a far but working leader: 300 ms for each read index.
+            link.read_delay_ms.store(300, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (far, results) = (far.clone(), results.clone());
+        callers.push(tokio::spawn(async move {
+            let started = began.elapsed();
+            let passed = far.read_barrier().await.is_ok();
+            results.lock().unwrap().push((started, passed));
+        }));
+        sleep(Duration::from_millis(10)).await;
+    }
+    for c in callers {
+        c.await.unwrap();
+    }
+    let late: Vec<bool> = results
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(started, _)| *started >= Duration::from_secs(10))
+        .map(|(_, passed)| *passed)
+        .collect();
+    let passed = late.iter().filter(|p| **p).count();
+    assert!(
+        passed * 10 >= late.len() * 9,
+        "{passed} of {} barriers passed 6 s after the slow spell ended",
+        late.len()
     );
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
