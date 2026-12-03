@@ -1698,7 +1698,10 @@ impl Target {
         if closed {
             return Ok(false);
         }
-        if self.since(at, now)? < MAY_RETURN {
+        // Over when either age says so. The age less the forward jumps holds tombstones longer, but it would keep
+        // a window open after a jump that was taken back (a clock set right again): such a correction is not
+        // recorded, and the other members, whose clocks were right all along, collect tombstones meanwhile.
+        if now - at < MAY_RETURN && self.since(at, now)? < MAY_RETURN {
             return Ok(true);
         }
         self.db
@@ -2553,4 +2556,26 @@ fn rows_left_over_are_read_back_a_page_of_bytes_at_a_time() {
         "{} rows of 400 kB read back at once",
         page.len()
     );
+}
+
+#[test]
+fn a_clock_jump_taken_back_does_not_keep_a_return_window_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    let h = 3600;
+    // Member 9 was removed a day ago by every clock. Since then this node's clock jumped 50 hours ahead and was
+    // set right again a minute later: the jump is on record, its correction is not.
+    t.db.execute(
+        "INSERT INTO __murm_clock_jump VALUES(?,?)",
+        params![now() - 60, 50 * h],
+    )
+    .unwrap();
+    let removed = BTreeMap::from([(9, now() - 24 * h)]);
+    assert!(
+        !t.return_open(&removed, 9).unwrap(),
+        "a day after its removal, a jump taken back keeps the window open"
+    );
+    // A removal an hour ago stays open.
+    let recent = BTreeMap::from([(8, now() - h)]);
+    assert!(t.return_open(&recent, 8).unwrap());
 }
