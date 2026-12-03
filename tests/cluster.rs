@@ -436,6 +436,64 @@ async fn leave_finishes_only_once_a_member_keeps_each_row() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_finishes_only_once_a_member_keeps_each_delete() {
+    // The leaving node holds the delete of a row the others still hold live, and every other member fails to
+    // store a delete (a failing disk): the leave must not finish, or the row is back once it is gone.
+    let c = Cluster::configured(3, "[tables.queue]\ntype='stray'\nparity.nodes=3").await;
+    let home = &c.nodes[1];
+    home.put_stray("queue", row(4), &[]).await.unwrap();
+    eventually(|| {
+        [0, 2]
+            .iter()
+            .all(|&i| count(&c.nodes[i], "SELECT count(*) FROM stray.queue") == 1)
+    })
+    .await;
+    let failing = |n: &Node, on: bool| {
+        let sql = if on {
+            "CREATE TRIGGER stray.no_delete_u BEFORE UPDATE ON records WHEN NEW.deleted IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END;
+             CREATE TRIGGER stray.no_delete_i BEFORE INSERT ON records WHEN NEW.deleted IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END;"
+        } else {
+            "DROP TRIGGER stray.no_delete_u; DROP TRIGGER stray.no_delete_i;"
+        };
+        n.connection().unwrap().execute_batch(sql).unwrap();
+    };
+    for i in [0, 2] {
+        failing(&c.nodes[i], true);
+    }
+    let _ = home.delete_stray("queue", &row(4).id).await;
+    let tombstones = "SELECT count(*) FROM stray.records WHERE deleted IS NOT NULL";
+    assert_eq!(count(home, tombstones), 1, "the delete is held by the leaving node");
+    let left = timeout(Duration::from_secs(30), home.leave()).await;
+    let live = |c: &Cluster| {
+        [0, 2]
+            .iter()
+            .map(|&i| count(&c.nodes[i], "SELECT count(*) FROM stray.queue"))
+            .sum::<usize>()
+    };
+    assert!(
+        !matches!(left, Ok(Ok(()))),
+        "left while no member keeps its delete ({} live copies elsewhere)",
+        live(&c)
+    );
+    // The members store deletes again: the leave goes on, and the row is gone everywhere.
+    for i in [0, 2] {
+        failing(&c.nodes[i], false);
+    }
+    home.leave().await.unwrap();
+    eventually(|| live(&c) == 0).await;
+    assert_eq!(
+        c.nodes[0]
+            .get_stray_from("queue", &row(4).id, &[])
+            .await
+            .unwrap(),
+        None
+    );
+    c.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_home_stores_at_both_homes_with_parity() {
     let c = Cluster::configured(3, "[tables.mail]\ntype='stray'\nparity={}").await;
     let n = &c.nodes[0];

@@ -3494,9 +3494,9 @@ impl Node {
                 return Err(not_connected("no reachable holder for handoff"));
             }
             let mut deleted_meanwhile = false;
-            // A live row is handed over only once a member keeps it: if every holder released it on purpose, the
-            // other members are asked in turn.
-            let mut kept = record.deleted.is_some();
+            // A row or a delete is handed over only once a member keeps it: if no holder took it (each released
+            // the row on purpose, or failed to store it), the other members are asked in turn.
+            let mut kept = false;
             let others: Vec<u64> = peers.iter().copied().filter(|p| !holders.contains(p)).collect();
             for (i, id) in holders.iter().chain(&others).copied().enumerate() {
                 if i >= holders.len() && kept {
