@@ -119,6 +119,9 @@ struct Inner {
     fault: std::sync::OnceLock<String>,
     // Read points: one round at a time; whoever arrives while one runs shares the next.
     read_rounds: tokio::sync::Mutex<()>,
+    // The leader the detector held unreachable, and when it last did: no read or write is sent to it until it
+    // answers again (the detector's verdict on a silent leader lapses between renewals).
+    shunned: Mutex<Option<(u64, Instant)>>,
     read_started: std::sync::atomic::AtomicU64,
     read_done: Mutex<ReadDone>,
     // Told by a member that the mesh has removed this node.
@@ -548,6 +551,7 @@ impl Node {
             handoff_complete: Default::default(),
             fault: Default::default(),
             read_rounds: Default::default(),
+            shunned: Default::default(),
             read_started: Default::default(),
             read_done: Mutex::new((0, Ok(0))),
             removed: Default::default(),
@@ -722,12 +726,18 @@ impl Node {
             let leader = self.leader();
             let index = match leader {
                 Some(id) if id == self.id() => self.leader_read_index().await,
+                // The detector holds it unreachable: not asked, the next leader is waited for.
+                Some(id) if self.shunned(id) => {
+                    Err(retry_write("the leader is suspected unreachable"))
+                }
                 Some(id) => {
                     let ask = async { self.0.links.get(id)?.call::<_, u64>("read_index", &()).await };
                     tokio::select! {
                         answer = ask => answer,
-                        // A leader that went silent is not waited for once another one leads.
+                        // A leader that went silent is not waited for once another one leads, or once the detector
+                        // holds it unreachable. A read index has no effect: asking again is safe.
                         _ = self.led_by_other_than(Some(id)) => Err(retry_write("leader changed")),
+                        _ = self.suspected(id) => Err(retry_write("the leader is suspected unreachable")),
                         _ = tokio::time::sleep_until(deadline.into()) => {
                             Err(not_connected("the leader gave no read point within 5 s"))
                         }
@@ -757,6 +767,31 @@ impl Node {
                 Err(e) => return Err(e),
             }
         }
+    }
+    // Resolves once the detector holds `id` unreachable.
+    async fn suspected(&self, id: u64) {
+        while !self.shunned(id) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    /// Whether to send nothing to `leader` for now: the detector holds it unreachable, or did since its last answer
+    /// (within 15 s, the life of a verdict). A routing hint like suspicion: sending nothing is always safe.
+    fn shunned(&self, leader: u64) -> bool {
+        let now = Instant::now();
+        let mut shunned = self.0.shunned.lock().unwrap();
+        if self.suspects().contains(&leader) {
+            *shunned = Some((leader, now));
+            return true;
+        }
+        let Some((id, at)) = *shunned else {
+            return false;
+        };
+        let answered = self.0.links.seen.lock().unwrap().answered.get(&id).copied();
+        if id != leader || answered.is_some_and(|a| a > at) || now.duration_since(at) > Duration::from_secs(15) {
+            *shunned = None;
+            return false;
+        }
+        true
     }
     // Resolves once the leader this node knows is a known one other than `leader`.
     async fn led_by_other_than(&self, leader: Option<u64>) {
@@ -3043,8 +3078,14 @@ impl Node {
                     {
                         return Err(not_connected("home is catching up to a committed write"));
                     }
-                    // Once it may have left, a failure is TimedOut: a write must not run twice.
-                    self.0.links.get(id)?.call_once("write", &statements).await
+                    if self.shunned(id) {
+                        // Not sent to a leader the detector holds unreachable: nothing left, so it may be tried
+                        // again, with the next leader or as NotConnected after the election budget.
+                        Err(retry_write("the leader is suspected unreachable"))
+                    } else {
+                        // Once it may have left, a failure is TimedOut: a write must not run twice.
+                        self.0.links.get(id)?.call_once("write", &statements).await
+                    }
                 }
                 None => Err(retry_write("leader election in progress")),
             };
@@ -5991,6 +6032,101 @@ async fn a_cut_off_leader_cannot_pass_the_read_barrier() {
         "{:?}",
         started.elapsed()
     );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_barriers_follow_the_new_leader_within_a_moment() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    for f in &followers {
+        f.read_barrier().await.unwrap();
+    }
+    for f in &followers {
+        cut(&leader, f, 1000);
+        cut(f, &leader, 1000);
+    }
+    let old = leader.id();
+    // Every follower, voter or not, asks for barriers one after another from the cut on, as a hub does.
+    let lags = timeout(
+        Duration::from_secs(40),
+        join_all(followers.iter().map(|f| async move {
+            let changed = async {
+                while f.leader().is_none_or(|l| l == old) {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Instant::now()
+            };
+            let passed = async {
+                while f.read_barrier().await.is_err() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Instant::now()
+            };
+            let (changed, passed) = tokio::join!(changed, passed);
+            passed.saturating_duration_since(changed)
+        })),
+    )
+    .await
+    .expect("no barrier passed with the new leader");
+    for lag in lags {
+        assert!(
+            lag < Duration::from_millis(1500),
+            "a barrier passed {lag:?} after this node knew the new leader"
+        );
+    }
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_is_not_sent_to_a_leader_the_detector_holds_unreachable() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    // A member that is no voter: it does not take over itself.
+    let voters: Vec<u64> = leader
+        .0
+        .raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    let asking = followers
+        .iter()
+        .find(|f| !voters.contains(&f.id()))
+        .unwrap();
+    asking.read_barrier().await.unwrap();
+    for f in &followers {
+        cut(&leader, f, 1000);
+        cut(f, &leader, 1000);
+    }
+    timeout(Duration::from_secs(10), async {
+        while !asking.suspects().contains(&leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the detector never held the cut-off leader unreachable");
+    assert_eq!(asking.leader(), Some(leader.id()), "elected before the test began");
+    let started = Instant::now();
+    let written = asking.execute_synced("INSERT INTO t VALUES(1)", &[]).await;
+    let took = started.elapsed();
+    // Sent to the next leader, or never sent at all: never the unknown outcome of a write to a silent leader.
+    if let Err(e) = &written {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+    }
+    assert!(took < Duration::from_secs(6), "{took:?}");
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
