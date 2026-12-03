@@ -59,7 +59,7 @@ parity.zones = 2         # in at least 2 zones
 
 `invite`, `members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`. A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
 
-`remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may join again with its data dir, or hand over what it holds, for 23 hours. After that it needs a new key and an empty data dir. Tombstones stay 48 hours after a removal.
+`remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may hand over what it holds for 23 hours (Murmur would also let it join again with its data dir in that time; the pilot rules do not: keep it running until it has handed over, then stop it and join the server anew with a new key and an empty data dir). Tombstones stay 48 hours after a removal. See SPEC, Pilot operating rules.
 
 ### Network
 

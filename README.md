@@ -231,12 +231,12 @@ Local tables (`local.db`), each node's private key and its config file. A node a
 Operational rules:
 
 - **One version:** every member runs the same Murmur version. Mixed versions are not supported, so there are no rolling updates: a new version goes on all nodes together. Stop all nodes only when no node joined in the last 5 minutes.
-- **Lost disk or backup:** a node that lost its data dir, or whose data dir was restored from a backup or VM snapshot, cannot come back as itself. Run `murmur remove <id>`, then join it with a new key and an empty data dir. Its key alone is of no use.
+- **Lost disk or backup:** a node that lost its data dir, or whose data dir was restored from a backup or VM snapshot, cannot come back as itself. Run `murmur members`, note its id and generation, run `murmur remove <id> <generation>`, then join it with a new key and an empty data dir. Its key alone is of no use.
 - **Founder backup:** a copy of the first node, taken while it was the only member, cannot be detected. Started, it runs a second mesh of its own. Never start one.
 - **Unknown outcome:** a synced write that fails with `TimedOut` may have run (also one the leader confirmed that this follower could not apply in time). It may also still run later, so a read that does not show it proves nothing. Send it again only if it is idempotent: the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with a client-chosen id, `ops` declared `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), so a second run fails and changes nothing (`OR ABORT` also holds if the column says `ON CONFLICT IGNORE`; `ON CONFLICT DO NOTHING` does not). `NotConnected` and `WouldBlock` mean it did not run.
 - **Local reads can lag:** a read sees what this node has applied. Call `read_barrier()` first when it must see every write confirmed anywhere.
 - **Refused for good:** `start` and `join` return `PermissionDenied` when no retry can help (older copy, removed node, lost disk, spent or expired invite). Do not restart in a loop; tell the operator. `Node::fault()` says why a running node stopped on its own.
-- **Removed nodes:** tombstones stay 48 hours after a removal. A removed node may come back with its data dir for 23 hours; after that only with a new key and an empty data dir.
+- **Removed nodes:** tombstones stay 48 hours after a removal. Murmur lets a removed node come back with its data dir for 23 hours; the pilot rules do not: keep a removed node running until it has handed over (`handover_pending()` is `None`, `fault()` set), then stop it for good, and join the server anew with a new key and an empty data dir.
 - **Majority first:** `remove` and `leave` of a voter are refused when the voters that answer would be no majority.
 - **Failure detection:** every node suspected a dead member after 2.6–3.3 s, measured in one process on one machine with 20 and 40 members; not yet measured in the cloud. Suspicion only changes the order in which reads and copies try members, never membership or copies.
 
@@ -244,12 +244,18 @@ Operational rules:
 
 ## Pilot operating rules
 
-- A removed or lost node rejoins with a new key and an empty data dir, never with an old data dir (backup, VM snapshot, removed node).
-- One membership change at a time. After `TimedOut`, check `members()`, then repeat a removal only with `remove_id(id, generation)`.
+The full list, with the reasons, is in SPEC (Pilot operating rules).
+
+- A removed or lost node rejoins only with a new key and an empty data dir, never with an old data dir (backup, VM snapshot, removed node). A removed node that still runs stays running until `handover_pending()` is `None` and `fault()` is set; then stop it, and never start it again.
+- Remove dead members promptly. Stop a removed node that still hands over 23 hours after its removal.
+- One membership change at a time. Note id and generation (`murmur members`) before a remove. After `TimedOut`: `read_barrier()`, then `members()`; a member still listed proves nothing yet; repeat only `remove_id(id, generation)` (the CLI prints the command).
+- Finish a failed leave (a member shown `retired`) before any other membership change; no `forget_local` on a retired node.
 - No name reuse during recovery.
-- Keep clocks on NTP. A large clock correction is an incident.
-- Update by stopping all nodes, only when no node joined in the last 5 minutes. No rolling updates.
-- Limits (SPEC): elections take about 6 s, up to about 100 nodes, clock skew well under 25 h, and lost or restored disks never return.
+- Keep clocks on NTP. A correction of minutes or more: set every clock right, stop removed nodes that still hand over, and remove nothing and call no `forget_local` for 48 hours.
+- Update by stopping all nodes, only when `murmur status` says `safe to upgrade: yes`. No rolling updates.
+- Receipt ids are chosen before the first try, stable, and `NOT NULL`.
+- During an election (about 6 s) local reads keep working, synced writes fail with a retryable error, and `read_barrier` fails after 5 s.
+- Limits (SPEC): up to about 100 nodes, clock skew well under 25 h, and lost or restored disks never return.
 
 ## Development
 
