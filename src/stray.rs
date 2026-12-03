@@ -1425,6 +1425,17 @@ impl Target {
                 .map_err(err)?.exists([id]).map_err(err)?{
                 return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,"home delivery pending"));
             }
+            // A node that hands over what it holds may hold the only copy: nothing is let go before it is handed
+            // over.
+            if self.draining {
+                let cursor: i64 = tx
+                    .query_row("SELECT coalesce((SELECT slot FROM __murm_handover WHERE id=1),0)", [], |r| r.get(0))
+                    .map_err(err)?;
+                if tx.prepare_cached("SELECT 1 FROM records WHERE id=? AND (slot>? OR slot IN (SELECT slot FROM __murm_handover_left))")
+                    .map_err(err)?.exists(params![id, cursor]).map_err(err)? {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "handover pending"));
+                }
+            }
             tx.prepare_cached("INSERT OR IGNORE INTO __murm_released VALUES(?)")
                 .map_err(err)?
                 .execute([id])
@@ -1713,6 +1724,10 @@ impl Target {
         removals: &BTreeMap<u64, i64>,
     ) -> Result<()> {
         if !self.note_members(members, live, removals)? {
+            return Ok(());
+        }
+        // Handing over (leaving, or removed): its tombstones go to the members first.
+        if self.draining {
             return Ok(());
         }
         let tx = self.db.transaction().map_err(err)?;
@@ -2381,4 +2396,31 @@ fn a_second_big_clock_jump_keeps_the_first_one_counted() {
         !t.note_members(&[1], &[1], &removed).unwrap(),
         "a removal an hour old by the true time no longer holds tombstones after a second jump"
     );
+}
+
+#[test]
+fn a_node_that_hands_over_lets_nothing_go_before_it_is_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Target::open(dir.path().into(), &Default::default(), Default::default()).unwrap();
+    for id in ["left", "ahead"] {
+        t.db.execute(
+            "INSERT INTO records(id,addr,value,blob,deleted,written,digest,has_nodes) VALUES(?1,?1,'v',0,NULL,0,NULL,0)",
+            [id],
+        )
+        .unwrap();
+    }
+    let slot = |id: &str| {
+        t.db.query_row("SELECT slot FROM records WHERE id=?", [id], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let (left, ahead) = (slot("left"), slot("ahead"));
+    // Handed over up to "left", which no member keeps yet; "ahead" is not reached.
+    assert!(left < ahead);
+    t.set_handover(left, 0, &[left]).unwrap();
+    t.draining = true;
+    for id in ["left", "ahead"] {
+        let e = t.discard(id, None, true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{id}: {e}");
+    }
+    assert_eq!(t.not_handed_over().unwrap(), 2);
 }
