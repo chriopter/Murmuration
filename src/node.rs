@@ -3395,17 +3395,43 @@ impl Node {
         // The hand-over can take long, and the voters were counted before it: asked again right before this one
         // goes. Refused, it keeps running as a retired voter, and a later leave goes on from here. The voters are
         // those the leader has: this node may not have a change of them yet that a majority already took, so it
-        // catches up with the leader first. A leader that no longer knows this node has removed it, and took it
-        // out of the voters before that: nothing of the mesh counts on it.
-        match self.read_barrier().await {
-            Ok(()) => {
-                self.require_majority_without(self.id(), false, true)
-                    .await?
+        // catches up with the leader before each count.
+        let until = Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Err(e) = self.read_barrier().await {
+                // A node the mesh removed gets no read point. Only the leader's own answer that it was removed lets
+                // it go without the count (the removal took it out of the voters first); any other failure stands.
+                if self.removed_by_leader().await {
+                    break;
+                }
+                return Err(e);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-            Err(e) => return Err(e),
+            let refused = self.majority_without(self.id(), false).await;
+            if refused.is_ok() {
+                break;
+            }
+            if Instant::now() + Duration::from_millis(500) >= until {
+                return refused;
+            }
+            sleep(Duration::from_millis(500)).await;
         }
         self.stop().await
+    }
+    // The leader says, once a majority confirmed that it still leads, that this node's key is among the removed
+    // (confirm_member answers false; a key it does not know at all is refused, and that is no such answer).
+    async fn removed_by_leader(&self) -> bool {
+        let Some(leader) = self.leader().filter(|id| *id != self.id()) else {
+            return false;
+        };
+        let answer = timeout(Duration::from_secs(5), async {
+            self.0
+                .links
+                .get(leader)?
+                .call::<_, bool>("confirm_member", &())
+                .await
+        })
+        .await;
+        matches!(answer, Ok(Ok(false)))
     }
     async fn wait_for_retirement(&self, index: u64) -> Result<()> {
         self.0
@@ -5646,6 +5672,47 @@ async fn hold_store(n: &Node) -> (std::sync::mpsc::Sender<()>, std::thread::Join
     });
     take.await.unwrap();
     (release, holder)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaving_voter_skips_its_count_only_when_the_leader_says_it_was_removed() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (other, leaving) = (&followers[0], &followers[1]);
+    let (release, holder) = hold_store(leaving).await;
+    let left = {
+        let n = leaving.clone();
+        tokio::spawn(async move { n.leave().await })
+    };
+    timeout(Duration::from_secs(20), async {
+        while !leaving.leaving() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("not retired");
+    // The leader refuses it as a member it does not know (an old list, say), but has not removed it: that refusal
+    // is no removal.
+    stop_maintenance(&leader).await;
+    let mut list = (*leader.0.links.store.roster()).clone();
+    list.peers.remove(&leaving.id());
+    assert!(!list.removed.contains(&leaving.0.peer.key));
+    pin_members(&leader, &list).await;
+    // Without it, the leader is the only voter left that answers.
+    other.stop().await.unwrap();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let left = timeout(Duration::from_secs(40), left)
+        .await
+        .expect("leave hangs")
+        .unwrap();
+    assert!(
+        left.is_err(),
+        "left without its count on a refusal that is no removal"
+    );
+    assert!(!*leaving.0.stop.borrow());
+    for n in [leaving, &leader] {
+        n.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
