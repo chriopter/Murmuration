@@ -366,20 +366,7 @@ impl Node {
             Launch::Join(authorization) => {
                 // The joiner's config pins the operator keys too: it trusts the members the grant names only
                 // because an operator signed them. Expiry is for the members to judge, by their clocks.
-                let grant = authorization.verify(&trust)?;
-                if grant.node != peer.key {
-                    return Err(refused(format!(
-                        "the join authorization is for node key {}, this node's key is {}",
-                        crate::auth::key_id_hex(&grant.node),
-                        crate::auth::key_id_hex(&peer.key)
-                    )));
-                }
-                if grant.name != peer.name {
-                    return Err(refused(format!(
-                        "the join authorization is for name {:?}, this node is {:?}",
-                        grant.name, peer.name
-                    )));
-                }
+                let grant = authorization.grant_for(&trust, &peer.key, &peer.name)?;
                 if grant.via.is_empty() {
                     return Err(refused("the join authorization names no member to join through"));
                 }
@@ -397,8 +384,12 @@ impl Node {
                 // answers a repeated join.
                 let deadline = Instant::now() + JOIN_PATIENCE;
                 let mut tries = 0usize;
+                // A refusal may be one member's own (it does not pin the operator key yet, or lags behind on the
+                // member list): final only once every member the grant names refused.
+                let mut refused_by = BTreeSet::new();
                 let (r, index) = loop {
-                    let contact = &grant.via[tries % grant.via.len()];
+                    let at = tries % grant.via.len();
+                    let contact = &grant.via[at];
                     tries += 1;
                     let attempt = async {
                         let addr = tokio::net::lookup_host(contact.addr.as_str())
@@ -431,6 +422,13 @@ impl Node {
                             }
                             tracing::warn!(error=%e, via=%contact.addr, "join not taken yet; trying again");
                             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            refused_by.insert(at);
+                            if refused_by.len() == grant.via.len() {
+                                return Err(e);
+                            }
+                            tracing::warn!(error=%e, via=%contact.addr, "join refused by this member; trying the next");
                         }
                         Ok(result) => break result?,
                     }
@@ -4168,16 +4166,8 @@ impl Node {
         {
             return Err(refused("identity mismatch"));
         }
-        let grant = authorization.verify(&crate::auth::Trust::of(&self.0.cfg)?)?;
-        if grant.node != peer.key {
-            return Err(refused("the join authorization is for another node key"));
-        }
-        if grant.name != peer.name {
-            return Err(refused(format!(
-                "the join authorization is for name {:?}, not {:?}",
-                grant.name, peer.name
-            )));
-        }
+        let grant =
+            authorization.grant_for(&crate::auth::Trust::of(&self.0.cfg)?, &peer.key, &peer.name)?;
         Ok((authorization.token()?, grant.expires))
     }
     async fn admit(
@@ -4192,18 +4182,9 @@ impl Node {
             .await?;
         let roster = self.0.links.store.roster();
         let now = crate::auth::now();
-        // Admitted already: the same join tried again after its answer was lost (the same authorization, within
-        // minutes, and nobody here has heard the node run) gets the same answer as the first time.
-        if roster.peers.get(&peer.id).is_some_and(|member| {
-            member.key == peer.key && member.name == peer.name && member.addr == peer.addr
-        }) && !roster.is_retired(peer.id)
-            && roster.same_admission(peer.id, &token, now)
-            && !self.0.links.store.has_run(peer.id)
-        {
-            return self.0.links.store.admission_async().await;
-        }
-        // A key that was ever a member never joins again. Replication and voters are only further evidence: they
-        // reset with a change of leader.
+        // Raft counts on the log and the vote of everyone who ever took part: a key that is a voter, or that this
+        // leader has replicated to, has run, whatever else says it has not. Checked before the retry below: a new
+        // leader may know the admission and the voters but never have heard the node run itself.
         let (voter, replicated) = {
             let metrics = self.0.raft.metrics();
             let m = metrics.borrow_watched();
@@ -4218,6 +4199,22 @@ impl Node {
                     .is_some_and(Option::is_some),
             )
         };
+        // Admitted already: the same join tried again after its answer was lost (the same authorization, within
+        // minutes, no voter, not replicated to, and nobody here has heard the node run) gets the same answer as
+        // the first time.
+        if !voter
+            && !replicated
+            && roster.peers.get(&peer.id).is_some_and(|member| {
+                member.key == peer.key && member.name == peer.name && member.addr == peer.addr
+            })
+            && !roster.is_retired(peer.id)
+            && roster.same_admission(peer.id, &token, now)
+            && !self.0.links.store.has_run(peer.id)
+        {
+            return self.0.links.store.admission_async().await;
+        }
+        // A key that was ever a member never joins again. Replication and voters are only further evidence: they
+        // reset with a change of leader.
         if roster.peers.values().any(|m| m.key == peer.key)
             || roster.removed.contains(&peer.key)
             || voter
@@ -6817,6 +6814,45 @@ async fn a_join_whose_answer_was_lost_is_answered_again_with_its_authorization()
         let (roster, _) = answer.unwrap_or_else(|e| panic!("attempt {attempt}: {e}"));
         assert!(roster.peers.contains_key(&peer.id));
     }
+    // Again after its authorization expired, and through a member that does not lead: the same answer. The key is a
+    // member by now, so the handshake takes it.
+    let identity = crate::auth::Identity::create(&dir.path().join("late.key")).unwrap();
+    let late = crate::Peer {
+        id: crate::auth::node_id(&identity.key()),
+        name: "late".into(),
+        zone: String::new(),
+        addr: "127.0.0.1:2".parse().unwrap(),
+        key: identity.key(),
+    };
+    let expiring = grant(&late.key, "late", &leader, crate::auth::now() + 3);
+    let request = (
+        late.clone(),
+        identity.public_key().to_vec(),
+        identity.sign(&late).unwrap(),
+        expiring.clone(),
+    );
+    let shown = identity.with_authorization(&expiring).unwrap();
+    let (roster, _) = Link::new(&leader.0.peer, &shown)
+        .unwrap()
+        .call::<_, (Roster, u64)>("join", &request)
+        .await
+        .unwrap();
+    assert!(roster.peers.contains_key(&late.id));
+    sleep(Duration::from_secs(4)).await;
+    let follower = &followers[0];
+    timeout(Duration::from_secs(10), async {
+        while !follower.0.links.store.roster().peers.contains_key(&late.id) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let again = Link::new(&follower.0.peer, &shown)
+        .unwrap()
+        .call::<_, (Roster, u64)>("join", &request)
+        .await;
+    let (roster, _) = again.unwrap_or_else(|e| panic!("a retry after expiry was refused: {e}"));
+    assert!(roster.peers.contains_key(&late.id));
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
@@ -7700,8 +7736,160 @@ async fn a_join_without_a_valid_authorization_is_refused_for_good() {
     let thief = crate::auth::Identity::create(&dir.path().join("thief.key")).unwrap();
     let error = refused(thief.with_authorization(&request.3).unwrap(), request.clone()).await;
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
-    assert!(!leader.0.links.store.roster().peers.values().any(|p| p.name == "bare"));
+    // Refusals the joiner does not make itself, from a request sent past its own checks: the authorization is for
+    // another name (the handshake takes it, the key matches), or the record was changed after it was signed.
+    let (_, request, _) = raw_join(dir.path(), "named", &leader);
+    let named = crate::auth::Identity::open(&dir.path().join("named.key")).unwrap();
+    let other_name = grant(&request.0.key, "someone-else", &leader, crate::auth::now() + 3600);
+    let mut wrong_name = request.clone();
+    wrong_name.3 = other_name.clone();
+    let error = refused(named.with_authorization(&other_name).unwrap(), wrong_name).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert!(error.to_string().contains("for name"), "{error}");
+    let mut tampered = request.clone();
+    tampered.0.addr = "127.0.0.1:3".parse().unwrap();
+    let error = refused(named.with_authorization(&request.3).unwrap(), tampered).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert!(error.to_string().contains("identity mismatch"), "{error}");
+    assert!(
+        !leader
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .values()
+            .any(|p| p.name == "bare" || p.name == "named")
+    );
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+// A voter whose disk is gone asks again within the 5 minutes with the authorization that admitted it, at a leader
+// elected since, which never heard it run: it must not get its old Raft identity back without its log and vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wiped_voter_retrying_its_join_at_a_new_leader_is_refused() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let a = &followers[0];
+    // A voter's seat comes free: the joiner takes it.
+    followers[1].stop().await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        while leader.remove("slow").await.is_err() {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("slow not removed");
+    let mut cfg = joiner_config(&dir, &leader);
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    let key = crate::auth::Identity::open_or_create(&cfg.node.data_dir.join(&cfg.node.key))
+        .unwrap()
+        .key();
+    let authorization = crate::auth::testing::operator()
+        .authorize(&crate::auth::Grant {
+            mesh: cfg.cluster.mesh.clone(),
+            node: key,
+            name: cfg.node.id.clone(),
+            expires: crate::auth::now() + 3600,
+            via: vec![leader.contact(), a.contact()],
+        })
+        .unwrap();
+    let joiner = Node::join(cfg.clone(), &authorization).await.unwrap();
+    let j = joiner.id();
+    // It becomes the third voter.
+    timeout(Duration::from_secs(20), async {
+        while !voter_set(&leader).contains(&j) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the joiner never became a voter");
+    cfg.node.listen = joiner.0.peer.addr;
+    joiner.stop().await.unwrap();
+    // Its disk is gone; its key is left.
+    let key = std::fs::read(cfg.node.data_dir.join(&cfg.node.key)).unwrap();
+    std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
+    std::fs::create_dir_all(&cfg.node.data_dir).unwrap();
+    std::fs::write(cfg.node.data_dir.join(&cfg.node.key), &key).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        cfg.node.data_dir.join(&cfg.node.key),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    // Another voter leads now, and has not heard the node run.
+    leader.0.raft.trigger().transfer_leader(a.id()).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while a.leader() != Some(a.id()) || leader.leader() != Some(a.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leadership did not move");
+    for n in [&leader, a] {
+        n.0.links.store.marks.lock().unwrap().forget(j);
+    }
+    let retried = timeout(Duration::from_secs(40), Node::join(cfg, &authorization))
+        .await
+        .expect("join hangs");
+    let error = match retried {
+        Ok(back) => {
+            back.stop().await.unwrap();
+            panic!("a wiped voter took its old identity back at the new leader")
+        }
+        Err(e) => e,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert!(error.to_string().contains("was a member"), "{error}");
+    for n in [a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+// One member the authorization names refuses it (its config does not pin the operator key yet, as in the middle
+// of a rotation): the join goes on to the next member it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_refused_by_one_member_it_names_tries_the_next() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let fast = &followers[0];
+    let mut unpinned = fast.0.cfg.clone();
+    unpinned.node.listen = fast.0.peer.addr;
+    unpinned.cluster.operator_keys =
+        vec![crate::auth::OperatorKey::from_seed(&[9; crate::auth::SEED_LEN]).unwrap().pin()];
+    fast.stop().await.unwrap();
+    let fast = Node::start(unpinned).await.unwrap();
+    let cfg = joiner_config(&dir, &leader);
+    let key = crate::auth::Identity::open_or_create(&cfg.node.data_dir.join(&cfg.node.key))
+        .unwrap()
+        .key();
+    let grant = |via: Vec<crate::auth::Contact>| {
+        crate::auth::testing::operator()
+            .authorize(&crate::auth::Grant {
+                mesh: cfg.cluster.mesh.clone(),
+                node: key.clone(),
+                name: cfg.node.id.clone(),
+                expires: crate::auth::now() + 3600,
+                via,
+            })
+            .unwrap()
+    };
+    // Through that member alone: refused for good.
+    let refused = timeout(Duration::from_secs(30), Node::join(cfg.clone(), &grant(vec![fast.contact()])))
+        .await
+        .expect("join hangs")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    // Naming it first and the leader second: joined.
+    let joined = timeout(
+        Duration::from_secs(30),
+        Node::join(cfg.clone(), &grant(vec![fast.contact(), leader.contact()])),
+    )
+    .await
+    .expect("join hangs")
+    .unwrap_or_else(|e| panic!("stopped at the member that refused: {e}"));
+    for n in [&joined, &fast, &followers[1], &leader] {
         n.stop().await.unwrap();
     }
 }

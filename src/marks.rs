@@ -155,6 +155,14 @@ impl Marks {
     pub fn knows(&self, peer: u64) -> bool {
         self.peers.contains_key(&peer)
     }
+    /// As a node that never heard `peer` run (a leader elected later that it never talked to).
+    #[cfg(test)]
+    pub fn forget(&mut self, peer: u64) {
+        // All of it: a save still pending for this peer would look up its mark.
+        self.peers.remove(&peer);
+        self.earlier.remove(&peer);
+        self.unsaved.remove(&peer);
+    }
     pub fn stamp(&self, peer: u64, headers: &mut HeaderMap) {
         let mut set = |name, value: String| {
             headers.insert(name, value.parse().expect("hexadecimal header"));

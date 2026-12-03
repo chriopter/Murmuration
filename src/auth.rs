@@ -374,12 +374,16 @@ impl Authorization {
         }
         Ok(grant)
     }
-    /// The grant, if valid for joining node `key` as `name` at `now`.
-    #[cfg(test)]
-    pub(crate) fn admits(&self, trust: &Trust, key: &[u8], name: &str, now: u64) -> Result<Grant> {
+    /// The grant, if an operator key pinned in `trust` signed it for this mesh, node key `key` and name `name`.
+    /// Expiry is not checked here: a member checks it in the handshake, the leader for a new admission only.
+    pub(crate) fn grant_for(&self, trust: &Trust, key: &[u8], name: &str) -> Result<Grant> {
         let grant = self.verify(trust)?;
         if grant.node != key {
-            return Err(refused("the join authorization is for another node key"));
+            return Err(refused(format!(
+                "the join authorization is for node key {}, not {}",
+                key_id_hex(&grant.node),
+                key_id_hex(key)
+            )));
         }
         if grant.name != name {
             return Err(refused(format!(
@@ -387,6 +391,12 @@ impl Authorization {
                 grant.name
             )));
         }
+        Ok(grant)
+    }
+    /// The grant, if valid for joining node `key` as `name` at `now`.
+    #[cfg(test)]
+    pub(crate) fn admits(&self, trust: &Trust, key: &[u8], name: &str, now: u64) -> Result<Grant> {
+        let grant = self.grant_for(trust, key, name)?;
         if grant.expires <= now {
             return Err(refused("the join authorization has expired"));
         }

@@ -82,7 +82,7 @@ Murmur is a Rust library; your app runs the node in its own process.
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
 2. **Configure:** one `murmur.toml` per server, see below
 3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, &authorization)` to add a server and `Node::start(cfg)` to restart one.
-4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`; `murmur leave` before a restart, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both)
+4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`; `murmur leave` when a server leaves the mesh for good, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both). To restart a node, stop its process and `murmur start` it
 
 **Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key.
 
@@ -150,7 +150,7 @@ murmur operator-key new op.key   # on the operator's machine: prints the pin for
 murmur node-key new    # on a new server: its key, prints the key id
 murmur authorize --operator-key op.key --node-pub <key id> --name fra-2 --via fra-1.example.net:7400=<key id of fra-1> --out fra-2.auth
 murmur join fra-2.auth # on the new server, with an empty data dir
-murmur leave           # before a restart: hands over leadership and its copies
+murmur leave           # leaving the mesh for good: hands over leadership and its copies (not for a restart)
 murmur members         # id, generation, name, zone, live, retired of every member
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
 murmur status          # members, this node, and "safe to upgrade: yes/no" with the reasons
@@ -175,11 +175,11 @@ More: [guide](docs/guide.md) (all calls, files, queries, events) · [SPEC.md](SP
 
 - **Add:** `murmur node-key new` on the new server, `murmur authorize` on the operator's machine (key, name, members to join through, valid 1 hour by default), then `murmur join <file>` on the new server. The leader checks the operator's signature and that the key was never a member, then signs the new key into the member list. A key that was a member never joins again.
 - **Remove:** `murmur members`, note the member's id and generation, then `murmur remove <id> <generation>`. Refused when the voters that answer would no longer be a majority. If it times out, it prints the exact command to repeat.
-- **Restart:** `murmur leave` hands over leadership and its stray copies first, so writes continue.
+- **Restart:** stop the process and `murmur start` it; it catches up on its own, and a voter's absence costs at most an election. Not `murmur leave`: that retires the node for good, and its key never joins again.
 
 #### What is not protected
 
-- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and remove nodes; it cannot admit one the operator did not authorize. Encrypt and sign what must survive that in your app.
+- **Every member is fully trusted:** the majority vote protects against failures, not against a taken-over node. Such a node can change and delete synced data, delete stray rows, and remove nodes. Operator authorizations are checked by the members a joiner reaches and by the leader, not when the admission is applied (the log entry carries only the leader's signature): a taken-over node that becomes leader can admit any key that was never a member. Encrypt and sign what must survive that in your app.
 
 </details>
 
@@ -256,7 +256,7 @@ Operational rules:
 The full list, with the reasons, is in SPEC (Pilot operating rules).
 
 - Join: `murmur node-key new` on the new server, `murmur authorize` (valid no longer than needed, two or more `--via` members), `murmur join <file>` with an empty data dir.
-- The operator key lives in the password manager, never on a node; every node's config pins its SHA-256. Lost: make a new one, put its pin into every node's config over SSH, remove the old one, restart the nodes one at a time.
+- The operator key lives in the password manager, never on a node; every node's config pins its SHA-256. Lost: make a new one, put its pin into every node's config over SSH, remove the old one, restart the nodes one at a time (stop the process, `murmur start`; never `murmur leave` for it).
 - A removed or lost node rejoins only as a new node: new key, empty data dir, new authorization; never with an old data dir (backup, VM snapshot, removed node). A removed node that still runs stays running until `handover_pending()` is `None` and `fault()` is set; then stop it, and never start it again.
 - Remove dead members promptly. Stop a removed node that still hands over 23 hours after its removal.
 - One membership change at a time. Note id and generation (`murmur members`) before a remove. After `TimedOut`: `read_barrier()`, then `members()`; a member still listed proves nothing yet; repeat only `remove_id(id, generation)` (the CLI prints the command).

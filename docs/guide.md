@@ -55,12 +55,12 @@ parity.zones = 2         # in at least 2 zones
 | Node key | new server | `murmur node-key new` prints the key id (`murmur node-key public` again later) |
 | Authorize | operator's machine | `murmur authorize --operator-key op.key --node-pub <key id> --name <name> --via <host:port>=<key id of a member> [--via ...] [--valid 1h] --out <file>` |
 | Join | new server | `murmur join <file>` with an empty `data_dir`; it catches up on its own |
-| Restart a node | that node | `murmur leave`, then `murmur start` |
+| Restart a node | that node | stop the process (the service manager), then `murmur start`; not `murmur leave`, which retires the node for good |
 | Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First `murmur status` must say `safe to upgrade: yes` |
 | List the members | any node | `murmur members`: id, generation, name, zone, live, retired |
 | Retire a dead node | any node | `murmur remove <id> <generation>`, both from `murmur members` |
 | Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then a new key, a new authorization and `murmur join <file>` with an empty `data_dir` |
-| Replace the operator key | every node | new `murmur operator-key new`, its pin into `operator_keys` of every node, the old pin out, restart each node (`murmur leave` first) |
+| Replace the operator key | every node | new `murmur operator-key new`, its pin into `operator_keys` of every node, the old pin out, restart each node: stop the process, `murmur start` (no `leave`) |
 
 `members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`; `operator-key` and `authorize` need no node and no config (`authorize` takes `--mesh`, or reads it from the config if there is one). A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
 
