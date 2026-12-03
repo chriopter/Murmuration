@@ -2481,3 +2481,67 @@ async fn an_admission_records_its_invite_and_forgets_those_that_can_no_longer_be
     let records = roster.aliases.keys().filter(|k| k.starts_with("admitted")).count();
     assert_eq!(records, 2, "{:?}", roster.aliases);
 }
+
+// 149c02a recorded the invite on every Admit; this version records it only for Admitted and replays an Admit without.
+// A member that applied an admission under 149c02a and one that replays it now differ only in that record: they
+// answer every question alike once the join can no longer be repeated (300 s by the time in the entry), and the next
+// admission makes their member lists equal byte for byte.
+#[tokio::test]
+async fn an_admission_applied_by_the_release_before_and_its_replay_answer_alike_and_converge() {
+    let at = crate::auth::now() - 1000;
+    let (start, recorded, joiner, token) = admitted_under(
+        |token, admitted, peer, signer, signature| Command::Admitted {
+            token,
+            admitted,
+            peer,
+            signer,
+            signature,
+        },
+        at,
+        false,
+    );
+    // The same entry, as the release before wrote it.
+    let legacy: Vec<EntryOf<C>> = recorded
+        .iter()
+        .map(|e| match &e.payload {
+            openraft::impls::EntryPayload::Normal(Command::Admitted {
+                token,
+                admitted,
+                peer,
+                signer,
+                signature,
+            }) => EntryOf::<C>::new_normal(
+                e.log_id(),
+                Command::Admit {
+                    token: token.clone(),
+                    admitted: *admitted,
+                    peer: peer.clone(),
+                    signer: *signer,
+                    signature: signature.clone(),
+                },
+            ),
+            _ => e.clone(),
+        })
+        .collect();
+    let (_a, applied_then) = replayed(start.clone(), &recorded).await;
+    let (_b, replayed_now) = replayed(start, &legacy).await;
+    assert_eq!(applied_then.version(), replayed_now.version());
+    assert_eq!(
+        applied_then.peers.keys().collect::<Vec<_>>(),
+        replayed_now.peers.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(applied_then.invites, replayed_now.invites);
+    assert_eq!(applied_then.removed, replayed_now.removed);
+    // From the end of the window on, the record answers nothing on either side.
+    for now in [at + JOIN_RETRY_SECS, at + 86400] {
+        for roster in [&applied_then, &replayed_now] {
+            assert!(!roster.same_admission(joiner.id, &token, now));
+            assert!(!roster.admitted_with(&token, now));
+        }
+    }
+    // The next admission (later than the window) drops the record first: then the lists are the same bytes.
+    let (mut a, mut b) = ((*applied_then).clone(), (*replayed_now).clone());
+    a.forget_admissions_before(at + JOIN_RETRY_SECS);
+    b.forget_admissions_before(at + JOIN_RETRY_SECS);
+    assert_eq!(crate::codec::to_vec(&a).unwrap(), crate::codec::to_vec(&b).unwrap());
+}
