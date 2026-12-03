@@ -1546,6 +1546,11 @@ impl Roster {
             }
         }
     }
+    /// Which admission of `id` this is: the leader's time of its last removal (0 if none is kept). A removal
+    /// changes it, and the member list carries it, so every member reads the same.
+    pub fn generation(&self, id: u64) -> u64 {
+        self.aliases.get(&format!("{REMOVED_AT}{id}")).copied().unwrap_or(0)
+    }
     pub fn removals(&self) -> std::collections::BTreeMap<u64, i64> {
         self.aliases
             .range(REMOVED_AT.to_string()..)

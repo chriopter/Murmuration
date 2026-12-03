@@ -74,6 +74,13 @@ pub(super) static HELD_WRITE: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 pub(super) static HOLD_REMOVE_ANSWERS: std::sync::Mutex<BTreeMap<u64, bool>> =
     std::sync::Mutex::new(BTreeMap::new());
+/// Members that answer a drain only once taken out of here, then break the connection; HELD_DRAIN once one is held.
+#[cfg(test)]
+pub(super) static HOLD_DRAIN_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
+    std::sync::Mutex::new(BTreeSet::new());
+#[cfg(test)]
+pub(super) static HELD_DRAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Members that do not see invites until they have applied what they committed (as a leader just elected).
 #[cfg(test)]
 pub(super) static HIDE_INVITES: std::sync::Mutex<BTreeSet<u64>> =
@@ -779,7 +786,17 @@ impl Node {
             }
             "drain" => {
                 self.wait_for_retirement(arg!()).await?;
-                reply!(self.handoff().await?)
+                self.handoff().await?;
+                // Done; then the connection breaks before the answer leaves, while the test holds it.
+                #[cfg(test)]
+                if HOLD_DRAIN_ANSWERS.lock().unwrap().contains(&self.id()) {
+                    HELD_DRAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while HOLD_DRAIN_ANSWERS.lock().unwrap().contains(&self.id()) {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("the test breaks the connection here");
+                }
+                reply!(())
             }
             "leaving" => {
                 self.0.links.seen.lock().unwrap().leave(sender);

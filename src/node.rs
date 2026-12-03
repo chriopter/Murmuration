@@ -91,6 +91,9 @@ pub struct Member {
     pub name: String,
     pub zone: String,
     pub live: bool,
+    /// Which admission of this id: changes when the member is removed (and admitted again). `remove_id` with it
+    /// removes this admission only.
+    pub generation: u64,
 }
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
@@ -905,6 +908,7 @@ impl Node {
             .values()
             .map(|p| Member {
                 id: p.id,
+                generation: roster.generation(p.id),
                 name: p.name.clone(),
                 zone: p.zone.clone(),
                 live: p.id == self.id()
@@ -4068,30 +4072,27 @@ impl Node {
         tracing::info!("member joined");
         self.0.links.store.admission_async().await
     }
-    /// Remove the member of this name. The name is resolved to the member's id here when this node knows it, and the
-    /// remove then acts on that id only: a retry within this call cannot hit a later node that took the name. A
-    /// caller that tries again after `TimedOut` should use `remove_id` with the id it meant.
+    /// Remove the member of this name. The name is resolved here to the member's id and admission (as `members`
+    /// reports them), and the remove acts on that admission only: a retry within this call cannot hit a later node
+    /// that took the name, nor the same node admitted again. After `TimedOut`, check `members` and repeat with
+    /// `remove_id` and the id and generation meant.
     pub async fn remove(&self, name: &str) -> Result<()> {
-        let id = self
-            .0
-            .links
-            .store
-            .roster()
-            .peers
-            .values()
-            .find(|p| p.name == name)
-            .map(|p| p.id);
+        let roster = self.0.links.store.roster();
+        let found = roster.peers.values().find(|p| p.name == name);
         self.remove_target(RemoveTarget {
             name: Some(name.to_owned()),
-            id,
+            id: found.map(|p| p.id),
+            generation: found.map(|p| roster.generation(p.id)),
         })
         .await
     }
-    /// Remove the member with this id. Safe to repeat: once it is removed, a repeat finds no such member.
-    pub async fn remove_id(&self, id: u64) -> Result<()> {
+    /// Remove the member with this id, as admitted at `generation` (`Member::generation`). Safe to repeat: once that
+    /// admission is removed, a repeat finds no such member, also when the same node was admitted again meanwhile.
+    pub async fn remove_id(&self, id: u64, generation: u64) -> Result<()> {
         self.remove_target(RemoveTarget {
             name: None,
             id: Some(id),
+            generation: Some(generation),
         })
         .await
     }
@@ -4138,8 +4139,11 @@ impl Node {
     }
 
     async fn remove_member(&self, target: &RemoveTarget) -> Result<u64> {
+        if target.name.is_none() && target.id.is_none() {
+            return Err(err("a remove names a member"));
+        }
         let known = self.0.links.store.roster();
-        if let Some(peer) = known.peers.values().find(|p| target.names(p)) {
+        if let Some(peer) = known.peers.values().find(|p| target.names(&known, p)) {
             // The leader itself, for example a voter elected after a remove of it was cut short: another voter
             // takes over and removes it.
             if peer.id == self.id() {
@@ -4151,6 +4155,7 @@ impl Node {
                 let onward = RemoveTarget {
                     name: target.name.clone(),
                     id: Some(peer.id),
+                    generation: Some(known.generation(peer.id)),
                 };
                 return self.0.links.get(next)?.call_once("remove", &onward).await;
             }
@@ -4159,14 +4164,11 @@ impl Node {
         let _guard = self
             .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
             .await?;
-        let peer = self
-            .0
-            .links
-            .store
-            .roster()
+        let roster = self.0.links.store.roster();
+        let peer = roster
             .peers
             .values()
-            .find(|p| target.names(p))
+            .find(|p| target.names(&roster, p))
             .cloned()
             .ok_or_else(|| not_found(target.missing()))?;
         self.remove_registered(peer.id).await
@@ -4325,7 +4327,9 @@ impl Node {
         // A reachable member can still own the only copy. Drain it before revocation.
         let link = self.0.links.get(id)?;
         match link.call::<_, ()>("ping", &()).await {
-            Ok(()) => link.call::<_, ()>("drain", &index).await?,
+            // The member is retired already: a lost answer of its drain is an unknown outcome (TimedOut), not
+            // "not run". The remove goes on from here when repeated.
+            Ok(()) => link.call_once::<_, ()>("drain", &index).await?,
             Err(e) if is_transport_error(&e) => (),
             Err(e) => return Err(e),
         }
@@ -4389,12 +4393,18 @@ impl Node {
 pub(crate) struct RemoveTarget {
     name: Option<String>,
     id: Option<u64>,
+    generation: Option<u64>,
 }
 impl RemoveTarget {
-    fn names(&self, p: &crate::Peer) -> bool {
-        self.id.is_none_or(|id| p.id == id) && self.name.as_ref().is_none_or(|name| p.name == *name)
+    fn names(&self, roster: &Roster, p: &crate::Peer) -> bool {
+        self.id.is_none_or(|id| p.id == id)
+            && self.name.as_ref().is_none_or(|name| p.name == *name)
+            && self.generation.is_none_or(|g| roster.generation(p.id) == g)
     }
     fn missing(&self) -> String {
+        if self.generation.is_some() && self.id.is_some() {
+            return "no such member of that admission: removed already, or removed and admitted again since".into();
+        }
         match (&self.name, self.id) {
             (Some(name), Some(_)) => format!("no member {name} with that key: removed already, or the name is another node's now"),
             (_, Some(id)) => format!("no member with id {id}: removed already"),
@@ -6876,6 +6886,93 @@ async fn a_join_reaches_a_new_leader_that_has_not_applied_its_invite_yet() {
     let joined = joined.unwrap_or_else(|e| panic!("a valid invite was refused: {e}"));
     for n in followers.iter().chain([&leader, &joined]) {
         n.stop().await.unwrap();
+    }
+}
+
+// A member that is no voter, its config to come back with its data dir, and its admission as members() reports it.
+#[cfg(test)]
+fn learner_of(leader: &Node, followers: &[Node]) -> (usize, Config, u64) {
+    let voters: Vec<u64> = leader
+        .0
+        .raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    let i = followers.iter().position(|f| !voters.contains(&f.id())).unwrap();
+    let mut cfg = followers[i].0.cfg.clone();
+    cfg.node.listen = followers[i].0.peer.addr;
+    let generation = leader
+        .members()
+        .into_iter()
+        .find(|m| m.id == followers[i].id())
+        .unwrap()
+        .generation;
+    (i, cfg, generation)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_remove_id_does_not_remove_the_same_node_admitted_again() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    let (i, cfg, generation) = learner_of(&leader, &followers);
+    let z = followers[i].id();
+    followers[i].stop().await.unwrap();
+    leader.remove_id(z, generation).await.unwrap();
+    // Back with its data dir, the same key: admitted again.
+    let back = Node::join(cfg, &leader.invite().await.unwrap())
+        .await
+        .unwrap();
+    assert!(leader.0.links.store.roster().peers.contains_key(&z));
+    // The caller did not learn that its remove ran (TimedOut, say) and repeats it.
+    let repeated = leader.remove_id(z, generation).await;
+    let error = repeated.expect_err("removed the node admitted again");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    assert!(leader.0.links.store.roster().peers.contains_key(&z));
+    let now = leader.members().into_iter().find(|m| m.id == z).unwrap().generation;
+    assert_ne!(now, generation);
+    back.stop().await.unwrap();
+    for (j, n) in followers.iter().enumerate() {
+        if j != i {
+            n.stop().await.unwrap();
+        }
+    }
+    leader.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_drain_answer_after_retirement_is_not_said_to_be_unsent() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    let (i, _, generation) = learner_of(&leader, &followers);
+    let z = followers[i].id();
+    rpc::HELD_DRAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+    rpc::HOLD_DRAIN_ANSWERS.lock().unwrap().insert(z);
+    let removal = tokio::spawn({
+        let leader = leader.clone();
+        async move { leader.remove_id(z, generation).await }
+    });
+    timeout(Duration::from_secs(30), async {
+        while !rpc::HELD_DRAIN.load(std::sync::atomic::Ordering::SeqCst) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the member was never drained");
+    rpc::HOLD_DRAIN_ANSWERS.lock().unwrap().remove(&z);
+    let error = timeout(Duration::from_secs(20), removal)
+        .await
+        .expect("remove hangs")
+        .unwrap()
+        .expect_err("answered without an answer");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a remove that retired the member is said to be safe to send again: {error}"
+    );
+    assert!(leader.0.links.store.roster().is_retired(z));
+    for n in followers.iter().chain([&leader]) {
+        let _ = n.stop().await;
     }
 }
 
