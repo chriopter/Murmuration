@@ -495,15 +495,20 @@ impl Node {
         }
         let roster = self.0.links.store.roster();
         // A removed node that hands over learns the members of now: those it may offer its rows to.
+        // Only within its return window, and only what handing over needs: the members, no invites.
         if p.method == "removal_roster" && self.removed_member(&key) {
             self.require_serving()?;
-            let state = self
+            self.require_may_return(crate::auth::node_id(&key)).await?;
+            let (mut roster, index) = self
                 .0
                 .links
                 .store
                 .admission_async()
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
+            roster.invites.clear();
+            self.require_serving()?;
+            let state = (roster, index);
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&state).map_err(failed)?,
@@ -694,19 +699,12 @@ impl Node {
         let live = self.live_members();
         let mut verdicts: Vec<Holders> = records.iter().map(|_| Holders::NotDeleted).collect();
         let mut asked = BTreeMap::<u64, Vec<usize>>::new();
+        let mut here = Vec::new();
         for (i, r) in records.iter().enumerate() {
             if r.deleted.is_some() {
                 continue;
             }
-            let id = r.row.id.clone();
-            if self
-                .with_target(move |t| t.lookup(&id))
-                .await
-                .is_ok_and(|here| here.is_some_and(|here| here.deleted.is_some()))
-            {
-                verdicts[i] = Holders::Deleted;
-                continue;
-            }
+            here.push(r.row.id.clone());
             for holder in self.ideal_holders(r) {
                 if holder == self.id() {
                     continue;
@@ -720,7 +718,15 @@ impl Node {
                 }
             }
         }
-        let replies = join_all(asked.into_iter().map(|(holder, indices)| async move {
+        // Tombstones here: one read of all ids, beside the holders' answers and within the same time.
+        let local = async {
+            timeout(HOLDER_ASK, self.deleted_ids(here))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
+        let asks = join_all(asked.into_iter().map(|(holder, indices)| async move {
             let mut deleted = BTreeSet::new();
             for chunk in indices.chunks(crate::query::PAGE_LIMIT as usize) {
                 let ids: Vec<String> = chunk.iter().map(|&i| records[i].row.id.clone()).collect();
@@ -737,8 +743,14 @@ impl Node {
                 }
             }
             (indices, Ok(deleted))
-        }))
-        .await;
+        }));
+        let (local, replies) = tokio::join!(local, asks);
+        let local: BTreeSet<String> = local.into_iter().collect();
+        for (i, r) in records.iter().enumerate() {
+            if r.deleted.is_none() && local.contains(&r.row.id) {
+                verdicts[i] = Holders::Deleted;
+            }
+        }
         for (indices, reply) in replies {
             for i in indices {
                 let verdict = match &reply {

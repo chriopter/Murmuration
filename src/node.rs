@@ -1685,27 +1685,33 @@ impl Node {
     // hand over to a member that joined meanwhile, and count the members of now when they say it is too late.
     async fn refresh_removed_roster(&self) {
         let roster = self.0.links.store.roster();
-        let mut members = self.live_members();
-        members.extend(roster.peers.keys().filter(|id| !members.contains(id)).copied().collect::<Vec<_>>());
-        members.retain(|id| *id != self.id());
-        for id in members {
-            let reply = timeout(Duration::from_secs(2), async {
+        let members: Vec<u64> = roster.peers.keys().copied().filter(|id| *id != self.id()).collect();
+        // Every member at once: the newest list any of them has wins, not the first answer.
+        let replies = join_all(members.into_iter().map(|id| async move {
+            timeout(Duration::from_secs(2), async {
                 self.0
                     .links
                     .get(id)?
                     .call::<_, (Roster, u64)>("removal_roster", &())
                     .await
             })
-            .await;
-            if let Ok(Ok((roster, index))) = reply {
-                let store = self.0.links.store.clone();
-                match tokio::task::spawn_blocking(move || store.seed_newer(roster, index)).await {
-                    Ok(Ok(true)) => tracing::info!(id, "took over the members of now"),
-                    Ok(Err(e)) => tracing::warn!(%e, "members of now not saved"),
-                    _ => {}
-                }
-                return;
-            }
+            .await
+            .ok()
+            .and_then(Result::ok)
+        }))
+        .await;
+        let Some((roster, index)) = replies
+            .into_iter()
+            .flatten()
+            .max_by_key(|(roster, index)| (roster.version(), *index))
+        else {
+            return;
+        };
+        let store = self.0.links.store.clone();
+        match tokio::task::spawn_blocking(move || store.seed_newer(roster, index)).await {
+            Ok(Ok(true)) => tracing::info!("took over the members of now"),
+            Ok(Err(e)) => tracing::warn!(%e, "members of now not saved"),
+            _ => {}
         }
     }
     /// Whether removed member `id` may still come back with its data dir or hand over what it holds.
@@ -5377,6 +5383,42 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_learns_the_members_only_within_its_window_and_no_invites() {
+    let (_dir, leader, followers) =
+        wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
+    let z = &followers[1];
+    remove_unheard(&leader, z, &leader).await;
+    timeout(Duration::from_secs(10), async {
+        while leader.0.links.store.roster().peers.contains_key(&z.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _invite = leader.invite().await.unwrap();
+    assert!(!leader.0.links.store.roster().invites.is_empty());
+    let link = z.0.links.get(leader.id()).unwrap();
+    let (roster, _) = link
+        .call::<_, (Roster, u64)>("removal_roster", &())
+        .await
+        .unwrap();
+    assert!(roster.peers.contains_key(&leader.id()));
+    assert!(roster.invites.is_empty(), "a removed node was given invite keys");
+    // A day after the removal: nothing more.
+    let mut aged = (*leader.0.links.store.roster()).clone();
+    aged.age_removals(24 * 3600);
+    leader.0.links.store.seed(aged, None).unwrap();
+    let late = link.call::<_, (Roster, u64)>("removal_roster", &()).await;
+    assert!(
+        late.as_ref().is_err_and(is_too_late),
+        "{:?}",
+        late.map(|_| ())
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
@@ -5504,11 +5546,16 @@ async fn a_removed_node_counts_the_members_of_now() {
         })
         .await
         .unwrap();
+    }
+    assert!(!z.0.links.store.roster().peers.contains_key(&d.id()), "z knows d already");
+    // Within its window z asks for the members of now, as each of its attempts does.
+    z.refresh_removed_roster().await;
+    assert!(z.0.links.store.roster().peers.contains_key(&d.id()), "z did not learn of d");
+    for n in [&leader, &d] {
         let mut roster = (*n.0.links.store.roster()).clone();
         roster.age_removals(24 * 3600);
         n.0.links.store.seed(roster, None).unwrap();
     }
-    assert!(!z.0.links.store.roster().peers.contains_key(&d.id()), "z knows d already");
     let handed = timeout(Duration::from_secs(60), z.hand_over_removed()).await;
     assert!(
         matches!(&handed, Ok(Err(e)) if is_too_late(e)),
