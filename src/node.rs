@@ -3300,6 +3300,9 @@ impl Node {
             .map_err(not_connected)?;
         // Once the core stopped answering, every write of the group it took may be in the log.
         let mut cut_off = false;
+        // An earlier write of the group that was not confirmed (discarded, or its outcome unknown): the writes
+        // prepared after it saw it as done, so their own SQL errors may not hold.
+        let mut unconfirmed = false;
         for result in results {
             let answer = match result {
                 Ok(_) if cut_off => Err(interrupted()),
@@ -3316,13 +3319,20 @@ impl Node {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             return Err(e);
                         }
+                        unconfirmed = true;
                         Err(e)
                     }
                     Some(Err(_)) | None => {
                         cut_off = true;
+                        unconfirmed = true;
                         Err(interrupted())
                     }
                 },
+                // Never proposed: prepared again on its own (WouldBlock is tried again), not failed on the
+                // strength of a write that may never commit.
+                Err(e) if unconfirmed || cut_off => Err(retry_write(format!(
+                    "an earlier write of its group was not confirmed; prepared again ({e})"
+                ))),
                 Err(e) => Err(e),
             };
             let _ = batch.remove(0).reply.send(answer);
@@ -6872,6 +6882,78 @@ async fn a_follower_that_cannot_apply_a_confirmed_write_in_time_does_not_call_it
         .unwrap();
     assert_eq!(rows, 1);
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_written_by_the_member_asked_keeps_its_kind() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let statements: crate::value::Statements = vec![("INSERT INTO t VALUES(1)".into(), Vec::new())];
+    // A member that does not lead refuses the write before anything is appended: its own answer, marked so.
+    let refused = followers[0]
+        .0
+        .links
+        .get(followers[1].id())
+        .unwrap()
+        .call_once::<_, (crate::value::Results, u64)>("write", &statements)
+        .await
+        .err()
+        .expect("a follower took a write");
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock, "{refused}");
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_of_a_group_is_not_failed_by_an_earlier_write_that_did_not_commit() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    leader
+        .execute_synced("CREATE TABLE u(id TEXT PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let before = leader.0.raft.metrics().borrow_watched().last_log_index;
+    for f in &followers {
+        cut(&leader, f, 1000);
+        cut(f, &leader, 1000);
+    }
+    // Both in one group: the second is prepared on top of the first and fails UNIQUE on it.
+    let queue = leader.0.sql_queue.lock().await;
+    let first = tokio::spawn({
+        let n = leader.clone();
+        async move { n.execute_synced("INSERT INTO u VALUES('x')", &[]).await }
+    });
+    sleep(Duration::from_millis(100)).await;
+    let second = tokio::spawn({
+        let n = leader.clone();
+        async move { n.execute_synced("INSERT INTO u VALUES('x')", &[]).await }
+    });
+    sleep(Duration::from_millis(100)).await;
+    drop(queue);
+    timeout(Duration::from_secs(3), async {
+        while leader.0.raft.metrics().borrow_watched().last_log_index < before.map(|i| i + 1) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first write was not proposed");
+    // The first never commits: Raft stops under it.
+    leader.0.raft.shutdown().await.unwrap();
+    let first = first.await.unwrap().expect_err("committed without a majority");
+    assert_eq!(first.kind(), std::io::ErrorKind::TimedOut, "{first}");
+    let second = second.await.unwrap().expect_err("committed without a majority");
+    assert!(
+        !second.to_string().contains("UNIQUE"),
+        "failed on a write that never committed: {second}"
+    );
+    assert_eq!(second.kind(), std::io::ErrorKind::NotConnected, "{second}");
+    let _ = leader.stop().await;
+    for n in followers.iter() {
         n.stop().await.unwrap();
     }
 }
