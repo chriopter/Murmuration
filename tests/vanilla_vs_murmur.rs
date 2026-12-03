@@ -209,6 +209,8 @@ async fn mesh(dir: &Path, size: usize) -> (Vec<Node>, Vec<PathBuf>) {
     let mut paths = Vec::new();
     for i in 0..size {
         let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+        let operator = murmur::OperatorKey::from_seed(&[7u8; 32]).unwrap();
+        cfg.cluster.operator_keys = vec![operator.pin()];
         cfg.node.id = format!("bench-{i}");
         cfg.node.listen = "127.0.0.1:0".parse().unwrap();
         cfg.node.data_dir = dir.join(format!("mesh-{size}-{i}"));
@@ -225,9 +227,18 @@ async fn mesh(dir: &Path, size: usize) -> (Vec<Node>, Vec<PathBuf>) {
             },
         );
         let node = if let Some(first) = nodes.first() {
-            Node::join(cfg, &first.invite().await.unwrap())
-                .await
-                .unwrap()
+            let key = cfg.node.data_dir.join(&cfg.node.key);
+            let id = murmur::new_node_key(&key).unwrap();
+            let authorization = operator
+                .authorize(&murmur::Grant {
+                    mesh: cfg.cluster.mesh.clone(),
+                    node: murmur::from_hex(&id).unwrap(),
+                    name: cfg.node.id.clone(),
+                    expires: u64::MAX,
+                    via: vec![first.contact()],
+                })
+                .unwrap();
+            Node::join(cfg, &authorization).await.unwrap()
         } else {
             Node::found(cfg).await.unwrap()
         };

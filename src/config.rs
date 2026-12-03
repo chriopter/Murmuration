@@ -24,6 +24,12 @@ pub struct NodeConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
+    /// The name of this mesh; a join authorization names it, and is valid for it only.
+    pub mesh: String,
+    /// SHA-256 of each operator public key (hex) whose join authorizations this node trusts
+    /// (`murmur operator-key public`). Changed by editing the config and restarting the node.
+    #[serde(default)]
+    pub operator_keys: Vec<String>,
     pub voters: usize,
     pub seeds: Vec<String>,
     #[serde(default = "default_repair_grace")]
@@ -88,6 +94,16 @@ impl Config {
             || self.cluster.voters == 0
         {
             return Err(err("missing node identity, data path or voters"));
+        }
+        if self.cluster.mesh.trim().is_empty() {
+            return Err(err("missing cluster.mesh, the name of the mesh"));
+        }
+        for pin in &self.cluster.operator_keys {
+            if crate::auth::from_hex(pin).map_or(true, |k| k.len() != 32) {
+                return Err(err(
+                    "cluster.operator_keys holds the SHA-256 of each operator public key in hex (murmur operator-key public)",
+                ));
+            }
         }
         for seed in &self.cluster.seeds {
             let authority = seed

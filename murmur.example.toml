@@ -5,9 +5,12 @@ id       = "fra-1"                  # unique name in the mesh
 zone     = "eu"                     # where it stands; parity spreads over zones
 listen   = "0.0.0.0:7400"           # the one sync port, mutual TLS
 data_dir = "/var/lib/murmur"        # app.db, stray.db, local.db, Raft log
-key      = "node.key"               # own key, created on first start
+key      = "node.key"               # own key (murmur node-key new), never copied
 
 [cluster]
+mesh   = "example"                  # the mesh's name; join authorizations name it
+# SHA-256 of each operator public key whose join authorizations count (murmur operator-key public)
+operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
 voters = 5                          # the closest nodes elect the leader
 # repair_grace_secs = 60            # unsigned seconds; 0 repairs immediately
 seeds  = ["fra-1.example.net:7400"] # nodes to contact at start

@@ -117,8 +117,11 @@ pub struct Node(Arc<Inner>);
 enum Launch<'a> {
     Start,
     Found,
-    Join(&'a str),
+    Join(&'a crate::auth::Authorization),
 }
+/// What a joiner sends: its member record, its full public key and its signature over the record, and the operator
+/// authorization for its key.
+pub(crate) type JoinRequest = (crate::Peer, Vec<u8>, Vec<u8>, crate::auth::Authorization);
 struct SqlRequest {
     statements: Arc<crate::value::Statements>,
     reply: tokio::sync::oneshot::Sender<Result<(crate::value::Results, u64)>>,
@@ -234,19 +237,29 @@ impl Node {
     pub async fn found_from_listener(cfg: Config, socket: TcpListener) -> Result<Self> {
         Self::launch(cfg, socket, Launch::Found).await
     }
-    pub async fn join(cfg: Config, token: &str) -> Result<Self> {
+    /// Join a mesh with an empty data dir, the node key at `cfg.node.key` and an operator authorization for that
+    /// key (`murmur authorize`).
+    pub async fn join(cfg: Config, authorization: &crate::auth::Authorization) -> Result<Self> {
         let socket = TcpListener::bind(cfg.node.listen).await?;
-        Self::launch(cfg, socket, Launch::Join(token)).await
+        Self::launch(cfg, socket, Launch::Join(authorization)).await
     }
     async fn launch(cfg: Config, socket: TcpListener, mode: Launch<'_>) -> Result<Self> {
         cfg.validate()?;
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
+        let trust = crate::auth::Trust::of(&cfg)?;
+        let founding = matches!(mode, Launch::Found);
         let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
-                let identity = Arc::new(crate::auth::Identity::open(&key_path)?);
+                // Only the founder makes its key here; every other node's key is made on its machine before an
+                // operator authorizes it (murmur node-key new).
+                let identity = Arc::new(if founding {
+                    crate::auth::Identity::open_or_create(&key_path)?
+                } else {
+                    crate::auth::Identity::open(&key_path)?
+                });
                 let app_path = dir.join("app.db");
                 let app = Connection::open(&app_path).map_err(err)?;
                 let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
@@ -281,9 +294,15 @@ impl Node {
         match mode {
             Launch::Start if saved.peers.is_empty() => {
                 return Err(refused(format!(
-                    "no mesh in {}: join one with an invite token, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
+                    "no mesh in {}: join one with an operator authorization, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
                     cfg.node.data_dir.display()
                 )));
+            }
+            Launch::Join(_) if !saved.peers.is_empty() => {
+                return Err(refused(
+                    "this data dir belongs to a mesh already: start it. A key that was a member never joins again: \
+                     join with an empty data dir, a new node key and a new authorization",
+                ));
             }
             Launch::Found if !saved.peers.is_empty() => {
                 return Err(refused("data dir already belongs to a mesh; use start"));
@@ -314,6 +333,8 @@ impl Node {
             key,
         };
         let mut contacted = BTreeSet::new();
+        // Removed while it held rows no member has: it starts only to hand them over.
+        let mut handing_over = false;
         let seed = match mode {
             Launch::Start => {
                 let refreshed = if saved.removed.contains(&peer.key) {
@@ -328,9 +349,9 @@ impl Node {
                     Err(e) if e.to_string() == REMOVED => match target.not_handed_over()? {
                         0 => return Err(e),
                         n => {
-                            return Err(refused(format!(
-                                "{REMOVED}; {n} rows in this data dir were not handed over, joining from it saves them"
-                            )));
+                            tracing::warn!(rows = n, "removed from the mesh; started only to hand over the rows not handed over");
+                            handing_over = true;
+                            BTreeSet::new()
                         }
                     },
                     other => other?,
@@ -342,62 +363,79 @@ impl Node {
                 r.register(peer.clone());
                 Some((r, None))
             }
-            Launch::Join(token) => {
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(token)
-                    .map_err(err)?;
-                let (leader, secret): (crate::Peer, Vec<u8>) =
-                    serde_json::from_slice(&bytes).map_err(err)?;
-                if !saved.peers.is_empty() && !saved.peers.values().any(|p| p.key == leader.key) {
-                    return Err(refused("invite belongs to an unknown leader"));
+            Launch::Join(authorization) => {
+                // The joiner's config pins the operator keys too: it trusts the members the grant names only
+                // because an operator signed them. Expiry is for the members to judge, by their clocks.
+                let grant = authorization.verify(&trust)?;
+                if grant.node != peer.key {
+                    return Err(refused(format!(
+                        "the join authorization is for node key {}, this node's key is {}",
+                        crate::auth::key_id_hex(&grant.node),
+                        crate::auth::key_id_hex(&peer.key)
+                    )));
                 }
-                // Joining with what is left of an earlier run: before the mesh takes it in again, the members say
-                // whether it is the last state of this node. The inviter is one of them.
-                if !saved.peers.is_empty() {
-                    let refreshed = refresh_roster(&cfg, &peer, &identity, &store).await;
-                    if store.stale() {
-                        return Err(refused(OLD_COPY));
-                    }
-                    match refreshed {
-                        Err(e) if e.to_string() != REMOVED => return Err(e),
-                        Ok(contacted) if contacted.is_empty() => {
-                            return Err(not_connected(
-                                "no member answered to check this data dir; try again",
-                            ));
-                        }
-                        _ => {}
-                    }
+                if grant.name != peer.name {
+                    return Err(refused(format!(
+                        "the join authorization is for name {:?}, this node is {:?}",
+                        grant.name, peer.name
+                    )));
                 }
-                let link = Link::new(&leader, &crate::auth::Identity::from_der(secret)?)?;
-                // A node without a roster has no log and no vote either: it must not resume an old identity.
-                let request = (peer.clone(), identity.sign(&peer)?, saved.peers.is_empty());
-                // An election in progress (no leader known, or the inviter unreachable a moment): try again for a
-                // while instead of failing the join, which an operator would then retry by hand.
-                // One deadline for all of them, well within the time the leader answers a repeated join.
+                if grant.via.is_empty() {
+                    return Err(refused("the join authorization names no member to join through"));
+                }
+                // Its certificate carries the authorization: members accept the handshake of an authorized key.
+                let joining = identity.with_authorization(authorization)?;
+                let request: JoinRequest = (
+                    peer.clone(),
+                    identity.public_key().to_vec(),
+                    identity.sign(&peer)?,
+                    authorization.clone(),
+                );
+                // An election in progress (no leader known, or a member unreachable a moment): try again for a
+                // while instead of failing the join, which an operator would then retry by hand. Each try goes to
+                // the next member the grant names. One deadline for all of them, well within the time the leader
+                // answers a repeated join.
                 let deadline = Instant::now() + JOIN_PATIENCE;
+                let mut tries = 0usize;
                 let (r, index) = loop {
-                    match tokio::time::timeout_at(deadline.into(), link.call_as_guest("join", &request))
-                        .await
-                    {
+                    let contact = &grant.via[tries % grant.via.len()];
+                    tries += 1;
+                    let attempt = async {
+                        let addr = tokio::net::lookup_host(contact.addr.as_str())
+                            .await
+                            .map_err(|e| not_connected(format!("{}: {e}", contact.addr)))?
+                            .next()
+                            .ok_or_else(|| not_connected(format!("{}: no address", contact.addr)))?;
+                        let member = crate::Peer {
+                            zone: String::new(),
+                            id: crate::auth::node_id(&contact.key),
+                            name: contact.addr.clone(),
+                            addr,
+                            key: contact.key.clone(),
+                        };
+                        Link::new(&member, &joining)?
+                            .call_as_guest::<_, (Roster, u64)>("join", &request)
+                            .await
+                    };
+                    match tokio::time::timeout_at(deadline.into(), attempt).await {
                         Err(_) => {
                             return Err(crate::timed_out(
-                                "no leader took the join in time; its outcome is unknown, try the same invite again",
+                                "no leader took the join in time; its outcome is unknown, try the same authorization again",
                             ));
                         }
                         Ok(Err(e)) if join_retryable(&e) => {
                             if Instant::now() >= deadline {
                                 return Err(crate::timed_out(format!(
-                                    "no leader took the join in time ({e}); its outcome is unknown, try the same invite again"
+                                    "no leader took the join in time ({e}); its outcome is unknown, try the same authorization again"
                                 )));
                             }
-                            tracing::warn!(error=%e, "join not taken yet; trying again");
+                            tracing::warn!(error=%e, via=%contact.addr, "join not taken yet; trying again");
                             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         }
                         Ok(result) => break result?,
                     }
                 };
-                tracing::info!(node=%peer.name, leader=%leader.name, "joined mesh");
+                tracing::info!(node=%peer.name, "joined mesh");
                 target.reset_handover(0)?;
                 Some((r, Some(index)))
             }
@@ -413,9 +451,11 @@ impl Node {
             .await
             .map_err(err)??;
         let roster = store.roster();
-        if !roster.peers.get(&peer.id).is_some_and(|member| {
-            member.key == peer.key && member.name == peer.name && member.addr == peer.addr
-        }) {
+        if !handing_over
+            && !roster.peers.get(&peer.id).is_some_and(|member| {
+                member.key == peer.key && member.name == peer.name && member.addr == peer.addr
+            })
+        {
             return Err(err(
                 "local identity or address differs from admitted member",
             ));
@@ -433,7 +473,7 @@ impl Node {
             .as_ref()
             .map(|(s, _)| &s.view)
             .or(saved_view.as_ref().map(|(v, _)| v));
-        let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone())?);
+        let tls = tokio_rustls::TlsAcceptor::from(identity.server(store.clone(), trust)?);
         let seen: SeenMap = Arc::new(Mutex::new(crate::mesh::Contacts {
             peers: roster
                 .peers
@@ -480,7 +520,7 @@ impl Node {
         )
         .await
         .map_err(err)?;
-        target.draining = roster.is_retired(peer.id);
+        target.draining = handing_over || roster.is_retired(peer.id);
         let relations = target.tables.clone();
         let target = Arc::new(Mutex::new(target));
         let (writes, mut queued) = tokio::sync::mpsc::channel::<Write>(256);
@@ -647,7 +687,20 @@ impl Node {
             .lock()
             .unwrap()
             .extend([server, heart, maintenance, parity, fresh, sql, detect]);
-        if matches!(mode, Launch::Start) && !bootstrap {
+        if matches!(mode, Launch::Join(_)) {
+            // It learns the leader from its first append, over a connection that needs a full handshake (a few
+            // milliseconds with ML-DSA-87 certificates): a joined node is returned knowing its leader, as one
+            // started is, unless an election takes longer.
+            let _ = timeout(Duration::from_millis(ELECTION_MAX_MS), async {
+                while n.leader().is_none() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        }
+        if handing_over {
+            n.removed_from_mesh().await;
+        } else if matches!(mode, Launch::Start) && !bootstrap {
             let confirmed = timeout(Duration::from_secs(10), async {
                 loop {
                     if n.0.links.store.stale() {
@@ -701,6 +754,13 @@ impl Node {
     }
     pub fn id(&self) -> u64 {
         self.0.peer.id
+    }
+    /// This node as a joiner may join through it: its address and key id (for `Grant::via`).
+    pub fn contact(&self) -> crate::auth::Contact {
+        crate::auth::Contact {
+            addr: self.0.peer.addr.to_string(),
+            key: self.0.peer.key.clone(),
+        }
     }
     pub fn connection(&self) -> Result<Connection> {
         sync_io(|| attached(&self.0.cfg.node.data_dir))
@@ -909,11 +969,7 @@ impl Node {
         use openraft::error::{LinearizableReadError, RaftError};
         tokio::select! {
             read = self.0.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex) => match read {
-                Ok(read) => {
-                    #[cfg(test)]
-                    rpc::HIDE_INVITES.lock().unwrap().remove(&self.id());
-                    Ok(read.log_id().index)
-                }
+                Ok(read) => Ok(read.log_id().index),
                 Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
                     Err(retry_write(format!("forward to leader: {f}")))
                 }
@@ -1873,7 +1929,7 @@ impl Node {
         let text = match (left, why) {
             (Ok(0), _) => REMOVED.to_string(),
             (Ok(n), None) => format!(
-                "{REMOVED}; {n} rows in this data dir were not handed over, joining from it saves them"
+                "{REMOVED}; {n} rows in this data dir were not handed over, starting it again hands them over"
             ),
             (Ok(n), Some(why)) => {
                 format!("{REMOVED}; {n} rows in this data dir were not handed over: {why}")
@@ -3885,7 +3941,9 @@ fn packet_reader(stream: tonic::Streaming<Packet>) -> impl tokio::io::AsyncBufRe
 pub(crate) const OLD_COPY: &str = "this data dir is an older copy of this node's, members know a later state of it: remove this member and join with an empty data dir and a new key";
 // A copy of the data dir taken while the node ran is found out once the others have heard of a later mark.
 const MARK_INTERVAL: Duration = Duration::from_secs(30);
-const REMOVED: &str = "removed from the mesh; join again with a new token";
+const REMOVED: &str = "removed from the mesh; a removed key never joins again: join with an empty data dir, a new node key and a new authorization";
+// Why the leader refuses a key it knew: Raft counts on the log and the vote of everyone who ever took part.
+const WAS_MEMBER: &str = "this key was a member: a removed node, or one whose disk or key is gone, joins with an empty data dir, a new node key (murmur node-key new) and a new authorization";
 // A member's refusal of what a node removed too long ago still holds.
 const TOO_LATE: &str = "removed more than 23 hours ago: rows deleted since then would come back";
 /// A member's refusal of what a removed node hands over because its return window is over: typed, so that no
@@ -3921,8 +3979,8 @@ pub(crate) enum Salvaged {
     /// Not taken here (released here on purpose, a busy disk, a node handing off): offer it to another member.
     Elsewhere(String),
 }
-/// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting inviter).
-// Within JOIN_RETRY_SECS, so that the same invite still admits a join tried again after this.
+/// Seconds a join keeps trying while the mesh has no leader to take it (an election, a restarting member).
+// Within JOIN_RETRY_SECS, so that the same authorization still answers a join tried again after this.
 const JOIN_PATIENCE: Duration = Duration::from_secs(60);
 
 fn join_retryable(e: &std::io::Error) -> bool {
@@ -4099,94 +4157,77 @@ impl Node {
         }
         Ok(())
     }
-    pub async fn invite(&self) -> Result<String> {
-        let leader = self
-            .leader()
-            .ok_or_else(|| retry_write("leader election in progress"))?;
-        if leader == self.id() {
-            self.issue_invite().await
-        } else {
-            // Taken by the leader, an invite is in the log: a lost answer is TimedOut.
-            self.0.links.get(leader)?.call_once("invite", &()).await
+    // A join as a member received it: the record names the key its certificate showed and is signed by that key,
+    // and an operator key this node pins authorized exactly that key, under that name, for this mesh. Returns the
+    // authorization's token and its expiry, which only a new admission must be within.
+    pub(super) fn check_join(&self, request: &JoinRequest) -> Result<(Vec<u8>, u64)> {
+        let (peer, public, signature, authorization) = request;
+        if peer.id != crate::auth::node_id(&peer.key)
+            || crate::auth::key_id(public) != peer.key
+            || !crate::auth::signed(public, peer, signature)
+        {
+            return Err(refused("identity mismatch"));
         }
-    }
-    async fn issue_invite(&self) -> Result<String> {
-        use base64::Engine;
-        let secret = crate::auth::invite_key()?;
-        self.write(Command::Invite {
-            key: crate::auth::Identity::from_der(secret.clone())?.key(),
-            issued: crate::auth::now(),
-        })
-        .await?;
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&(self.0.peer.clone(), secret)).map_err(err)?))
+        let grant = authorization.verify(&crate::auth::Trust::of(&self.0.cfg)?)?;
+        if grant.node != peer.key {
+            return Err(refused("the join authorization is for another node key"));
+        }
+        if grant.name != peer.name {
+            return Err(refused(format!(
+                "the join authorization is for name {:?}, not {:?}",
+                grant.name, peer.name
+            )));
+        }
+        Ok((authorization.token()?, grant.expires))
     }
     async fn admit(
         &self,
         peer: crate::Peer,
-        secret: Vec<u8>,
-        fresh: bool,
+        token: Vec<u8>,
+        expires: u64,
     ) -> Result<(crate::synchronized::Roster, u64)> {
         // The lock may be held by a membership change that waits for voters that are gone.
         let _guard = self
             .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
             .await?;
         let roster = self.0.links.store.roster();
-        // Raft counts on the log and the vote of everyone who ever took part. The only member that may come back
-        // without a data dir is one whose join is being tried again after a lost answer: the same invite, within
-        // minutes, and nobody here has heard it run. Replication and voters are only further evidence: they
-        // reset with a change of leader.
-        if fresh
-            && roster
-                .peers
-                .get(&peer.id)
-                .is_some_and(|m| m.key == peer.key)
-            && (!roster.same_admission(peer.id, &secret, crate::auth::now())
-                || self.0.links.store.has_run(peer.id))
-        {
-            return Err(refused(
-                "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
-            ));
-        }
-        if fresh {
-            let (voter, replicated) = {
-                let metrics = self.0.raft.metrics();
-                let m = metrics.borrow_watched();
-                (
-                    m.membership_config
-                        .membership()
-                        .voter_ids()
-                        .any(|id| id == peer.id),
-                    m.replication
-                        .as_ref()
-                        .and_then(|r| r.get(&peer.id))
-                        .is_some_and(Option::is_some),
-                )
-            };
-            if voter || replicated || roster.removed.contains(&peer.key) {
-                return Err(refused(
-                    "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
-                ));
-            }
-        }
-        if !fresh
-            && roster.removed.contains(&peer.key)
-            && !self.return_open(peer.id).await?
-        {
-            return Err(refused(
-                "removed more than 23 hours ago: rows deleted since then would come back with this data dir; join with an empty one and a new key",
-            ));
-        }
-        // Admitted already (a join tried again after its answer was lost, or a node started again with a new
-        // invite): the same answer as the first time.
+        let now = crate::auth::now();
+        // Admitted already: the same join tried again after its answer was lost (the same authorization, within
+        // minutes, and nobody here has heard the node run) gets the same answer as the first time.
         if roster.peers.get(&peer.id).is_some_and(|member| {
             member.key == peer.key && member.name == peer.name && member.addr == peer.addr
         }) && !roster.is_retired(peer.id)
+            && roster.same_admission(peer.id, &token, now)
+            && !self.0.links.store.has_run(peer.id)
         {
             return self.0.links.store.admission_async().await;
         }
-        if !roster.valid_invite(&secret, crate::auth::now()) {
-            return Err(refused("invalid invite"));
+        // A key that was ever a member never joins again. Replication and voters are only further evidence: they
+        // reset with a change of leader.
+        let (voter, replicated) = {
+            let metrics = self.0.raft.metrics();
+            let m = metrics.borrow_watched();
+            (
+                m.membership_config
+                    .membership()
+                    .voter_ids()
+                    .any(|id| id == peer.id),
+                m.replication
+                    .as_ref()
+                    .and_then(|r| r.get(&peer.id))
+                    .is_some_and(Option::is_some),
+            )
+        };
+        if roster.peers.values().any(|m| m.key == peer.key)
+            || roster.removed.contains(&peer.key)
+            || voter
+            || replicated
+        {
+            return Err(refused(WAS_MEMBER));
+        }
+        // An expired authorization admits no new node; it changes nothing else.
+        if expires <= now {
+            return Err(refused("the join authorization has expired"));
         }
         if let Some(old) = roster
             .peers
@@ -4213,13 +4254,16 @@ impl Node {
                 peer,
                 signature,
                 signer: self.id(),
-                token: secret,
-                admitted: crate::auth::now(),
+                signer_key: self.0.links.identity.public_key().to_vec(),
+                token,
+                admitted: now,
             })
             .await?
         {
-            // Spent by another join meanwhile, or the name or address taken: the same join cannot succeed.
-            return Err(refused("invalid invite or existing member"));
+            // The name or address taken meanwhile, or the key a member: the same join cannot succeed.
+            return Err(refused(
+                "the name or address is another member's, or this key was a member",
+            ));
         }
         let (members, live, removals) = self.other_members();
         self.with_target(move |t| t.note_members(&members, &live, &removals))
@@ -4582,11 +4626,19 @@ fn unqualify_row(mut row: Row) -> Result<Row> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn founding_a_mesh_requires_explicit_opt_in() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.data_dir = dir.path().into();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.cluster.seeds.clear();
 
+    // No key: it is made on the machine first, not by a start.
+    let error = Node::start(cfg.clone())
+        .await
+        .err()
+        .expect("node without a key started");
+    assert!(error.to_string().contains("murmur node-key new"), "{error}");
+    assert!(!dir.path().join("node.key").exists());
+    crate::auth::new_node_key(&dir.path().join("node.key")).unwrap();
     let error = Node::start(cfg.clone())
         .await
         .err()
@@ -4594,7 +4646,7 @@ async fn founding_a_mesh_requires_explicit_opt_in() {
     assert_eq!(
         error.to_string(),
         format!(
-            "no mesh in {}: join one with an invite token, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
+            "no mesh in {}: join one with an operator authorization, or found a new mesh explicitly (murmur start --new-mesh / Node::found)",
             dir.path().display()
         )
     );
@@ -4629,7 +4681,7 @@ async fn founding_a_mesh_requires_explicit_opt_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_queued_write_does_not_submit_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.data_dir = dir.path().into();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     let node = Node::found(cfg).await.unwrap();
@@ -4831,17 +4883,71 @@ async fn wan_cluster() -> (tempfile::TempDir, Node, Vec<Node>) {
 async fn wan_cluster_with(names: &[&str]) -> (tempfile::TempDir, Node, Vec<Node>) {
     wan_cluster_configured(names, "").await
 }
+// The example config, with the tables given and the test operator key pinned.
+#[cfg(test)]
+fn test_config(tables: &str) -> Config {
+    let mut cfg = Config::from_toml(&format!(
+        "{}\n{tables}",
+        include_str!("../murmur.example.toml")
+    ))
+    .unwrap();
+    cfg.cluster.operator_keys = vec![crate::auth::testing::pin()];
+    cfg
+}
+// An authorization of the test operator for node key `key` as `name`, through member `via`.
+#[cfg(test)]
+fn grant(key: &[u8], name: &str, via: &Node, expires: u64) -> crate::auth::Authorization {
+    crate::auth::testing::operator()
+        .authorize(&crate::auth::Grant {
+            mesh: via.0.cfg.cluster.mesh.clone(),
+            node: key.to_vec(),
+            name: name.into(),
+            expires,
+            via: vec![crate::auth::Contact {
+                addr: via.0.peer.addr.to_string(),
+                key: via.0.peer.key.clone(),
+            }],
+        })
+        .unwrap()
+}
+// A join authorization for the node of `cfg` (its key made first, if there is none), through `via`, valid an hour.
+#[cfg(test)]
+fn authorize(cfg: &Config, via: &Node) -> crate::auth::Authorization {
+    let key = crate::auth::Identity::open_or_create(&cfg.node.data_dir.join(&cfg.node.key))
+        .unwrap()
+        .key();
+    grant(&key, &cfg.node.id, via, crate::auth::now() + 3600)
+}
+// A join request of a new node `name` (its key in `dir`) through member `via`, and a link to `via` that shows the
+// authorization in its handshake, as `Node::join` sends it.
+#[cfg(test)]
+fn raw_join(dir: &std::path::Path, name: &str, via: &Node) -> (crate::Peer, JoinRequest, Link) {
+    let identity = crate::auth::Identity::create(&dir.join(format!("{name}.key"))).unwrap();
+    let key = identity.key();
+    let peer = crate::Peer {
+        id: crate::auth::node_id(&key),
+        name: name.into(),
+        zone: String::new(),
+        addr: "127.0.0.1:1".parse().unwrap(),
+        key: key.clone(),
+    };
+    let authorization = grant(&key, name, via, crate::auth::now() + 3600);
+    let request = (
+        peer.clone(),
+        identity.public_key().to_vec(),
+        identity.sign(&peer).unwrap(),
+        authorization.clone(),
+    );
+    let link = Link::new(&via.0.peer, &identity.with_authorization(&authorization).unwrap()).unwrap();
+    (peer, request, link)
+}
 #[cfg(test)]
 async fn wan_cluster_configured(
     names: &[&str],
     tables: &str,
 ) -> (tempfile::TempDir, Node, Vec<Node>) {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(&format!(
-        "{}\n{tables}",
-        include_str!("../murmur.example.toml")
-    ))
-    .unwrap();
+    let mut cfg = test_config(tables);
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = dir.path().join("leader");
     cfg.cluster.voters = 3;
@@ -4858,7 +4964,7 @@ async fn wan_cluster_configured(
         cfg.node.id = name.into();
         cfg.node.data_dir = dir.path().join(name);
         followers.push(
-            Node::join(cfg.clone(), &leader.invite().await.unwrap())
+            Node::join(cfg.clone(), &authorize(&cfg, &leader))
                 .await
                 .unwrap(),
         );
@@ -5120,14 +5226,12 @@ async fn removed_and_alive(by_log: bool) {
     let error = Node::start(cfg.clone()).await.err().expect("started again");
     assert_eq!(error.to_string(), REMOVED);
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    // The same data dir may come back with an invite, and holds nothing back.
-    let back = Node::join(cfg, &leader.invite().await.unwrap())
+    // Nor does it join again, with this data dir or another: its key was a member.
+    let refused = Node::join(cfg.clone(), &authorize(&cfg, &leader))
         .await
-        .unwrap();
-    back.put_stray("mail", test_row("after"), &["z"])
-        .await
-        .unwrap();
-    back.stop().await.unwrap();
+        .map(|_| ())
+        .expect_err("a removed data dir joined again");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
     for n in held() {
         n.stop().await.unwrap();
     }
@@ -5421,11 +5525,8 @@ async fn a_return_window_once_over_stays_over_when_the_clock_goes_back() {
     let mut aged = (*leader.0.links.store.roster()).clone();
     aged.age_removals(24 * 3600);
     leader.0.links.store.seed(aged, None).unwrap();
-    let joined = Node::join(cfg.clone(), &leader.invite().await.unwrap()).await;
-    let refused = |joined: &Result<Node>| {
-        matches!(joined, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("23 hours"))
-    };
-    assert!(refused(&joined), "{:?}", joined.as_ref().map(|_| ()));
+    let _ = &cfg;
+    assert!(!leader.return_open(z.id()).await.unwrap(), "open a day after the removal");
     // The clock is set back a day: by it the removal is minutes old again.
     struct SetBack;
     impl Drop for SetBack {
@@ -5435,14 +5536,9 @@ async fn a_return_window_once_over_stays_over_when_the_clock_goes_back() {
     }
     let _back = SetBack;
     crate::stray::CLOCK_SET.store(-24 * 3600, std::sync::atomic::Ordering::Relaxed);
-    let joined = Node::join(cfg, &leader.invite().await.unwrap()).await;
-    let outcome = joined.as_ref().map(|_| ()).map_err(|e| e.to_string());
-    if let Ok(n) = joined {
-        n.stop().await.unwrap();
-    }
     assert!(
-        matches!(&outcome, Err(e) if e.contains("23 hours")),
-        "came back with its data dir after its window had closed: {outcome:?}"
+        !leader.return_open(z.id()).await.unwrap(),
+        "the window opened again when the clock went back"
     );
     for n in [&followers[0], &leader] {
         n.stop().await.unwrap();
@@ -5528,7 +5624,7 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_removed_node_learns_the_members_only_within_its_window_and_no_invites() {
+async fn a_removed_node_learns_the_members_only_within_its_window() {
     let (_dir, leader, followers) =
         wan_cluster_configured(&["a", "z"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
     let z = &followers[1];
@@ -5540,10 +5636,8 @@ async fn a_removed_node_learns_the_members_only_within_its_window_and_no_invites
     })
     .await
     .unwrap();
-    let _invite = leader.invite().await.unwrap();
-    assert!(!leader.0.links.store.roster().invites.is_empty());
     let link = z.0.links.get(leader.id()).unwrap();
-    // The members' records and the list's version: no invites, no log index, no member list.
+    // The members' records and the list's version: no log index, no member list.
     let (version, peers) = link
         .call::<_, (u64, Vec<crate::Peer>)>("removal_roster", &())
         .await
@@ -5569,9 +5663,9 @@ async fn a_removed_node_learns_the_members_only_within_its_window_and_no_invites
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
-    // a lags: it hears nothing from the leader, c1 or c2, and still lists z. z is removed, an invite is issued, and z
-    // asks for the members of now. a then hears of a newer member list only from z. Whatever z learned must not
-    // become a's member list: a would skip the invite in its log and refuse the admission that uses it.
+    // a lags: it hears nothing from the leader, c1 or c2, and still lists z. z is removed and asks for the members of
+    // now. a then hears of a newer member list only from z. Whatever z learned must not become a's member list: a
+    // would skip the entries that list holds when it replays its log, and could refuse a later admission.
     let (dir, leader, followers) = wan_cluster_configured(
         &["c1", "c2", "a", "z"],
         "[tables.mail]\ntype='stray'\nparity.nodes=1",
@@ -5603,7 +5697,6 @@ async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
     };
     cut(1000);
     remove_unheard(&leader, z, &leader).await;
-    let token = leader.invite().await.unwrap();
     let issued = leader.0.links.store.roster().version();
     z.refresh_removed_roster().await;
     // z tells a of what it knows (its member list, with every request it sends).
@@ -5615,21 +5708,20 @@ async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
         }
         sleep(Duration::from_millis(100)).await;
     }
-    // A member list as new as the invite must have the invite: replaying its log, a skips the entries the list
-    // already holds, and the invite with them.
+    // Only its own log brings a to the removal.
     let roster = a.0.links.store.roster();
     assert!(
-        roster.version() < issued || !roster.invites.is_empty(),
-        "a took a member list from the removed node that lacks the invite (version {})",
+        roster.version() < issued,
+        "a took a member list from the removed node (version {})",
         roster.version()
     );
     let taken = roster.version() >= issued;
     cut(0);
-    // d joins with the invite a never saw while it lagged.
+    // d joins; a, caught up from its log, applies the admission as the others do.
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "d".into();
     cfg.node.data_dir = dir.path().join("d");
-    let d = Node::join(cfg, &token).await.unwrap();
+    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader)).await.unwrap();
     let admitted = timeout(Duration::from_secs(20), async {
         while !a.0.links.store.roster().peers.contains_key(&d.id()) {
             sleep(Duration::from_millis(100)).await;
@@ -5734,7 +5826,7 @@ async fn a_removed_node_counts_the_members_of_now() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "d".into();
     cfg.node.data_dir = dir.path().join("d");
-    let d = Node::join(cfg, &leader.invite().await.unwrap()).await.unwrap();
+    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader)).await.unwrap();
     let voter = |n: &Node| {
         leader
             .0
@@ -5916,12 +6008,10 @@ async fn an_older_copy_takes_nothing_from_a_removed_node() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_joined_after_a_removal_counts_from_the_same_time() {
-    // `d` joins after `z` was removed and never saw `z`. It must keep tombstones for that removal, and give `z`,
-    // back with its data dir, the long wait of a member that returns: as the members that saw the removal do.
+    // `d` joins after `z` was removed and never saw `z`. It must keep tombstones for that removal, as the members
+    // that saw it do: what `z` hands over within its window must not bring a deleted row back.
     let (dir, leader, followers) = wan_cluster_with(&["a", "z"]).await;
     let z = &followers[1];
-    let mut z_cfg = z.0.cfg.clone();
-    z_cfg.node.listen = z.0.peer.addr;
     let z_id = z.id();
     z.stop().await.unwrap();
     timeout(Duration::from_secs(10), async {
@@ -5935,7 +6025,7 @@ async fn a_member_that_joined_after_a_removal_counts_from_the_same_time() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "d".into();
     cfg.node.data_dir = dir.path().join("d");
-    let d = Node::join(cfg, &leader.invite().await.unwrap())
+    let d = Node::join(cfg.clone(), &authorize(&cfg, &leader))
         .await
         .unwrap();
     let db = d.connection().unwrap();
@@ -5973,34 +6063,13 @@ async fn a_member_that_joined_after_a_removal_counts_from_the_same_time() {
         1,
         "a member that joined later dropped a tombstone the removal still needs"
     );
-    let back = Node::join(z_cfg, &leader.invite().await.unwrap())
-        .await
-        .unwrap_or_else(|e| panic!("removed a minute ago, refused: {e}"));
-    let wait = || {
-        db.query_row(
-            "SELECT clear - strftime('%s','now') FROM stray.__murm_contact WHERE peer=?",
-            [z_id as i64],
-            |r| r.get::<_, i64>(0),
-        )
-    };
-    timeout(Duration::from_secs(10), async {
-        while wait().is_err() {
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("d never saw z back");
-    assert!(
-        wait().unwrap() > 11 * 3600,
-        "z came back with its data dir, but d waits for it as for a new node"
-    );
-    for n in [&back, &d, &followers[0], &leader] {
+    for n in [&d, &followers[0], &leader] {
         n.stop().await.unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_after_removal_names_the_rows_not_handed_over() {
+async fn a_start_after_removal_hands_over_the_rows_not_handed_over() {
     let (_dir, leader, followers) = wan_cluster_configured(
         &["a", "b", "z"],
         "[tables.mail]\ntype='stray'\nparity.nodes=1",
@@ -6016,11 +6085,10 @@ async fn a_start_after_removal_names_the_rows_not_handed_over() {
     leader.remove("z").await.unwrap();
     let mut cfg = z.0.cfg.clone();
     cfg.node.listen = z.0.peer.addr;
-    let error = Node::start(cfg.clone()).await.err().expect("started again");
-    assert!(error.to_string().contains("3 rows"), "{error}");
-    let back = Node::join(cfg, &leader.invite().await.unwrap())
-        .await
-        .unwrap();
+    // It starts only to hand them over: it confirms nothing, and says so once they are with the members.
+    let back = Node::start(cfg.clone()).await.unwrap();
+    assert!(back.leaving());
+    assert!(back.put_stray("mail", test_row("late"), &["z"]).await.is_err());
     timeout(Duration::from_secs(15), async {
         while leader
             .get_stray_from("mail", "only-1", &[])
@@ -6034,6 +6102,14 @@ async fn a_start_after_removal_names_the_rows_not_handed_over() {
     })
     .await
     .expect("rows did not come back");
+    timeout(Duration::from_secs(15), async {
+        while back.fault().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a removed node that handed over says nothing");
+    assert_eq!(back.fault().unwrap().to_string(), REMOVED);
     for n in followers[..2].iter().chain([&leader, &back]) {
         n.stop().await.unwrap();
     }
@@ -6129,7 +6205,7 @@ async fn a_node_follows_a_leader_that_is_not_in_its_member_list() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "joined".into();
     cfg.node.data_dir = leader.0.cfg.node.data_dir.with_file_name("joined");
-    let token = leader.invite().await.unwrap();
+    let token = authorize(&cfg, &leader);
     let joined = Node::join(cfg, &token).await.unwrap();
     timeout(Duration::from_secs(10), async {
         while behind.0.links.store.roster().peers.len() != 4 {
@@ -6216,7 +6292,7 @@ async fn an_old_member_list_makes_no_row_absent() {
     let mut cfg = leader.0.cfg.clone();
     cfg.node.id = "joined".into();
     cfg.node.data_dir = leader.0.cfg.node.data_dir.with_file_name("joined");
-    let token = leader.invite().await.unwrap();
+    let token = authorize(&cfg, &leader);
     let joined = Node::join(cfg, &token).await.unwrap();
     timeout(Duration::from_secs(10), async {
         while reader.0.links.store.roster().peers.len() != 4
@@ -6331,12 +6407,10 @@ async fn a_write_on_a_leader_without_a_majority_fails_in_time() {
         sleep(Duration::from_secs(1)).await;
         timeout(limit, leader.execute_synced("INSERT INTO t VALUES(2)", &[])).await
     };
-    let invite = timeout(limit, leader.invite());
-    let (first, second, invite) = tokio::join!(first, second, invite);
+    let (first, second) = tokio::join!(first, second);
     for answer in [
         first.expect("write hangs").err(),
         second.expect("queued write hangs").err(),
-        invite.expect("invite hangs").err(),
     ] {
         let error = answer.expect("confirmed without a majority");
         // As documented: the outcome is unknown, not a refusal to try again.
@@ -6374,31 +6448,15 @@ async fn a_slow_write_whose_majority_answers_is_not_cut_short() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_admission_behind_a_stuck_membership_change_fails_in_time() {
-    use base64::Engine;
     let (_dir, leader, followers) = wan_cluster().await;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(leader.invite().await.unwrap())
-        .unwrap();
-    let (_, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&token).unwrap();
-    // What the join request carries: the invite's key, and the new node.
-    let invite = crate::auth::Identity::from_der(secret).unwrap().key();
-    let key = crate::auth::Identity::from_der(crate::auth::invite_key().unwrap())
-        .unwrap()
-        .key();
-    let peer = crate::Peer {
-        zone: String::new(),
-        id: crate::auth::node_id(&key),
-        name: "late".into(),
-        addr: "127.0.0.1:9".parse().unwrap(),
-        key,
-    };
+    let (peer, token) = join_request("late");
     for n in &followers {
         n.stop().await.unwrap();
     }
     // As a membership change that waits for the voters that are gone.
     let held = leader.0.membership_lock.lock().await;
     let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
-    let answer = timeout(limit, leader.admit(peer, invite, true))
+    let answer = timeout(limit, leader.admit(peer, token, crate::auth::now() + 3600))
         .await
         .expect("admission hangs");
     let Err(error) = answer else {
@@ -6633,18 +6691,12 @@ async fn remove_is_refused_while_the_voters_change() {
     }
 }
 
-// A join request for a new node of the given name, with an invite of the leader: (the node, the invite's key).
+// A new node of the given name as an admission names it, and the token of an authorization for it.
 #[cfg(test)]
-async fn join_request(leader: &Node, name: &str) -> (crate::Peer, Vec<u8>) {
-    use base64::Engine;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(leader.invite().await.unwrap())
-        .unwrap();
-    let (_, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&token).unwrap();
-    let invite = crate::auth::Identity::from_der(secret).unwrap().key();
-    let key = crate::auth::Identity::from_der(crate::auth::invite_key().unwrap())
-        .unwrap()
-        .key();
+fn join_request(name: &str) -> (crate::Peer, Vec<u8>) {
+    let mut seed = [0u8; crate::auth::SEED_LEN];
+    aws_lc_rs::rand::fill(&mut seed).unwrap();
+    let key = crate::auth::Identity::from_seed(&seed).unwrap().key();
     let peer = crate::Peer {
         zone: String::new(),
         id: crate::auth::node_id(&key),
@@ -6652,7 +6704,7 @@ async fn join_request(leader: &Node, name: &str) -> (crate::Peer, Vec<u8>) {
         addr: "127.0.0.1:9".parse().unwrap(),
         key,
     };
-    (peer, invite)
+    (peer, b"token".to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6666,7 +6718,7 @@ async fn an_admission_that_replaces_a_member_fails_in_time_without_a_majority() 
         .unwrap();
     // It has left (retired, still running); a new node takes its name.
     leader.retire_member(old.id()).await.unwrap();
-    let (peer, invite) = join_request(&leader, &old.0.peer.name).await;
+    let (peer, token) = join_request(&old.0.peer.name);
     // It no longer answers the leader: the removal's ping waits for its deadline.
     leader.0.links.get(old.id()).unwrap().lost[0].store(1000, std::sync::atomic::Ordering::Relaxed);
     // The majority goes while that ping waits.
@@ -6682,7 +6734,7 @@ async fn an_admission_that_replaces_a_member_fails_in_time_without_a_majority() 
         }
     });
     let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
-    let answer = timeout(limit, leader.admit(peer, invite, true))
+    let answer = timeout(limit, leader.admit(peer, token, crate::auth::now() + 3600))
         .await
         .expect("admission hangs");
     let Err(error) = answer else {
@@ -6756,28 +6808,11 @@ fn a_write_whose_entry_was_discarded_is_not_run_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_whose_answer_was_lost_is_answered_again_with_its_spent_invite() {
-    use base64::Engine;
+async fn a_join_whose_answer_was_lost_is_answered_again_with_its_authorization() {
     let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
-        .unwrap();
-    let (inviter, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
-    let identity = crate::auth::Identity::open(&dir.path().join("joiner.key")).unwrap();
-    let key = identity.key();
-    let peer = crate::Peer {
-        id: crate::auth::node_id(&key),
-        name: "joiner".into(),
-        zone: String::new(),
-        addr: "127.0.0.1:1".parse().unwrap(),
-        key,
-    };
-    let request = (peer.clone(), identity.sign(&peer).unwrap(), true);
-    let invite = crate::auth::Identity::from_der(secret).unwrap();
+    let (peer, request, link) = raw_join(dir.path(), "joiner", &leader);
     // The first answer is lost; the joiner, which never started, asks again with the same request.
     for attempt in 0..2 {
-        let link = Link::new(&inviter, &invite).unwrap();
         let answer: Result<(Roster, u64)> = link.call("join", &request).await;
         let (roster, _) = answer.unwrap_or_else(|e| panic!("attempt {attempt}: {e}"));
         assert!(roster.peers.contains_key(&peer.id));
@@ -6790,7 +6825,6 @@ async fn a_join_whose_answer_was_lost_is_answered_again_with_its_spent_invite() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
     let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
     for f in &followers {
         f.stop().await.unwrap();
     }
@@ -6798,6 +6832,7 @@ async fn a_join_on_a_leader_without_a_majority_gives_up_in_time() {
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.id = "joiner".into();
     cfg.node.data_dir = dir.path().join("joiner");
+    let token = authorize(&cfg, &leader);
     // Every try ends with TimedOut after the leader's 4 s: not one budget per try, one for the join.
     let started = Instant::now();
     let joined = timeout(Duration::from_secs(120), Node::join(cfg, &token))
@@ -7276,34 +7311,6 @@ async fn a_removed_leader_whose_removal_answer_is_lost_is_not_said_to_be_unsent(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_reaches_a_new_leader_that_has_not_applied_its_invite_yet() {
-    let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
-    let next = &followers[0];
-    leader.0.raft.trigger().transfer_leader(next.id()).await.unwrap();
-    timeout(Duration::from_secs(15), async {
-        while next.leader() != Some(next.id()) || leader.leader() != Some(next.id()) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("leadership did not move");
-    // As a leader just elected: it has the invite in its log, but has not applied it yet.
-    rpc::HIDE_INVITES.lock().unwrap().insert(next.id());
-    let joined = timeout(
-        Duration::from_secs(20),
-        Node::join(joiner_config(&dir, &leader), &token),
-    )
-    .await
-    .expect("join hangs");
-    rpc::HIDE_INVITES.lock().unwrap().remove(&next.id());
-    let joined = joined.unwrap_or_else(|e| panic!("a valid invite was refused: {e}"));
-    for n in followers.iter().chain([&leader, &joined]) {
-        n.stop().await.unwrap();
-    }
-}
-
 // A member that is no voter, its config to come back with its data dir, and its admission as members() reports it.
 #[cfg(test)]
 fn learner_of(leader: &Node, followers: &[Node]) -> (usize, Config, u64) {
@@ -7329,25 +7336,53 @@ fn learner_of(leader: &Node, followers: &[Node]) -> (usize, Config, u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_repeated_remove_id_does_not_remove_the_same_node_admitted_again() {
-    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
+    let (dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
     let (i, cfg, generation) = learner_of(&leader, &followers);
     let z = followers[i].id();
     followers[i].stop().await.unwrap();
     leader.remove_id(z, generation).await.unwrap();
-    // Back with its data dir, the same key: admitted again.
-    let back = Node::join(cfg, &leader.invite().await.unwrap())
+    // With its data dir: refused before it asks anyone.
+    let refused = Node::join(cfg.clone(), &authorize(&cfg, &leader))
         .await
-        .unwrap();
-    assert!(leader.0.links.store.roster().peers.contains_key(&z));
-    // The caller did not learn that its remove ran (TimedOut, say) and repeats it.
+        .map(|_| ())
+        .expect_err("a removed data dir joined again");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    // Its key in an empty data dir, with a fresh authorization the operator signed for it: the members refuse it.
+    let mut fresh = cfg.clone();
+    fresh.node.data_dir = dir.path().join("z-again");
+    std::fs::create_dir_all(&fresh.node.data_dir).unwrap();
+    std::fs::copy(
+        cfg.node.data_dir.join(&cfg.node.key),
+        fresh.node.data_dir.join(&fresh.node.key),
+    )
+    .unwrap();
+    fresh.node.listen = "127.0.0.1:0".parse().unwrap();
+    let refused = timeout(
+        Duration::from_secs(20),
+        Node::join(fresh.clone(), &authorize(&fresh, &leader)),
+    )
+    .await
+    .expect("join hangs")
+    .map(|_| ())
+    .expect_err("a removed key joined again");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    // Nor through the leader directly (as a member that took the TLS handshake would ask it).
+    let (mut peer, _) = join_request("z");
+    peer.key = followers[i].0.peer.key.clone();
+    peer.id = z;
+    let refused = leader
+        .admit(peer, b"fresh".to_vec(), crate::auth::now() + 3600)
+        .await
+        .map(|_| ())
+        .expect_err("the leader admitted a removed key");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    assert!(refused.to_string().contains("was a member"), "{refused}");
+    assert!(!leader.0.links.store.roster().peers.contains_key(&z));
+    // A repeated remove finds nothing to remove.
     let repeated = leader.remove_id(z, generation).await;
-    let error = repeated.expect_err("removed the node admitted again");
+    let error = repeated.expect_err("removed twice");
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-    assert!(leader.0.links.store.roster().peers.contains_key(&z));
-    let now = leader.members().into_iter().find(|m| m.id == z).unwrap().generation;
-    assert_ne!(now, generation);
-    back.stop().await.unwrap();
     for (j, n) in followers.iter().enumerate() {
         if j != i {
             n.stop().await.unwrap();
@@ -7496,7 +7531,7 @@ async fn a_voter_cut_off_alone_does_not_depose_the_leader_when_it_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_idempotent_write_of_the_spec_runs_once() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = dir.path().join("only");
     let node = Node::found(cfg).await.unwrap();
@@ -7571,10 +7606,10 @@ async fn the_idempotent_write_of_the_spec_runs_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_is_taken_through_an_inviter_that_no_longer_leads() {
+async fn a_join_is_taken_through_a_member_that_does_not_lead() {
     let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
-    // Another voter leads now; the member that issued the invite follows.
+    let token = authorize(&joiner_config(&dir, &leader), &leader);
+    // Another voter leads now; the member the authorization names follows.
     let next = &followers[0];
     leader.0.raft.trigger().transfer_leader(next.id()).await.unwrap();
     timeout(Duration::from_secs(15), async {
@@ -7589,13 +7624,13 @@ async fn a_join_is_taken_through_an_inviter_that_no_longer_leads() {
         Node::join(joiner_config(&dir, &leader), &token),
     )
     .await
-    .expect("no join was taken while its inviter does not lead")
+    .expect("no join was taken while the member it went through does not lead")
     .unwrap();
     assert!(next.0.links.store.roster().peers.contains_key(&joined.id()));
-    // Still single-use: the invite admits no other node.
+    // The authorization admits no other node: another key, even under the same name, is refused.
     let mut other = joiner_config(&dir, &leader);
-    other.node.id = "other".into();
     other.node.data_dir = dir.path().join("other");
+    crate::auth::Identity::create(&other.node.data_dir.join(&other.node.key)).unwrap();
     let refused = timeout(Duration::from_secs(20), Node::join(other, &token))
         .await
         .expect("hangs")
@@ -7608,31 +7643,64 @@ async fn a_join_is_taken_through_an_inviter_that_no_longer_leads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_with_an_invite_the_member_does_not_know_is_refused_for_good() {
-    use base64::Engine;
+async fn a_join_without_a_valid_authorization_is_refused_for_good() {
     let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
+    let cfg = joiner_config(&dir, &leader);
+    let key = crate::auth::Identity::open_or_create(&cfg.node.data_dir.join(&cfg.node.key))
+        .unwrap()
+        .key();
+    let other = crate::auth::OperatorKey::from_seed(&[9; crate::auth::SEED_LEN]).unwrap();
+    let mut unpinned = grant(&key, "joiner", &leader, crate::auth::now() + 3600);
+    unpinned = other
+        .authorize(&crate::codec::from_slice(&unpinned.grant).unwrap())
         .unwrap();
-    let (inviter, _): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
-    // A key the member never issued, as a spent or expired invite looks to it: refused in the TLS handshake.
-    let unknown = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&(inviter, crate::auth::invite_key().unwrap())).unwrap(),
-    );
-    let refused = timeout(
-        Duration::from_secs(20),
-        Node::join(joiner_config(&dir, &leader), &unknown),
-    )
-    .await
-    .expect("hangs")
-    .map(|_| ())
-    .unwrap_err();
-    assert_eq!(
-        refused.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "no retry can change this: {refused}"
-    );
+    for (what, authorization) in [
+        // Expired by the members' clocks (an hour ago).
+        ("expired", grant(&key, "joiner", &leader, crate::auth::now() - 3600)),
+        ("for another key", grant(&[9; 32], "joiner", &leader, crate::auth::now() + 3600)),
+        ("for another name", grant(&key, "other", &leader, crate::auth::now() + 3600)),
+        ("by an operator key no node pins", unpinned),
+    ] {
+        let refused = timeout(Duration::from_secs(20), Node::join(cfg.clone(), &authorization))
+            .await
+            .expect("hangs")
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{what}: no retry can change this: {refused}"
+        );
+    }
+    // As `join` does: a refusal whose alert was lost because the member closed first is asked again.
+    let refused = |shown: crate::auth::Identity, request: JoinRequest| {
+        let member = leader.0.peer.clone();
+        async move {
+            for _ in 0..20 {
+                let answer = Link::new(&member, &shown)
+                    .unwrap()
+                    .call_as_guest::<_, (Roster, u64)>("join", &request)
+                    .await;
+                match answer {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                        sleep(Duration::from_millis(100)).await
+                    }
+                    other => return other.map(|_| ()).unwrap_err(),
+                }
+            }
+            panic!("every try was cut off before an answer")
+        }
+    };
+    // Without an authorization in its certificate: refused in the TLS handshake.
+    let (_, request, _) = raw_join(dir.path(), "bare", &leader);
+    let bare = crate::auth::Identity::open(&dir.path().join("bare.key")).unwrap();
+    let error = refused(bare, request.clone()).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    // Another key's authorization in its certificate, and the request of that key: refused in the handshake too.
+    let thief = crate::auth::Identity::create(&dir.path().join("thief.key")).unwrap();
+    let error = refused(thief.with_authorization(&request.3).unwrap(), request.clone()).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert!(!leader.0.links.store.roster().peers.values().any(|p| p.name == "bare"));
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
@@ -7640,24 +7708,12 @@ async fn a_join_with_an_invite_the_member_does_not_know_is_refused_for_good() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_that_meets_no_majority_is_not_refused_for_good() {
-    use base64::Engine;
     let (dir, leader, followers) = wan_cluster().await;
-    let token = leader.invite().await.unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
+    let (_, request, _) = raw_join(dir.path(), "joiner", &leader);
+    let shown = crate::auth::Identity::open(&dir.path().join("joiner.key"))
+        .unwrap()
+        .with_authorization(&request.3)
         .unwrap();
-    let (inviter, secret): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
-    let identity = crate::auth::Identity::open(&dir.path().join("joiner.key")).unwrap();
-    let key = identity.key();
-    let peer = crate::Peer {
-        id: crate::auth::node_id(&key),
-        name: "joiner".into(),
-        zone: String::new(),
-        addr: "127.0.0.1:1".parse().unwrap(),
-        key,
-    };
-    let request = (peer.clone(), identity.sign(&peer).unwrap(), true);
-    let invite = crate::auth::Identity::from_der(secret).unwrap();
     for f in &followers {
         f.stop().await.unwrap();
     }
@@ -7665,7 +7721,7 @@ async fn a_join_that_meets_no_majority_is_not_refused_for_good() {
     let mut kinds = BTreeSet::new();
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
-        let link = Link::new(&inviter, &invite).unwrap();
+        let link = Link::new(&leader.0.peer, &shown).unwrap();
         let answer: Result<(Roster, u64)> = link.call("join", &request).await;
         let error = answer.err().expect("admitted without a majority");
         assert_ne!(
@@ -7712,34 +7768,6 @@ async fn a_node_that_finds_it_is_an_older_copy_says_why_it_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_behind_on_a_readmission_does_not_keep_the_node_from_starting() {
-    let (_dir, leader, followers) = wan_cluster().await;
-    let (behind, z) = (&followers[0], &followers[1]);
-    let mut cfg = z.0.cfg.clone();
-    cfg.node.listen = z.0.peer.addr;
-    z.stop().await.unwrap();
-    leader.remove(&cfg.node.id).await.unwrap();
-    let removed = (*leader.0.links.store.roster()).clone();
-    assert!(removed.removed.contains(&z.0.peer.key));
-    // Back with its data dir and an invite.
-    let back = Node::join(cfg.clone(), &leader.invite().await.unwrap())
-        .await
-        .unwrap();
-    back.stop().await.unwrap();
-    // One member has not applied the admission yet, and still knows it as removed.
-    for task in behind.0.tasks.lock().unwrap().drain(2..3) {
-        task.abort();
-    }
-    behind.0.links.store.seed(removed, None).unwrap();
-    let started = Node::start(cfg).await;
-    let started =
-        started.unwrap_or_else(|e| panic!("a member that is admitted again cannot start: {e}"));
-    started.stop().await.unwrap();
-    behind.stop().await.unwrap();
-    leader.stop().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_behind_on_a_removal_does_not_let_the_removed_node_start() {
     let (_dir, leader, followers) =
         wan_cluster_configured(&["fast", "slow"], "[tables.mail]\ntype='stray'\nparity.nodes=1").await;
@@ -7757,30 +7785,171 @@ async fn a_member_behind_on_a_removal_does_not_let_the_removed_node_start() {
     }
     behind.0.links.store.seed(listed, None).unwrap();
     let started = Instant::now();
-    let error = Node::start(cfg)
+    // The members that applied the removal outweigh the one that has not: it starts only to hand over its row.
+    let back = Node::start(cfg)
         .await
-        .map(|_| ())
-        .expect_err("a removed node started");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "a member that has not applied the removal outweighed the ones that have: {error}"
-    );
-    assert!(error.to_string().starts_with(REMOVED), "{error}");
-    // Refused before it started on the old list, with what start owes the operator.
-    assert!(
-        error.to_string().contains("1 rows in this data dir were not handed over"),
-        "{error}"
-    );
+        .unwrap_or_else(|e| panic!("a removed node with a row no member has did not start: {e}"));
+    assert!(back.leaving(), "a removed node started as a member");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    back.stop().await.unwrap();
     behind.stop().await.unwrap();
     leader.stop().await.unwrap();
+}
+
+// A lost or retired operator key: its pin goes out of every node's config, a new one comes in, the nodes restart.
+// Then only the new key's authorizations admit; the members carry on as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = crate::auth::testing::operator();
+    let new = crate::auth::OperatorKey::from_seed(&[8; crate::auth::SEED_LEN]).unwrap();
+    let mut cfg = test_config("");
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.cluster.voters = 1;
+    cfg.node.data_dir = dir.path().join("leader");
+    let leader = Node::found(cfg.clone()).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while leader.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let signed = |by: &crate::auth::OperatorKey, c: &Config, via: &Node| {
+        let key = crate::auth::Identity::open_or_create(&c.node.data_dir.join(&c.node.key))
+            .unwrap()
+            .key();
+        by.authorize(&crate::auth::Grant {
+            mesh: c.cluster.mesh.clone(),
+            node: key,
+            name: c.node.id.clone(),
+            expires: crate::auth::now() + 3600,
+            via: vec![via.contact()],
+        })
+        .unwrap()
+    };
+    let member_cfg = |name: &str| {
+        let mut c = cfg.clone();
+        c.node.id = name.into();
+        c.node.data_dir = dir.path().join(name);
+        c
+    };
+    let a_cfg = member_cfg("a");
+    let a = Node::join(a_cfg.clone(), &signed(old, &a_cfg, &leader)).await.unwrap();
+    // The new key is not pinned yet.
+    let b_cfg = member_cfg("b");
+    let early = Node::join(b_cfg.clone(), &signed(&new, &b_cfg, &leader))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(early.kind(), std::io::ErrorKind::PermissionDenied, "{early}");
+    // Rotated: every node's config pins the new key only, and each node starts again with it.
+    let pins = vec![new.pin()];
+    let mut restarted = Vec::new();
+    for n in [&leader, &a] {
+        let mut c = n.0.cfg.clone();
+        c.node.listen = n.0.peer.addr;
+        c.cluster.operator_keys = pins.clone();
+        n.stop().await.unwrap();
+        restarted.push(c);
+    }
+    let leader = Node::start(restarted[0].clone()).await.unwrap();
+    let a = Node::start(restarted[1].clone()).await.unwrap();
+    let mut b_cfg = member_cfg("b");
+    b_cfg.cluster.operator_keys = pins.clone();
+    let c_cfg = {
+        let mut c = member_cfg("c");
+        c.cluster.operator_keys = pins.clone();
+        c
+    };
+    let refused = Node::join(c_cfg.clone(), &signed(old, &c_cfg, &leader))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    // The joiner pins the old key, the members do not: refused by them, in the TLS handshake.
+    let mut stale = member_cfg("d");
+    stale.cluster.operator_keys = vec![old.pin()];
+    let refused = Node::join(stale.clone(), &signed(old, &stale, &leader))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    let b = Node::join(b_cfg.clone(), &signed(&new, &b_cfg, &a))
+        .await
+        .unwrap_or_else(|e| panic!("the new operator key's authorization was refused: {e}"));
+    leader
+        .execute_synced("CREATE TABLE after_rotation(id)", &[])
+        .await
+        .unwrap();
+    for n in [&b, &a, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
+// What a join request and an admission in the log weigh, and a member list of 100 members: the key id keeps member
+// records at 32 bytes per key; only a join and an admission carry full keys and signatures.
+#[test]
+fn what_a_join_and_an_admission_weigh() {
+    let joiner = crate::auth::Identity::from_seed(&[3; crate::auth::SEED_LEN]).unwrap();
+    let leader = crate::auth::Identity::from_seed(&[4; crate::auth::SEED_LEN]).unwrap();
+    let peer = |i: u64, key: Vec<u8>| crate::Peer {
+        zone: "eu".into(),
+        id: crate::auth::node_id(&key),
+        name: format!("hub-{i:03}"),
+        addr: format!("10.0.{}.{}:7400", i / 250, i % 250).parse().unwrap(),
+        key,
+    };
+    let me = peer(1, joiner.key());
+    let authorization = crate::auth::testing::operator()
+        .authorize(&crate::auth::Grant {
+            mesh: "example".into(),
+            node: joiner.key(),
+            name: me.name.clone(),
+            expires: crate::auth::now() + 3600,
+            via: vec![crate::auth::Contact {
+                addr: "fra-1.example.net:7400".into(),
+                key: leader.key(),
+            }],
+        })
+        .unwrap();
+    let request: JoinRequest = (
+        me.clone(),
+        joiner.public_key().to_vec(),
+        joiner.sign(&me).unwrap(),
+        authorization.clone(),
+    );
+    let request = crate::codec::to_vec(&request).unwrap().len();
+    let admission = crate::codec::to_vec(&Command::Admitted {
+        token: authorization.token().unwrap(),
+        admitted: crate::auth::now(),
+        signature: leader.sign(&me).unwrap(),
+        signer_key: leader.public_key().to_vec(),
+        peer: me.clone(),
+        signer: 1,
+    })
+    .unwrap()
+    .len();
+    let mut roster = Roster::default();
+    for i in 0..100u64 {
+        roster.register(peer(i, crate::auth::hash(&i.to_le_bytes())));
+        roster.removed.insert(crate::auth::hash(&(i + 1000).to_le_bytes()));
+    }
+    let members = crate::codec::to_vec(&roster).unwrap().len();
+    let text = authorization.to_text().unwrap().len();
+    eprintln!(
+        "sizes: join request {request} B, admission entry {admission} B, authorization file {text} B, \
+         member list of 100 members and 100 removed keys {members} B"
+    );
+    assert!(request < 16 * 1024, "{request}");
+    assert!(admission < 8 * 1024, "{admission}");
+    assert!(members < 32 * 1024, "{members}");
 }
 
 #[tokio::test]
 async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = dir.path().join("empty");
     let error = Node::start(cfg.clone()).await.map(|_| ()).unwrap_err();
@@ -7794,7 +7963,7 @@ async fn start_and_found_say_when_the_data_dir_can_never_do_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_not_installed() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
@@ -7831,7 +8000,7 @@ async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_n
     let mut joiner = cfg.clone();
     joiner.node.id = "joiner".into();
     joiner.node.data_dir = dir.path().join("joiner");
-    let token = leader.invite().await.unwrap();
+    let token = authorize(&joiner, &leader);
     // Its snapshot arrives in full, then waits before it is installed.
     rpc::HOLD_SNAPSHOTS_FROM
         .lock()
@@ -7874,7 +8043,7 @@ async fn a_snapshot_that_arrives_after_the_node_learned_it_is_an_older_copy_is_n
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns_it_is_an_older_copy() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
@@ -7911,7 +8080,7 @@ async fn a_snapshot_already_handed_to_raft_is_not_installed_once_the_node_learns
     let mut joiner = cfg.clone();
     joiner.node.id = "joiner".into();
     joiner.node.data_dir = dir.path().join("joiner");
-    let token = leader.invite().await.unwrap();
+    let token = authorize(&joiner, &leader);
     // Its snapshot arrives in full, passes every check of the transfer, and waits in the store before it is
     // installed.
     let app = joiner.node.data_dir.join("app.db");
@@ -8267,14 +8436,14 @@ async fn a_write_of_a_group_is_not_failed_by_an_earlier_write_that_did_not_commi
     }
 }
 
-// A write and an invite on a leader that no follower hears, until both are in its log.
+// A write and an admission on a leader that no follower hears, until both are in its log.
 #[cfg(test)]
 async fn proposed_on_a_cut_off_leader(
     leader: &Node,
     followers: &[Node],
 ) -> (
     tokio::task::JoinHandle<Result<crate::WriteResult>>,
-    tokio::task::JoinHandle<Result<String>>,
+    tokio::task::JoinHandle<Result<()>>,
 ) {
     leader
         .execute_synced("CREATE TABLE t(id)", &[])
@@ -8288,8 +8457,15 @@ async fn proposed_on_a_cut_off_leader(
     let writer = leader.clone();
     let write =
         tokio::spawn(async move { writer.execute_synced("INSERT INTO t VALUES(1)", &[]).await });
-    let inviter = leader.clone();
-    let invite = tokio::spawn(async move { inviter.invite().await });
+    // An admission: a log entry of its own, not queued behind the write.
+    let admitter = leader.clone();
+    let (peer, token) = join_request("late");
+    let second = tokio::spawn(async move {
+        admitter
+            .admit(peer, token, crate::auth::now() + 3600)
+            .await
+            .map(|_| ())
+    });
     timeout(Duration::from_secs(3), async {
         while leader.0.raft.metrics().borrow_watched().last_log_index < before.map(|i| i + 2) {
             sleep(Duration::from_millis(10)).await;
@@ -8297,13 +8473,13 @@ async fn proposed_on_a_cut_off_leader(
     })
     .await
     .expect("the leader did not take both entries");
-    (write, invite)
+    (write, second)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_that_stops_while_committing_says_the_outcome_is_unknown() {
     let (_dir, leader, followers) = wan_cluster().await;
-    let (write, invite) = proposed_on_a_cut_off_leader(&leader, &followers).await;
+    let (write, second) = proposed_on_a_cut_off_leader(&leader, &followers).await;
     leader.stop().await.unwrap();
     let write = write.await.unwrap().expect_err("confirmed without a majority");
     assert_eq!(
@@ -8311,8 +8487,8 @@ async fn a_leader_that_stops_while_committing_says_the_outcome_is_unknown() {
         std::io::ErrorKind::TimedOut,
         "a write that is in the log is said to be safe to send again: {write}"
     );
-    let invite = invite.await.unwrap().expect_err("confirmed without a majority");
-    assert_eq!(invite.kind(), std::io::ErrorKind::TimedOut, "{invite}");
+    let second = second.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(second.kind(), std::io::ErrorKind::TimedOut, "{second}");
     for n in followers.iter() {
         n.stop().await.unwrap();
     }
@@ -8321,7 +8497,7 @@ async fn a_leader_that_stops_while_committing_says_the_outcome_is_unknown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_whose_raft_stops_while_committing_says_the_outcome_is_unknown() {
     let (_dir, leader, followers) = wan_cluster().await;
-    let (write, invite) = proposed_on_a_cut_off_leader(&leader, &followers).await;
+    let (write, second) = proposed_on_a_cut_off_leader(&leader, &followers).await;
     // Raft alone stops (as on a storage error), the node does not.
     leader.0.raft.shutdown().await.unwrap();
     let write = write.await.unwrap().expect_err("confirmed without a majority");
@@ -8330,8 +8506,8 @@ async fn a_leader_whose_raft_stops_while_committing_says_the_outcome_is_unknown(
         std::io::ErrorKind::TimedOut,
         "a write that is in the log is said to be safe to send again: {write}"
     );
-    let invite = invite.await.unwrap().expect_err("confirmed without a majority");
-    assert_eq!(invite.kind(), std::io::ErrorKind::TimedOut, "{invite}");
+    let second = second.await.unwrap().expect_err("confirmed without a majority");
+    assert_eq!(second.kind(), std::io::ErrorKind::TimedOut, "{second}");
     let _ = leader.stop().await;
     for n in followers.iter() {
         n.stop().await.unwrap();
@@ -9260,7 +9436,7 @@ async fn control_ping_passes_a_throttled_and_stalled_bulk_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_new_followers_stream_a_purged_database() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    let mut cfg = test_config("");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.cluster.voters = 1;
     cfg.node.data_dir = dir.path().join("leader");
@@ -9287,7 +9463,8 @@ async fn three_new_followers_stream_a_purged_database() {
         let mut cfg = cfg.clone();
         cfg.node.id = format!("follower-{i}");
         cfg.node.data_dir = dir.path().join(&cfg.node.id);
-        joining.push((cfg, leader.invite().await.unwrap()));
+        let token = authorize(&cfg, &leader);
+        joining.push((cfg, token));
     }
     let raft = &leader.0.raft;
     raft.trigger().snapshot().await.unwrap();

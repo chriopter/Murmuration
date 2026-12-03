@@ -1,4 +1,4 @@
-use murmur::{Config, Node, Result};
+use murmur::{Authorization, Config, Contact, Grant, Node, OperatorKey, Result};
 use std::{env, os::unix::fs::PermissionsExt};
 use tokio::{
     fs,
@@ -15,15 +15,24 @@ async fn main() -> Result<()> {
         )
         .init();
     let args: Vec<_> = env::args().skip(1).collect();
-    let cfg = Config::from_toml(
-        &fs::read_to_string(
-            env::var("MURMUR_CONFIG").unwrap_or_else(|_| "murmur.toml".into()),
-        )
-        .await?,
-    )?;
+    // Commands of the operator's machine: no node config needed.
+    match args.first().map(String::as_str) {
+        Some("operator-key") => return operator_key(&args[1..]),
+        Some("authorize") => return authorize(&args[1..]).await,
+        _ => {}
+    }
+    let cfg = config().await?;
     let path = cfg.node.data_dir.join("admin.sock");
     match args.first().map(String::as_str) {
-        Some("invite" | "leave" | "remove" | "members" | "status") => {
+        Some("node-key") => {
+            let key = cfg.node.data_dir.join(&cfg.node.key);
+            match args.get(1).map(String::as_str) {
+                Some("new") if args.len() == 2 => println!("{}", murmur::new_node_key(&key)?),
+                Some("public") if args.len() == 2 => println!("{}", murmur::node_key_id(&key)?),
+                _ => return Err(std::io::Error::other("expected node-key new | public")),
+            }
+        }
+        Some("leave" | "remove" | "members" | "status") => {
             let answer = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let mut socket = UnixStream::connect(path).await?;
                 socket.write_all(&serde_json::to_vec(&args)?).await?;
@@ -59,10 +68,13 @@ async fn main() -> Result<()> {
             let node = match args.as_slice() {
                 [s] if s == "start" => Node::start(cfg).await?,
                 [s, flag] if s == "start" && flag == "--new-mesh" => Node::found(cfg).await?,
-                [s, token] if s == "join" => Node::join(cfg, token).await?,
+                [s, file] if s == "join" => {
+                    let authorization = Authorization::from_text(&fs::read_to_string(file).await?)?;
+                    Node::join(cfg, &authorization).await?
+                }
                 _ => {
                     return Err(std::io::Error::other(
-                        "expected start [--new-mesh] or join <token>",
+                        "expected start [--new-mesh] or join <authorization file>",
                     ));
                 }
             };
@@ -88,7 +100,8 @@ async fn main() -> Result<()> {
         }
         _ => {
             return Err(std::io::Error::other(
-                "expected start [--new-mesh], invite, join <token>, members, status, remove <id> <generation>, or leave",
+                "expected start [--new-mesh], join <authorization file>, members, status, remove <id> <generation>, \
+                 leave, node-key new|public, operator-key new|public <file>, or authorize",
             ));
         }
     }
@@ -110,7 +123,6 @@ async fn admin(mut socket: UnixStream, node: &Node) -> Result<bool> {
     let cmd: Vec<String> = serde_json::from_str(&line)?;
     let result = timeout(Duration::from_secs(25), async {
         match cmd.as_slice() {
-            [s] if s == "invite" => node.invite().await,
             [s] if s == "members" => Ok(members(node).await),
             [s] if s == "status" => Ok(status(node).await),
             [s, id, generation] if s == "remove" => node
@@ -209,4 +221,128 @@ fn a_remove_whose_outcome_is_unknown_names_the_command_to_repeat() {
     assert!(unknown_outcome(&repeat).ends_with("repeat exactly: murmur remove 17 5"));
     assert_eq!(remove_command(&["remove".into(), "peer".into()]), None);
     assert_eq!(remove_command(&["leave".into()]), None);
+}
+
+async fn config() -> Result<Config> {
+    Config::from_toml(
+        &fs::read_to_string(env::var("MURMUR_CONFIG").unwrap_or_else(|_| "murmur.toml".into()))
+            .await?,
+    )
+}
+
+// murmur operator-key new FILE | public FILE
+fn operator_key(args: &[String]) -> Result<()> {
+    match args {
+        [cmd, file] if cmd == "new" => {
+            let pin = murmur::new_operator_key(std::path::Path::new(file))?;
+            eprintln!(
+                "operator key written to {file}: keep it in a password manager and delete the file. \
+                 Pin it in each node's config: cluster.operator_keys = [\"{pin}\"]"
+            );
+            println!("{pin}");
+        }
+        [cmd, file] if cmd == "public" => {
+            println!("{}", OperatorKey::from_text(&std::fs::read_to_string(file)?)?.pin());
+        }
+        _ => {
+            return Err(std::io::Error::other(
+                "expected operator-key new <file> | public <file>",
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Seconds of "90s", "30m", "1h", "2d".
+fn duration(text: &str) -> Result<u64> {
+    let wrong = || std::io::Error::other("expected a duration like 1h, 30m or 90s");
+    let (n, unit) = text.split_at(text.len().saturating_sub(1));
+    let n: u64 = n.parse().map_err(|_| wrong())?;
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err(wrong()),
+    };
+    Ok(n * unit)
+}
+
+// A key id: 64 hex digits, or a file that holds them.
+fn key_id(text: &str) -> Result<Vec<u8>> {
+    let hex = if text.len() == 64 {
+        text.to_string()
+    } else {
+        std::fs::read_to_string(text)?
+    };
+    let key = murmur::from_hex(&hex)?;
+    if key.len() != 32 {
+        return Err(std::io::Error::other(
+            "a node key id is 64 hex digits (murmur node-key public)",
+        ));
+    }
+    Ok(key)
+}
+
+// murmur authorize --operator-key FILE --node-pub HEX|FILE --name N --via HOST:PORT=KEYID... [--mesh M] [--valid 1h]
+//                  [--out FILE]
+async fn authorize(args: &[String]) -> Result<()> {
+    let usage = || {
+        std::io::Error::other(
+            "expected authorize --operator-key FILE --node-pub HEX|FILE --name NAME --via HOST:PORT=KEYID \
+             [--via ...] [--mesh MESH] [--valid 1h] [--out FILE]",
+        )
+    };
+    let (mut operator, mut node, mut name, mut mesh, mut out) = (None, None, None, None, None);
+    let (mut valid, mut via) = (3600, Vec::new());
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(usage)?;
+        match flag.as_str() {
+            "--operator-key" => {
+                operator = Some(OperatorKey::from_text(&std::fs::read_to_string(value)?)?)
+            }
+            "--node-pub" => node = Some(key_id(value)?),
+            "--name" => name = Some(value.clone()),
+            "--mesh" => mesh = Some(value.clone()),
+            "--valid" => valid = duration(value)?,
+            "--out" => out = Some(value.clone()),
+            "--via" => {
+                let (addr, key) = value.rsplit_once('=').ok_or_else(usage)?;
+                via.push(Contact {
+                    addr: addr.to_string(),
+                    key: key_id(key)?,
+                });
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let mesh = match mesh {
+        Some(mesh) => mesh,
+        None => config().await.map(|c| c.cluster.mesh).map_err(|_| usage())?,
+    };
+    let (Some(operator), Some(node), Some(name)) = (operator, node, name) else {
+        return Err(usage());
+    };
+    if via.is_empty() {
+        return Err(usage());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_secs();
+    let text = operator
+        .authorize(&Grant {
+            mesh,
+            node,
+            name,
+            expires: now + valid,
+            via,
+        })?
+        .to_text()?;
+    match out {
+        Some(file) => fs::write(file, format!("{text}\n")).await?,
+        None => println!("{text}"),
+    }
+    Ok(())
 }

@@ -507,8 +507,9 @@ impl Link {
             ))
         }
     }
-    /// For a node that is no member (a joiner with its invite key): a member that refuses the key in the TLS handshake
-    /// does not know the invite (spent, expired or never issued), and no retry changes that.
+    /// For a node that is no member (a joiner showing its operator authorization): a member that refuses it in the
+    /// TLS handshake does not take the authorization (expired, for another key or mesh, signed by an operator key it
+    /// does not pin) or knows the key as removed, and no retry changes that.
     pub async fn call_as_guest<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         m: &str,
@@ -518,7 +519,8 @@ impl Link {
         let reply = reply.map_err(|status| {
             if handshake_refused(&status) {
                 crate::refused(format!(
-                    "the member refused the invite key: it is spent, expired or unknown there ({status})"
+                    "the member refused this join: the authorization has expired, is for another key or mesh, or is \
+                     signed by an operator key the member does not pin, or this key was removed ({status})"
                 ))
             } else if closed_at_once(&status) {
                 // A refusal can lose its alert when the member closes before this side reads it: tried again.
@@ -582,7 +584,7 @@ impl Link {
         // Cloning a cached Link shares both channels; each connects only on first use.
         let mut client = match m {
             "ping" | "probe" | "append" | "vote" | "prevote" | "transfer" | "membership"
-            | "confirm_member" | "join" | "admit" | "invite" | "remove" | "leaving" | "drain" | "retire" => {
+            | "confirm_member" | "join" | "admit" | "remove" | "leaving" | "drain" | "retire" => {
                 Self::client(&self.control)?
             }
             _ => self.bulk_client()?,

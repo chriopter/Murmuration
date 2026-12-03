@@ -1,6 +1,41 @@
 use futures_util::future::join_all;
-use murmur::{Config, Node, Row};
+use murmur::{Authorization, Config, Grant, Node, OperatorKey, Row};
 use std::{path::PathBuf, time::Duration};
+// The operator key of these tests; every config pins it.
+fn operator() -> OperatorKey {
+    OperatorKey::from_seed(&[7u8; 32]).unwrap()
+}
+fn pinned(mut c: Config) -> Config {
+    c.cluster.operator_keys = vec![operator().pin()];
+    c
+}
+// A key file as `murmur node-key new` leaves it: its owner's alone.
+fn owner_only(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+// A join authorization for the node of `c` (its key made first if there is none) through `via`, valid an hour.
+fn authorize(c: &Config, via: &Node) -> Authorization {
+    let key = c.node.data_dir.join(&c.node.key);
+    let id = murmur::new_node_key(&key)
+        .or_else(|_| murmur::node_key_id(&key))
+        .unwrap();
+    operator()
+        .authorize(&Grant {
+            mesh: c.cluster.mesh.clone(),
+            node: murmur::from_hex(&id).unwrap(),
+            name: c.node.id.clone(),
+            expires: now() + 3600,
+            via: vec![via.contact()],
+        })
+        .unwrap()
+}
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -22,7 +57,7 @@ impl Cluster {
     async fn configured_with_grace(size: usize, tables: &str, grace: Option<u32>) -> Self {
         let guard = CLUSTER_TEST.lock().await;
         let example = include_str!("../murmur.example.toml");
-        let mut config = Config::from_toml(&format!("{example}\n{tables}")).unwrap();
+        let mut config = pinned(Config::from_toml(&format!("{example}\n{tables}")).unwrap());
         if let Some(seconds) = grace {
             config.cluster.repair_grace_secs = seconds;
         }
@@ -49,7 +84,7 @@ impl Cluster {
             let token = if i == 0 {
                 None
             } else {
-                Some(nodes[i - 1].invite().await.unwrap())
+                Some(authorize(&c, &nodes[i - 1]))
             };
             let node = if let Some(token) = token {
                 drop(socket);
@@ -278,19 +313,22 @@ async fn local_sql_and_tombstone_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn token_replay_and_revocation() {
+async fn authorization_replay_and_revocation() {
     let c = Cluster::start(3).await;
     let leader = &c.nodes[0];
-    let token = leader.invite().await.unwrap();
     let mut cfg = c.cfg[0].clone();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.id = "guest".into();
     cfg.node.data_dir = c.dir.join("guest");
+    let token = authorize(&cfg, leader);
     let guest_cfg = cfg.clone();
     let guest = Node::join(cfg.clone(), &token).await.unwrap();
+    // Another node with the guest's authorization: it is for the guest's key only.
     cfg.node.id = "another".into();
     cfg.node.data_dir = c.dir.join("another");
-    assert!(Node::join(cfg, &token).await.is_err());
+    murmur::new_node_key(&cfg.node.data_dir.join(&cfg.node.key)).unwrap();
+    let error = Node::join(cfg, &token).await.map(|_| ()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
     eventually(|| {
         guest.leader() == Some(leader.id())
             && c.nodes
@@ -303,7 +341,6 @@ async fn token_replay_and_revocation() {
         .await
         .unwrap();
     c.nodes[1].remove("guest").await.unwrap();
-    let _open_invite = leader.invite().await.unwrap();
     eventually(|| {
         c.nodes
             .iter()
@@ -324,16 +361,16 @@ async fn token_replay_and_revocation() {
     assert!(
         error
             .to_string()
-            .contains("removed from the mesh; join again with a new token"),
+            .contains("removed from the mesh; a removed key never joins again"),
         "{error}"
     );
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    Node::join(guest_cfg, &_open_invite)
+    // Not with a fresh authorization either.
+    let error = Node::join(guest_cfg.clone(), &authorize(&guest_cfg, leader))
         .await
-        .unwrap()
-        .stop()
-        .await
-        .unwrap();
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
     c.finish().await;
 }
 
@@ -598,7 +635,7 @@ async fn removing_then_reusing_a_name_preserves_the_old_home() {
     cfg.node.id = "C".into();
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = c.dir.join("first-C");
-    let old = Node::join(cfg.clone(), &leader.invite().await.unwrap())
+    let old = Node::join(cfg.clone(), &authorize(&cfg, leader))
         .await
         .unwrap();
     eventually(|| leader.live_members().contains(&old.id()) && old.leader().is_some()).await;
@@ -627,7 +664,7 @@ async fn removing_then_reusing_a_name_preserves_the_old_home() {
     assert_eq!(page.rows.as_slice(), std::slice::from_ref(&original));
 
     cfg.node.data_dir = c.dir.join("second-C");
-    let new = Node::join(cfg, &leader.invite().await.unwrap())
+    let new = Node::join(cfg.clone(), &authorize(&cfg, leader))
         .await
         .unwrap();
     assert_ne!(old.id(), new.id());
@@ -832,11 +869,13 @@ async fn repair_returns_a_row_to_its_restarted_home() {
 async fn killed_writer_resumes_an_undelivered_fresh_row() {
     const CHILD_DIR: &str = "MURM_TEST_KILLED_WRITER";
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
-        let mut cfg = Config::from_toml(&format!(
-            "{}\n{TWO_COPY_MAIL}",
-            include_str!("../murmur.example.toml")
-        ))
-        .unwrap();
+        let mut cfg = pinned(
+            Config::from_toml(&format!(
+                "{}\n{TWO_COPY_MAIL}",
+                include_str!("../murmur.example.toml")
+            ))
+            .unwrap(),
+        );
         cfg.node.id = "peer-1".into();
         cfg.node.zone = "eu".into();
         cfg.cluster.voters = 3;
@@ -1473,10 +1512,6 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
 
     let c = Cluster::start(3).await;
     let config = c.dir.join("cli.toml");
-    std::fs::write(&config, format!(
-        "[node]\nid='cli'\nlisten='127.0.0.1:0'\ndata_dir='{}'\nkey='node.key'\n[cluster]\nvoters=3\nseeds=[]",
-        c.dir.join("cli").display()
-    )).unwrap();
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_murmur"));
         cmd.env("MURMUR_CONFIG", &config)
@@ -1484,10 +1519,53 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
             .env("TOKIO_WORKER_THREADS", "2");
         cmd
     };
-    let token = c.nodes[0].invite().await.unwrap();
+    let out = |args: &[&str]| {
+        let output = command().args(args).output().unwrap();
+        assert!(output.status.success(), "murmur {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    // The operator's key, and its pin: what the operator keeps and what every config holds.
+    let operator_key = c.dir.join("operator.key");
+    let pin = out(&["operator-key", "new", operator_key.to_str().unwrap()]);
+    assert_eq!(pin, out(&["operator-key", "public", operator_key.to_str().unwrap()]));
+    std::fs::write(&config, format!(
+        "[node]\nid='cli'\nlisten='127.0.0.1:0'\ndata_dir='{}'\nkey='node.key'\n[cluster]\nmesh='example'\noperator_keys=['{pin}']\nvoters=3\nseeds=[]",
+        c.dir.join("cli").display()
+    )).unwrap();
+    // The members trust that operator key too: their configs pin it, and they start again with it.
+    // (Here: the test operator's authorization would not do, the CLI's own key must.)
+    let mut c = c;
+    for i in 0..3 {
+        c.nodes[i].stop().await.unwrap();
+        c.cfg[i].cluster.operator_keys.push(pin.clone());
+    }
+    let started = join_all(c.cfg.iter().map(|cfg| Node::start(cfg.clone()))).await;
+    c.nodes = started.into_iter().map(Result::unwrap).collect();
+    eventually(|| c.nodes.iter().all(|n| n.leader().is_some() && n.live_members().len() == 3)).await;
+    // The node's key is made on its machine; the operator signs for it.
+    let node_key = out(&["node-key", "new"]);
+    assert_eq!(node_key, out(&["node-key", "public"]));
+    let via = c.nodes[0].contact();
+    let via = format!("{}={}", via.addr, murmur::key_id_hex(&via.key));
+    let authorization = c.dir.join("cli.authorization");
+    out(&[
+        "authorize",
+        "--operator-key",
+        operator_key.to_str().unwrap(),
+        "--node-pub",
+        &node_key,
+        "--name",
+        "cli",
+        "--via",
+        &via,
+        "--valid",
+        "10m",
+        "--out",
+        authorization.to_str().unwrap(),
+    ]);
     let log = c.dir.join("cli.log");
     let mut child = command()
-        .args(["join", &token])
+        .args(["join", authorization.to_str().unwrap()])
         .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
         .spawn()
         .unwrap();
@@ -1496,7 +1574,9 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
             if child.try_wait().unwrap().is_some() {
                 return false;
             }
-            if command().arg("invite").output().unwrap().status.success() {
+            if c.nodes[0].members().iter().any(|m| m.name == "cli" && m.live)
+                && std::os::unix::net::UnixStream::connect(c.dir.join("cli/admin.sock")).is_ok()
+            {
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -2547,10 +2627,10 @@ parity.nodes = 2"#,
 async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
     let guard = CLUSTER_TEST.lock().await;
     let example = include_str!("../murmur.example.toml");
-    let config = Config::from_toml(&format!(
+    let config = pinned(Config::from_toml(&format!(
         "{example}\n[tables.inbox]\ntype='stray'\nschema='CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, to_node TEXT)'\nparity.nodes=2"
     ))
-    .unwrap();
+    .unwrap());
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join(format!(
@@ -2579,8 +2659,8 @@ async fn twenty_node_steady_state_rpc_rate_stays_bounded() {
         .unwrap();
     eventually(|| leader.leader() == Some(leader.id())).await;
     let mut tokens = Vec::with_capacity(19);
-    for _ in 1..20 {
-        tokens.push(leader.invite().await.unwrap());
+    for c in &cfg[1..20] {
+        tokens.push(authorize(c, &leader));
     }
     let mut nodes = vec![leader];
     // Join all 19 followers concurrently.
@@ -2841,15 +2921,16 @@ async fn bench_two_copies(mixed: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_waits_out_an_election() {
     let mut c = Cluster::start(3).await;
-    let token = c.nodes[0].invite().await.unwrap();
-    // The inviting leader restarts just before the join: refused, then no leader known until an election is over.
-    c.nodes.remove(0).stop().await.unwrap();
     let mut cfg = c.cfg[2].clone();
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.node.listen = socket.local_addr().unwrap();
     drop(socket);
     cfg.node.data_dir = c.dir.join("3");
     cfg.node.id = "peer-3".into();
+    let token = authorize(&cfg, &c.nodes[0]);
+    // The leader it joins through restarts just before the join: refused, then no leader known until an election
+    // is over.
+    c.nodes.remove(0).stop().await.unwrap();
     let join = tokio::spawn(async move { Node::join(cfg, &token).await });
     sleep(Duration::from_secs(2)).await;
     let first = c.cfg[0].clone();
@@ -2865,19 +2946,18 @@ async fn join_waits_out_an_election() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_tried_again_is_taken_as_joined() {
+async fn a_member_s_data_dir_does_not_join_again_but_starts() {
     let mut c = Cluster::start(3).await;
-    // Its answer lost: the node starts again from the same data dir with another invite.
     let joined = c.nodes.remove(2);
     joined.stop().await.unwrap();
-    let token = c.nodes[0].invite().await.unwrap();
-    let again = timeout(
-        Duration::from_secs(60),
-        Node::join(c.cfg[2].clone(), &token),
-    )
-    .await
-    .expect("join hangs")
-    .unwrap();
+    let token = authorize(&c.cfg[2], &c.nodes[0]);
+    let error = Node::join(c.cfg[2].clone(), &token)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert!(error.to_string().contains("start it"), "{error}");
+    let again = Node::start(c.cfg[2].clone()).await.unwrap();
     eventually(|| again.live_members().len() == 3).await;
     c.nodes.push(again);
     c.finish().await;
@@ -2908,21 +2988,22 @@ async fn a_member_that_lost_its_disk_cannot_join_again_with_its_old_key() {
         std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
         std::fs::create_dir_all(&cfg.node.data_dir).unwrap();
         std::fs::write(cfg.node.data_dir.join(&cfg.node.key), &key).unwrap();
+        owner_only(&cfg.node.data_dir.join(&cfg.node.key));
         for removed in [false, true] {
             if removed {
                 c.nodes[0].remove(&cfg.node.id).await.unwrap();
             }
-            let token = c.nodes[0].invite().await.unwrap();
+            let token = authorize(&cfg, &c.nodes[0]);
             let error = Node::join(cfg.clone(), &token)
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("{member} without its disk joined, removed: {removed}"));
-            assert!(error.to_string().contains("new key"), "{error}");
+            assert!(error.to_string().contains("was a member"), "{error}");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         }
         // With a new key it is a new node.
         std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
-        let token = c.nodes[0].invite().await.unwrap();
+        let token = authorize(&cfg, &c.nodes[0]);
         let fresh = Node::join(cfg, &token).await.unwrap();
         eventually(|| {
             count(
@@ -2957,6 +3038,7 @@ async fn a_non_voter_without_its_disk_cannot_join_after_a_change_of_leader() {
     std::fs::remove_dir_all(&cfg.node.data_dir).unwrap();
     std::fs::create_dir_all(&cfg.node.data_dir).unwrap();
     std::fs::write(cfg.node.data_dir.join(&cfg.node.key), &key).unwrap();
+    owner_only(&cfg.node.data_dir.join(&cfg.node.key));
     // A restarted leader process, re-elected or not, starts with no replication state either.
     c.nodes.remove(0).stop().await.unwrap();
     c.nodes
@@ -2966,19 +3048,12 @@ async fn a_non_voter_without_its_disk_cannot_join_after_a_change_of_leader() {
         leader.is_some() && c.nodes.iter().all(|n| n.leader() == leader)
     })
     .await;
-    let mut token = c.nodes[1].invite().await;
-    for _ in 0..20 {
-        if token.is_ok() {
-            break;
-        }
-        sleep(Duration::from_millis(250)).await;
-        token = c.nodes[1].invite().await;
-    }
-    let error = Node::join(cfg, &token.unwrap())
+    let token = authorize(&cfg, &c.nodes[1]);
+    let error = Node::join(cfg, &token)
         .await
         .err()
         .expect("a non-voter without its disk joined with its old key");
-    assert!(error.to_string().contains("new key"), "{error}");
+    assert!(error.to_string().contains("was a member"), "{error}");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     c.finish().await;
 }
@@ -3032,20 +3107,11 @@ async fn a_node_restored_from_an_older_copy_neither_starts_nor_joins() {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         let other = &c.nodes[(i + 1) % 3];
         eventually(|| other.leader().is_some_and(|l| l != c.nodes[i].id())).await;
-        let mut token = other.invite().await;
-        // Right after an election.
-        for _ in 0..20 {
-            if token.is_ok() {
-                break;
-            }
-            sleep(Duration::from_millis(250)).await;
-            token = other.invite().await;
-        }
-        let token = token.unwrap();
+        // A data dir with a member list never joins: it is refused before it asks anyone.
+        let token = authorize(&c.cfg[i], other);
         let error = Node::join(c.cfg[i].clone(), &token).await.err();
         let error = error.expect("an old copy joined");
-        assert!(error.to_string().contains("older copy"), "{error}");
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
         // The last state itself starts.
         copy_dir(&last, &dir);
         c.nodes[i] = Node::start(c.cfg[i].clone()).await.unwrap();
@@ -3067,11 +3133,10 @@ async fn a_removed_node_from_an_older_copy_is_not_taken_in_again() {
     c.nodes.remove(3).stop().await.unwrap();
     c.nodes[0].remove("peer-3").await.unwrap();
     copy_dir(&copy, &dir);
-    let token = c.nodes[0].invite().await.unwrap();
+    let token = authorize(&c.cfg[3], &c.nodes[0]);
     let error = Node::join(c.cfg[3].clone(), &token).await.err();
     let error = error.expect("an older copy of a removed node joined");
-    assert!(error.to_string().contains("older copy"), "{error}");
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
     sleep(Duration::from_secs(1)).await;
     for n in &c.nodes {
         assert!(
@@ -3141,64 +3206,6 @@ async fn a_tombstone_outlives_members_that_are_away_and_just_back() {
     set(&c, "UPDATE stray.__murm_contact SET clear=0");
     eventually(|| tombstones(&c) == 0).await;
     c.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_removed_a_day_ago_may_not_bring_its_rows_back() {
-    let mut c = Cluster::configured(4, TWO_COPY_MAIL).await;
-    // Just before and just after the end of the 23 hours, by the removal time every member shares.
-    for hours in [22, 24] {
-        c.nodes[3].stop().await.unwrap();
-        c.nodes[0].remove("peer-3").await.unwrap();
-        age_removals(&mut c, hours * 3600).await;
-        let token = c.nodes[0].invite().await.unwrap();
-        let joined = Node::join(c.cfg[3].clone(), &token).await;
-        match (hours, joined) {
-            (22, joined) => {
-                c.nodes[3] = joined.unwrap();
-                eventually(|| c.nodes[3].leader().is_some()).await;
-            }
-            (_, Err(e)) => assert!(e.to_string().contains("23 hours"), "{e}"),
-            (_, Ok(_)) => panic!("joined with rows whose tombstones are gone"),
-        }
-    }
-    c.finish().await;
-}
-
-// Sets every removal time in the member list of the first three nodes `secs` back (they restart for it).
-async fn age_removals(c: &mut Cluster, secs: u64) {
-    for n in &c.nodes[..3] {
-        n.stop().await.unwrap();
-    }
-    let mut aged = 0;
-    for cfg in &c.cfg[..3] {
-        let db = rusqlite::Connection::open(cfg.node.data_dir.join("synchronized.db")).unwrap();
-        let data: Vec<u8> = db
-            .query_row("SELECT value FROM raft_meta WHERE key='roster'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        let mut roster: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        for (key, at) in roster["aliases"].as_object_mut().unwrap().iter_mut() {
-            if key.starts_with("removed at:") {
-                *at = (at.as_u64().unwrap() - secs).into();
-                aged += 1;
-            }
-        }
-        let data = serde_json::to_vec(&roster).unwrap();
-        db.execute("UPDATE raft_meta SET value=? WHERE key='roster'", [data])
-            .unwrap();
-    }
-    assert!(aged >= 3, "no removal time to age");
-    let started = join_all(c.cfg[..3].iter().map(|cfg| Node::start(cfg.clone()))).await;
-    for (i, n) in started.into_iter().enumerate() {
-        c.nodes[i] = n.unwrap();
-    }
-    eventually(|| {
-        let leader = c.nodes[0].leader();
-        leader.is_some() && c.nodes[..3].iter().all(|n| n.leader() == leader)
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3370,7 +3377,7 @@ async fn join_copies_only_rows_with_new_holders() {
     cfg.node.id = "peer-3".into();
     cfg.node.data_dir = c.dir.join("3");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
-    let fourth = Node::join(cfg, &c.nodes[0].invite().await.unwrap())
+    let fourth = Node::join(cfg.clone(), &authorize(&cfg, &c.nodes[0]))
         .await
         .unwrap();
     c.nodes.push(fourth);
@@ -3531,7 +3538,7 @@ async fn singleton_rows_survive_restart_and_repair_on_first_join() {
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = c.dir.join("second");
     eventually(|| first.leader() == Some(first.id())).await;
-    let second = Node::join(cfg, &first.invite().await.unwrap())
+    let second = Node::join(cfg.clone(), &authorize(&cfg, first))
         .await
         .unwrap();
     c.nodes.push(second);
