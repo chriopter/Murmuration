@@ -522,7 +522,7 @@ async fn vanilla_vs_murmur() {
         });
     let report = serde_json::json!({"cpu_affinity":cpus,"trials":TRIALS,"aggregation":"median throughput per operation; latency and WAL from that sample","sqlite_version":rusqlite::version(),"wal_scope":"sum of stray databases through parity drain","rows_per_phase":N,"body_bytes":body.len(),"clients":CLIENTS,"plain":plain,"no_parity":solo,"three_node_parity":parity});
     std::fs::write(
-        root.join("docs/bench/vanilla-vs-murmur.json"),
+        root.join("dev/bench/vanilla-vs-murmur.json"),
         format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
     )
     .unwrap();

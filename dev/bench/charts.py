@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Draws docs/performance.svg for the README, in the style of docs/example-18.svg:
+"""Draws dev/img/performance.svg for the README, in the style of dev/img/example-18.svg:
 one row per mode (stray with parity, stray without parity, synced), each with its chart and its config.
 
-Run from the repo root: python3 docs/bench/charts.py
+Run from the repo root: python3 dev/bench/charts.py
 """
 import json, pathlib
 
 BENCH = pathlib.Path(__file__).parent
-OUT = BENCH.parent / "performance.svg"
+OUT = BENCH.parent / "img" / "performance.svg"
 
 # Yo hub on Hetzner (2 vCPU per node), stray rows with parity.nodes = 2 in 2 zones, constant load per node,
 # 0 errors in every point. Murmur 6699dd1, send-only, each step measured twice: (nodes, first, second).

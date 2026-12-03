@@ -26,9 +26,10 @@ COLORS = {"Node": "#e3a84c", "Synchronized": "#e67e22", "Stray": "#9b59b6", "Mes
           "Rest": "#7fb3e0", "CLI": "#f1c40f", "Tests": "#59636e"}
 # Commits marked on the line: (commit, label).
 MARKS = (("fc009a8", "PQ node trust (round 21)"),)
-# The library's modules by part; any other file in src/ (or proto/) is Rest.
+# The library's modules by part; any other file in src/ is Rest. The proto was in proto/ before it moved to src/.
 MODULES = (("src/bin/", "CLI"), ("src/node.rs", "Node"), ("src/node/", "Node"), ("src/synchronized.rs", "Synchronized"),
-           ("src/stray.rs", "Stray"), ("src/mesh.rs", "Mesh"), ("src/codec.rs", "Mesh"), ("proto/", "Mesh"),
+           ("src/stray.rs", "Stray"), ("src/mesh.rs", "Mesh"), ("src/mesh.proto", "Mesh"), ("src/codec.rs", "Mesh"),
+           ("proto/", "Mesh"),
            ("src/auth.rs", "Auth"), ("src/", "Rest"))
 
 

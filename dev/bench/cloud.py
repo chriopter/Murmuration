@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reads the logs of the Hetzner runs and writes docs/bench/cloud.json: numbers and location codes only,
+"""Reads the logs of the Hetzner runs and writes dev/bench/cloud.json: numbers and location codes only,
 no addresses, host names or message contents.
 
-Run from the repo root: python3 -I docs/bench/cloud.py [LOG_DIR]   (LOG_DIR default: ~/.cache/yo-cloud)
+Run from the repo root: python3 -I dev/bench/cloud.py [LOG_DIR]   (LOG_DIR default: ~/.cache/yo-cloud)
 To publish another run, change its directory in RUNS.
 """
 import json, pathlib, re, sys
