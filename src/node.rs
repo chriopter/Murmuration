@@ -6287,6 +6287,52 @@ async fn a_cut_off_leader_cannot_pass_the_read_barrier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_barrier_asks_nothing_of_a_leader_the_detector_holds_unreachable() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    let voters: Vec<u64> = leader
+        .0
+        .raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    let asking = followers
+        .iter()
+        .find(|f| !voters.contains(&f.id()))
+        .unwrap();
+    asking.read_barrier().await.unwrap();
+    for f in &followers {
+        cut(&leader, f, 1000);
+        cut(f, &leader, 1000);
+    }
+    timeout(Duration::from_secs(10), async {
+        while !asking.suspects().contains(&leader.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the detector never held the cut-off leader unreachable");
+    assert_eq!(asking.leader(), Some(leader.id()), "elected before the test began");
+    let link = asking.0.links.get(leader.id()).unwrap();
+    let before = link.read_asks.load(std::sync::atomic::Ordering::Relaxed);
+    let _ = timeout(Duration::from_secs(8), asking.read_barrier()).await;
+    assert_eq!(
+        link.read_asks.load(std::sync::atomic::Ordering::Relaxed),
+        before,
+        "asked a leader the detector holds unreachable"
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_barriers_follow_the_new_leader_within_a_moment() {
     let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
     leader
