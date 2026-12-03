@@ -2177,6 +2177,7 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
             zone: cfg.node.zone.clone(),
             live: i != 1,
             generation: 0,
+            retired: false,
         }));
     }
     bytes.clear();

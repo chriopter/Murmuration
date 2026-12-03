@@ -108,6 +108,9 @@ pub struct Member {
     /// Which admission of this id: changes when the member is removed (and admitted again). `remove_id` with it
     /// removes this admission only.
     pub generation: u64,
+    /// A leave or a remove of this member began and has not ended (it is handing over, or that failed): finish it
+    /// (`leave` again, or `remove_id`) before any other change of the members.
+    pub retired: bool,
 }
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
@@ -994,6 +997,7 @@ impl Node {
             .map(|p| Member {
                 id: p.id,
                 generation: roster.generation(p.id),
+                retired: roster.is_retired(p.id),
                 name: p.name.clone(),
                 zone: p.zone.clone(),
                 live: p.id == self.id()
@@ -7241,6 +7245,28 @@ async fn a_lost_drain_answer_after_retirement_is_not_said_to_be_unsent() {
     assert!(leader.0.links.store.roster().is_retired(z));
     for n in followers.iter().chain([&leader]) {
         let _ = n.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_show_a_member_whose_leave_has_not_ended() {
+    let (_dir, leader, followers) = wan_cluster().await;
+    let (other, left) = (&followers[0], &followers[1]);
+    assert!(leader.members().iter().all(|m| !m.retired));
+    // Retired, as a leave or a remove does first, and not removed: as after a leave that failed.
+    leader.retire_member(left.id()).await.unwrap();
+    let retired = |n: &Node| {
+        n.members()
+            .into_iter()
+            .filter(|m| m.retired)
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(retired(&leader), [left.id()]);
+    other.read_barrier().await.unwrap();
+    assert_eq!(retired(other), [left.id()]);
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
     }
 }
 

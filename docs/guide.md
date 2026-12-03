@@ -204,7 +204,7 @@ let n: i64 = node.connection()?.query_row("SELECT count(*) FROM synchronized.acc
 node.id();            // this node
 node.leader();        // current leader, if any
 node.read_barrier().await?; // every synced write confirmed before is visible to local reads now
-node.members();       // every node: id, name, zone, live
+node.members();       // every node: id, name, zone, live, generation, retired (a leave or remove not ended)
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 ```
