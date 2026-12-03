@@ -216,6 +216,7 @@ impl Target {
             CREATE TABLE IF NOT EXISTS __murm_sweep(id INTEGER PRIMARY KEY, plan BLOB NOT NULL, scan INTEGER NOT NULL, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, failed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_handover_left(slot INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS __murm_leave(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_clock_jump(at INTEGER NOT NULL, jump INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS __murm_return_closed(peer INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(peer, at)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS __murm_contact(peer INTEGER PRIMARY KEY, last INTEGER NOT NULL, clear INTEGER NOT NULL, gone INTEGER);
@@ -1428,9 +1429,7 @@ impl Target {
             // A node that hands over what it holds may hold the only copy: nothing is let go before it is handed
             // over.
             if self.draining {
-                let cursor: i64 = tx
-                    .query_row("SELECT coalesce((SELECT slot FROM __murm_handover WHERE id=1),0)", [], |r| r.get(0))
-                    .map_err(err)?;
+                let cursor = handed_until(&tx)?;
                 if tx.prepare_cached("SELECT 1 FROM records WHERE id=? AND (slot>? OR slot IN (SELECT slot FROM __murm_handover_left))")
                     .map_err(err)?.exists(params![id, cursor]).map_err(err)? {
                     return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "handover pending"));
@@ -1489,11 +1488,27 @@ impl Target {
         }
         tx.commit().map_err(err)
     }
+    /// A leave handed over up to `slot`, each row to a member that keeps it. Kept apart from a removed node's
+    /// handover: a member that kept a row may be revoked later, and a removed node offers everything again.
+    pub fn set_leave(&self, slot: i64) -> Result<()> {
+        self.db
+            .execute("REPLACE INTO __murm_leave VALUES(1,?)", [slot])
+            .map_err(err)?;
+        Ok(())
+    }
+    /// What a leave handed over no longer counts: this node was removed.
+    pub fn clear_leave(&self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM __murm_leave", [])
+            .map_err(err)?;
+        Ok(())
+    }
     /// Nothing handed over beyond `slot`, nothing left over: a new start.
     pub fn reset_handover(&self, slot: i64) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute("REPLACE INTO __murm_handover VALUES(1,?,0)", [slot])
             .map_err(err)?;
+        tx.execute("DELETE FROM __murm_leave", []).map_err(err)?;
         tx.execute("DELETE FROM __murm_handover_left", [])
             .map_err(err)?;
         tx.commit().map_err(err)
@@ -1790,7 +1805,7 @@ impl Target {
         // Handing over (leaving, or removed): the tombstones not handed over yet go to the members first; those
         // handed over expire as anywhere.
         let held_from: Option<i64> = if self.draining {
-            Some(self.handover()?.0)
+            Some(handed_until(&self.db)?)
         } else {
             None
         };
@@ -1817,6 +1832,15 @@ impl Target {
     }
 }
 
+// Handed over up to this slot, by a removed node's handover or by a leave (not counting rows left over).
+fn handed_until(db: &Connection) -> Result<i64> {
+    db.query_row(
+        "SELECT max(coalesce((SELECT slot FROM __murm_handover WHERE id=1),0), coalesce((SELECT slot FROM __murm_leave WHERE id=1),0))",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
 fn named<'a, 'b>(
     tables: &'a BTreeMap<String, Relation>,
     id: &'b str,

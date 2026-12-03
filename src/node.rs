@@ -1630,6 +1630,13 @@ impl Node {
         if let Err(e) = fenced {
             tracing::error!(%e, "cannot fence writes");
         }
+        // A leave cut short may have handed rows to members that are gone by now: none of it counts any more,
+        // everything is offered again (a member that has a row says so).
+        if !self.0.handoff_complete.initialized()
+            && let Err(e) = self.with_target(|t| t.clear_leave()).await
+        {
+            tracing::error!(%e, "cannot drop what a leave handed over");
+        }
         // Handed over before it was removed: by a leave of its owner (no fault, it goes as asked), or not.
         if self.0.handoff_complete.initialized() {
             if self.staying() {
@@ -3601,8 +3608,8 @@ impl Node {
             }
             slot = k;
             // Handed over up to here: what lies before may be let go and its tombstones expire, also if this
-            // leave fails and the node stays retired.
-            self.with_target(move |t| t.set_handover(k, 0, &[])).await?;
+            // leave fails and the node stays retired. Should it be removed instead, it offers everything again.
+            self.with_target(move |t| t.set_leave(k)).await?;
             tokio::task::yield_now().await;
         }
     }
@@ -5292,6 +5299,84 @@ async fn a_return_window_once_over_stays_over_when_the_clock_goes_back() {
         n.stop().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone() {
+    // a's leave hands r1 to b, the only member that can store it then, and fails at r2. b is removed without
+    // being drained, and then a: a must offer r1 again, or its only copy is gone with b.
+    let (_dir, leader, followers) = wan_cluster_configured(
+        &["c1", "c2", "a", "b"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [c1, c2, a, b] = &followers[..] else { panic!() };
+    for id in ["r1", "r2"] {
+        a.put_stray("mail", test_row(id), &["a"]).await.unwrap();
+    }
+    let refuse = |n: &Node, id: &str, on: bool| {
+        let sql = if on {
+            format!(
+                "CREATE TRIGGER stray.no_{id} BEFORE INSERT ON records WHEN NEW.id='mail'||char(0)||'{id}'
+                 BEGIN SELECT RAISE(ABORT,'disk I/O error'); END"
+            )
+        } else {
+            format!("DROP TRIGGER stray.no_{id}")
+        };
+        n.connection().unwrap().execute_batch(&sql).unwrap();
+    };
+    for n in [&leader, c1, c2] {
+        refuse(n, "r1", true);
+        refuse(n, "r2", true);
+    }
+    refuse(b, "r2", true);
+    // The leave asks the members a sees: all of them.
+    timeout(Duration::from_secs(20), async {
+        while a.live_members().len() != 5 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a does not see every member");
+    let left = timeout(Duration::from_secs(30), a.leave()).await;
+    assert!(
+        matches!(&left, Ok(Err(e)) if e.to_string().contains("no member keeps row")),
+        "{:?}",
+        left.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
+    );
+    assert_eq!(
+        live_copies(b, "r1"),
+        1,
+        "b took r1 in the leave: {:?}",
+        left.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string()))
+    );
+    // b is gone without handing anything over.
+    b.stop().await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        while leader.remove("b").await.is_err() {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("b not removed");
+    for n in [&leader, c1, c2] {
+        refuse(n, "r1", false);
+        refuse(n, "r2", false);
+    }
+    // Then a, which learns it from the log and hands over what it holds.
+    remove_quietly(&leader, a, c1, true).await;
+    let held = || [&leader, c1, c2].iter().map(|n| live_copies(n, "r1")).sum::<u32>();
+    let saved = timeout(Duration::from_secs(30), async {
+        while held() == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(saved.is_ok(), "r1, given only to a member that is gone, was not offered again");
+    for n in [a, c1, c2, &leader] {
+        n.stop().await.unwrap();
+    }
+}
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_salvaged_copy_does_not_bring_back_a_row_its_holders_deleted() {
