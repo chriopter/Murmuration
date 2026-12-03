@@ -150,7 +150,7 @@ const RETURN_MIN: i64 = 60;
 const RETURN_MAX: i64 = 12 * 60 * 60;
 // A removed node may come back with its data dir, or hand over what it holds, this long after its removal; and
 // every tombstone stays this long after a removal, which leaves what it handed over a day to reach its holders.
-const MAY_RETURN: i64 = 23 * 60 * 60;
+pub(crate) const MAY_RETURN: i64 = 23 * 60 * 60;
 const REMOVAL_HOLD: i64 = 48 * 60 * 60;
 
 

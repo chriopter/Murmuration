@@ -956,6 +956,45 @@ impl Node {
             leader_heard,
         }
     }
+    /// What should keep the mesh from being stopped for an update now, as the leader's member list tells it (after
+    /// a read barrier) and this node: empty when nothing does. A member that is retired (a leave or remove that
+    /// has not ended); a node removed less than 23 hours ago, which may still hand over its rows unless it is dead
+    /// or stopped after its handover; a node that joined less than 5 minutes ago, whose join may be repeated; and
+    /// this node, if it is removed and still hands over. Fails when the read barrier fails.
+    pub async fn upgrade_blockers(&self) -> Result<Vec<String>> {
+        self.read_barrier().await?;
+        let roster = self.0.links.store.roster();
+        let now = crate::auth::now();
+        let mut why = Vec::new();
+        for p in roster.peers.values().filter(|p| roster.is_retired(p.id)) {
+            why.push(format!(
+                "{} (id {}, generation {}) is retired but still a member: finish its leave, or remove it, first",
+                p.name,
+                p.id,
+                roster.generation(p.id)
+            ));
+        }
+        for (id, at) in roster.removals() {
+            let age = now as i64 - at;
+            if age < crate::stray::MAY_RETURN {
+                why.push(format!(
+                    "node {id} was removed {} h ago and may still hand over its rows for up to 23 h: wait until its handover_pending is None, or make sure it is dead or stopped",
+                    age.max(0) / 3600
+                ));
+            }
+        }
+        for id in roster.recent_admissions(now) {
+            why.push(format!(
+                "node {id} joined less than 5 minutes ago: its join may still be repeated"
+            ));
+        }
+        if let Some(n) = self.handover_pending().await {
+            why.push(format!(
+                "this node is removed and still hands over {n} rows"
+            ));
+        }
+        Ok(why)
+    }
     pub fn leader(&self) -> Option<u64> {
         self.0.raft.metrics().borrow_watched().current_leader
     }
@@ -7268,6 +7307,45 @@ async fn members_show_a_member_whose_leave_has_not_ended() {
     for n in followers.iter().chain([&leader]) {
         n.stop().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_check_names_what_keeps_the_mesh_from_an_update() {
+    // A mesh of one, that nobody joined: nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("alone");
+    let alone = Node::found(cfg).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while alone.leader() != Some(alone.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(alone.upgrade_blockers().await.unwrap(), Vec::<String>::new());
+    alone.stop().await.unwrap();
+    let (_dir, leader, followers) = wan_cluster().await;
+    let has = |why: &[String], what: &str| why.iter().any(|w| w.contains(what));
+    // Just joined.
+    let why = leader.upgrade_blockers().await.unwrap();
+    assert!(has(&why, "joined less than 5 minutes ago"), "{why:?}");
+    assert!(!has(&why, "retired") && !has(&why, "removed"), "{why:?}");
+    // A leave that has not ended.
+    let x = &followers[1];
+    leader.retire_member(x.id()).await.unwrap();
+    let why = followers[0].upgrade_blockers().await.unwrap();
+    assert!(has(&why, &format!("(id {}, generation 0) is retired", x.id())), "{why:?}");
+    // Removed: it may still hand over.
+    leader.remove_id(x.id(), 0).await.unwrap();
+    let why = leader.upgrade_blockers().await.unwrap();
+    assert!(!has(&why, "retired"), "{why:?}");
+    assert!(has(&why, &format!("node {} was removed 0 h ago", x.id())), "{why:?}");
+    for n in [&followers[0], &leader] {
+        n.stop().await.unwrap();
+    }
+    let _ = x.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

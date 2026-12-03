@@ -1526,6 +1526,14 @@ impl Roster {
                         .is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_SECS)
             })
     }
+    /// Members admitted less than `JOIN_RETRY_SECS` before `now`: their join may still be repeated.
+    pub fn recent_admissions(&self, now: u64) -> Vec<u64> {
+        self.aliases
+            .range("admitted at:".to_string().."admitted at;".to_string())
+            .filter(|(_, at)| now.saturating_sub(**at) < JOIN_RETRY_SECS)
+            .filter_map(|(k, _)| k["admitted at:".len()..].parse().ok())
+            .collect()
+    }
     /// Whether this is the join that admitted the member, tried again shortly after.
     pub fn same_admission(&self, id: u64, token: &[u8], now: u64) -> bool {
         let tag = u64::from_be_bytes(crate::auth::hash(token)[..8].try_into().unwrap());
