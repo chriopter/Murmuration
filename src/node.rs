@@ -6241,6 +6241,84 @@ async fn read_barrier_callers_cut_off_from_the_leader_fail_within_their_own_five
     }
 }
 
+// A joiner's member record and config, next to a mesh made by wan_cluster.
+#[cfg(test)]
+fn joiner_config(dir: &tempfile::TempDir, like: &Node) -> Config {
+    let mut cfg = like.0.cfg.clone();
+    cfg.node.id = "joiner".into();
+    cfg.node.data_dir = dir.path().join("joiner");
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_is_taken_through_an_inviter_that_no_longer_leads() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    // Another voter leads now; the member that issued the invite follows.
+    let next = &followers[0];
+    leader.0.raft.trigger().transfer_leader(next.id()).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while next.leader() != Some(next.id()) || leader.leader() != Some(next.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leadership did not move");
+    let joined = timeout(
+        Duration::from_secs(20),
+        Node::join(joiner_config(&dir, &leader), &token),
+    )
+    .await
+    .expect("no join was taken while its inviter does not lead")
+    .unwrap();
+    assert!(next.0.links.store.roster().peers.contains_key(&joined.id()));
+    // Still single-use: the invite admits no other node.
+    let mut other = joiner_config(&dir, &leader);
+    other.node.id = "other".into();
+    other.node.data_dir = dir.path().join("other");
+    let refused = timeout(Duration::from_secs(20), Node::join(other, &token))
+        .await
+        .expect("hangs")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+    for n in followers.iter().chain([&leader, &joined]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_with_an_invite_the_member_does_not_know_is_refused_for_good() {
+    use base64::Engine;
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    let (inviter, _): (crate::Peer, Vec<u8>) = serde_json::from_slice(&bytes).unwrap();
+    // A key the member never issued, as a spent or expired invite looks to it: refused in the TLS handshake.
+    let unknown = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&(inviter, crate::auth::invite_key().unwrap())).unwrap(),
+    );
+    let refused = timeout(
+        Duration::from_secs(20),
+        Node::join(joiner_config(&dir, &leader), &unknown),
+    )
+    .await
+    .expect("hangs")
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "no retry can change this: {refused}"
+    );
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_that_meets_no_majority_is_not_refused_for_good() {
     use base64::Engine;

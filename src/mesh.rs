@@ -390,7 +390,7 @@ impl Link {
         // Cloning a cached Link shares both channels; each connects only on first use.
         let mut client = match m {
             "ping" | "probe" | "append" | "vote" | "prevote" | "transfer" | "membership"
-            | "confirm_member" | "join" | "invite" | "remove" | "leaving" | "drain" | "retire" => {
+            | "confirm_member" | "join" | "admit" | "invite" | "remove" | "leaving" | "drain" | "retire" => {
                 Self::client(&self.control)?
             }
             _ => self.bulk_client()?,

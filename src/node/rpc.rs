@@ -410,22 +410,11 @@ impl Mesh for Node {
             let (peer, signature, fresh): (crate::Peer, Vec<u8>, bool) =
                 crate::codec::from_slice(&p.data)
                     .map_err(|_| Status::invalid_argument("invalid join"))?;
-            // A spent invite still serves the join it admitted, tried again after a lost answer, and no other.
-            let roster = self.0.links.store.roster();
-            let now = crate::auth::now();
-            if !(roster.valid_invite(&key, now) || roster.same_admission(peer.id, &key, now))
-                || peer.id != crate::auth::node_id(&peer.key)
-                || aws_lc_rs::signature::UnparsedPublicKey::new(
-                    &aws_lc_rs::signature::ED25519,
-                    &peer.key,
-                )
-                .verify(&serde_json::to_vec(&peer).map_err(failed)?, &signature)
-                .is_err()
-            {
+            if !self.join_is_signed(&peer, &signature, &key) {
                 return Err(Status::permission_denied("identity mismatch"));
             }
             let peers = self
-                .admit(peer, key, fresh)
+                .admit_at_leader(peer, signature, key, fresh)
                 .await
                 // Only a refusal is permission denied; every other failure (no majority, a leader change, a busy disk)
                 // keeps its kind.
@@ -531,6 +520,40 @@ impl Node {
         let roster = self.0.links.store.roster();
         roster.removed.contains(key) && !roster.peers.values().any(|p| p.key == *key)
     }
+    // The joining key signed its member record, and the invite it came with is valid here (or admitted it shortly
+    // before: a spent invite still serves the join it admitted, tried again after a lost answer, and no other).
+    fn join_is_signed(&self, peer: &crate::Peer, signature: &[u8], invite: &[u8]) -> bool {
+        let roster = self.0.links.store.roster();
+        let now = crate::auth::now();
+        (roster.valid_invite(invite, now) || roster.same_admission(peer.id, invite, now))
+            && peer.id == crate::auth::node_id(&peer.key)
+            && serde_json::to_vec(peer).is_ok_and(|record| {
+                aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, &peer.key)
+                    .verify(&record, signature)
+                    .is_ok()
+            })
+    }
+    // Only the leader admits. A member asked by a joiner (the one that issued its invite, which need not lead any
+    // more) sends the signed join on to the leader, which checks it again against its own member list.
+    async fn admit_at_leader(
+        &self,
+        peer: crate::Peer,
+        signature: Vec<u8>,
+        invite: Vec<u8>,
+        fresh: bool,
+    ) -> Result<(crate::synchronized::Roster, u64)> {
+        match self.leader() {
+            Some(leader) if leader == self.id() => self.admit(peer, invite, fresh).await,
+            Some(leader) => {
+                self.0
+                    .links
+                    .get(leader)?
+                    .call("admit", &(peer, signature, invite, fresh))
+                    .await
+            }
+            None => Err(super::retry_write("leader election in progress")),
+        }
+    }
     // Checked again after the work, before the answer leaves: what this node learned meanwhile (another member named a
     // later run of it) can make it an older copy, which answers nothing more. Work that may have written to the log
     // has an unknown outcome then; anything else may be asked again elsewhere.
@@ -539,7 +562,7 @@ impl Node {
             return Ok(());
         }
         Err(
-            if matches!(method, "write" | "invite" | "remove" | "retire" | "join") {
+            if matches!(method, "write" | "invite" | "remove" | "retire" | "join" | "admit") {
                 Status::deadline_exceeded(format!(
                     "{}; the outcome is unknown, it may be committed",
                     super::OLD_COPY
@@ -671,6 +694,17 @@ impl Node {
             "prevote" => reply!(raft.pre_vote(arg!()).await.map_err(err)?),
             "transfer" => reply!(raft.handle_transfer_leader(arg!()).await.map_err(err)?),
             "invite" => reply!(self.issue_invite().await?),
+            // A join a member received and sends on: checked again here, admitted only by the leader.
+            "admit" => {
+                let (peer, signature, invite, fresh): (crate::Peer, Vec<u8>, Vec<u8>, bool) = arg!();
+                if !self.join_is_signed(&peer, &signature, &invite) {
+                    return Err(crate::refused("identity mismatch"));
+                }
+                if self.leader() != Some(self.id()) {
+                    return Err(super::retry_write("forward to leader: not the leader"));
+                }
+                reply!(self.admit(peer, invite, fresh).await?)
+            }
             "first_copy" => reply!(self.first_copy(arg!()).await?),
             "handoff" => reply!(self.handoff_copy(arg!()).await?),
             "write" => {
