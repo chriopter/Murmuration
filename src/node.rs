@@ -150,6 +150,9 @@ struct Inner {
     removed: std::sync::atomic::AtomicBool,
     // A removed node's handover is under way and has not ended (nor been given up).
     handing_over: std::sync::atomic::AtomicBool,
+    // The members of now a removed node learned to hand over to, with the version of their list. Kept here only:
+    // never in the replicated member list, never served as one.
+    handover_peers: Mutex<Option<(u64, Vec<crate::Peer>)>>,
     // Leaves under way on this node; while one is, it does not count as a voter that stays.
     departing: std::sync::atomic::AtomicUsize,
     links: Links,
@@ -583,6 +586,7 @@ impl Node {
             read_done: Mutex::new((0, Ok(0))),
             removed: Default::default(),
             handing_over: Default::default(),
+            handover_peers: Default::default(),
             departing: Default::default(),
             links,
             raft,
@@ -1811,16 +1815,34 @@ impl Node {
     }
     // A removed node asks a member for the members of now (its own list stopped at its removal), so that it can
     // hand over to a member that joined meanwhile, and count the members of now when they say it is too late.
-    async fn refresh_removed_roster(&self) {
+    // The members a removed node offers its rows to: those of now if a member told it, else those of its own list
+    // (which stopped at its removal), without itself.
+    fn handover_members(&self) -> Vec<crate::Peer> {
         let roster = self.0.links.store.roster();
-        let members: Vec<u64> = roster.peers.keys().copied().filter(|id| *id != self.id()).collect();
-        // Every member at once: the newest list any of them has wins, not the first answer.
-        let replies = join_all(members.into_iter().map(|id| async move {
+        let mut peers = match &*self.0.handover_peers.lock().unwrap() {
+            Some((version, peers)) if *version > roster.version() => peers.clone(),
+            _ => roster.peers.values().cloned().collect(),
+        };
+        peers.retain(|p| p.id != self.id());
+        peers
+    }
+    // A removed node asks the members for the members of now, so that it can hand over to a member that joined
+    // meanwhile, and count the members of now when they say it is too late. Every member at once; the newest list
+    // wins. Kept apart from the member list (see `handover_peers`).
+    async fn refresh_removed_roster(&self) {
+        let ask: BTreeMap<u64, crate::Peer> = self
+            .handover_members()
+            .into_iter()
+            .chain(self.0.links.store.roster().peers.values().cloned())
+            .filter(|p| p.id != self.id())
+            .map(|p| (p.id, p))
+            .collect();
+        let replies = join_all(ask.into_values().map(|p| async move {
             timeout(Duration::from_secs(2), async {
                 self.0
                     .links
-                    .get(id)?
-                    .call::<_, (Roster, u64)>("removal_roster", &())
+                    .get_peer(&p)?
+                    .call::<_, (u64, Vec<crate::Peer>)>("removal_roster", &())
                     .await
             })
             .await
@@ -1828,18 +1850,12 @@ impl Node {
             .and_then(Result::ok)
         }))
         .await;
-        let Some((roster, index)) = replies
-            .into_iter()
-            .flatten()
-            .max_by_key(|(roster, index)| (roster.version(), *index))
-        else {
-            return;
-        };
-        let store = self.0.links.store.clone();
-        match tokio::task::spawn_blocking(move || store.seed_newer(roster, index)).await {
-            Ok(Ok(true)) => tracing::info!("took over the members of now"),
-            Ok(Err(e)) => tracing::warn!(%e, "members of now not saved"),
-            _ => {}
+        if let Some(newest) = replies.into_iter().flatten().max_by_key(|(version, _)| *version) {
+            let mut known = self.0.handover_peers.lock().unwrap();
+            if known.as_ref().is_none_or(|(version, _)| newest.0 > *version) {
+                tracing::info!(version = newest.0, "learned the members of now");
+                *known = Some(newest);
+            }
         }
     }
     /// Whether removed member `id` may still come back with its data dir or hand over what it holds.
@@ -1979,22 +1995,17 @@ impl Node {
         )
             -> Pin<Box<dyn Future<Output = Result<Vec<Salvaged>>> + Send + 'l>>,
     ) -> Result<Offer> {
-        let mut members = self.live_members();
-        let roster = self.0.links.store.roster();
-        let rest: Vec<u64> = roster
-            .peers
-            .keys()
-            .filter(|id| !members.contains(id))
-            .copied()
-            .collect();
-        members.extend(rest);
-        members.retain(|id| *id != self.id());
+        // Those in reach first.
+        let live = self.live_members();
+        let mut members = self.handover_members();
+        members.sort_by_key(|p| !live.contains(&p.id));
         let mut pending: Vec<usize> = (0..what.len()).collect();
         let mut refused = Vec::new();
         let mut last = not_connected("no member to hand over to");
         let (mut answered, mut too_late, asked) = (0, 0, members.len());
-        for id in members {
-            let link = match self.0.links.get(id) {
+        for peer in members {
+            let id = peer.id;
+            let link = match self.0.links.get_peer(&peer) {
                 Ok(link) => link,
                 Err(e) => {
                     last = e;
@@ -5499,7 +5510,8 @@ async fn a_removed_node_offers_again_what_a_failed_leave_gave_a_member_now_gone(
     // Then a, which learns it from the log and hands over what it holds.
     remove_quietly(&leader, a, c1, true).await;
     let held = || [&leader, c1, c2].iter().map(|n| live_copies(n, "r1")).sum::<u32>();
-    let saved = timeout(Duration::from_secs(30), async {
+    // Handing over retries back off up to a minute.
+    let saved = timeout(Duration::from_secs(90), async {
         while held() == 0 {
             sleep(Duration::from_millis(100)).await;
         }
@@ -5527,23 +5539,104 @@ async fn a_removed_node_learns_the_members_only_within_its_window_and_no_invites
     let _invite = leader.invite().await.unwrap();
     assert!(!leader.0.links.store.roster().invites.is_empty());
     let link = z.0.links.get(leader.id()).unwrap();
-    let (roster, _) = link
-        .call::<_, (Roster, u64)>("removal_roster", &())
+    // The members' records and the list's version: no invites, no log index, no member list.
+    let (version, peers) = link
+        .call::<_, (u64, Vec<crate::Peer>)>("removal_roster", &())
         .await
         .unwrap();
-    assert!(roster.peers.contains_key(&leader.id()));
-    assert!(roster.invites.is_empty(), "a removed node was given invite keys");
+    assert!(peers.iter().any(|p| p.id == leader.id()));
+    assert_eq!(version, leader.0.links.store.roster().version());
     // A day after the removal: nothing more.
     let mut aged = (*leader.0.links.store.roster()).clone();
     aged.age_removals(24 * 3600);
     leader.0.links.store.seed(aged, None).unwrap();
-    let late = link.call::<_, (Roster, u64)>("removal_roster", &()).await;
+    let late = link
+        .call::<_, (u64, Vec<crate::Peer>)>("removal_roster", &())
+        .await;
     assert!(
         late.as_ref().is_err_and(is_too_late),
         "{:?}",
         late.map(|_| ())
     );
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_removed_node_learns_does_not_reach_a_lagging_member() {
+    // a lags: it hears nothing from the leader, c1 or c2, and still lists z. z is removed, an invite is issued, and z
+    // asks for the members of now. a then hears of a newer member list only from z. Whatever z learned must not
+    // become a's member list: a would skip the invite in its log and refuse the admission that uses it.
+    let (dir, leader, followers) = wan_cluster_configured(
+        &["c1", "c2", "a", "z"],
+        "[tables.mail]\ntype='stray'\nparity.nodes=1",
+    )
+    .await;
+    let [c1, c2, a, z] = &followers[..] else { panic!() };
+    // z has applied log entries, as any member that ran a while has.
+    leader
+        .execute_synced("CREATE TABLE lag(x)", &[])
+        .await
+        .unwrap();
+    let applied = leader.0.links.store.membership_index().unwrap();
+    timeout(Duration::from_secs(10), async {
+        while [a, z]
+            .iter()
+            .any(|n| n.0.links.store.membership_index().unwrap() < applied)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a and z did not apply the write");
+    let cut = |on: u64| {
+        for n in [&leader, c1, c2] {
+            for (from, to) in [(n, a), (a, n)] {
+                from.0.links.get(to.id()).unwrap().lost[0].store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+    cut(1000);
+    remove_unheard(&leader, z, &leader).await;
+    let token = leader.invite().await.unwrap();
+    let issued = leader.0.links.store.roster().version();
+    z.refresh_removed_roster().await;
+    // z tells a of what it knows (its member list, with every request it sends).
+    let link = z.0.links.get(a.id()).unwrap();
+    for _ in 0..100 {
+        let _ = link.call::<_, ()>("ping", &()).await;
+        if a.0.links.store.roster().version() >= issued {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    // A member list as new as the invite must have the invite: replaying its log, a skips the entries the list
+    // already holds, and the invite with them.
+    let roster = a.0.links.store.roster();
+    assert!(
+        roster.version() < issued || !roster.invites.is_empty(),
+        "a took a member list from the removed node that lacks the invite (version {})",
+        roster.version()
+    );
+    let taken = roster.version() >= issued;
+    cut(0);
+    // d joins with the invite a never saw while it lagged.
+    let mut cfg = leader.0.cfg.clone();
+    cfg.node.id = "d".into();
+    cfg.node.data_dir = dir.path().join("d");
+    let d = Node::join(cfg, &token).await.unwrap();
+    let admitted = timeout(Duration::from_secs(20), async {
+        while !a.0.links.store.roster().peers.contains_key(&d.id()) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        admitted.is_ok(),
+        "a lagging member refused an admission the others applied (took z's list: {taken})"
+    );
+    for n in followers.iter().chain([&leader, &d]) {
         n.stop().await.unwrap();
     }
 }
@@ -5678,7 +5771,14 @@ async fn a_removed_node_counts_the_members_of_now() {
     assert!(!z.0.links.store.roster().peers.contains_key(&d.id()), "z knows d already");
     // Within its window z asks for the members of now, as each of its attempts does.
     z.refresh_removed_roster().await;
-    assert!(z.0.links.store.roster().peers.contains_key(&d.id()), "z did not learn of d");
+    assert!(
+        z.handover_members().iter().any(|p| p.id == d.id()),
+        "z did not learn of d"
+    );
+    assert!(
+        !z.0.links.store.roster().peers.contains_key(&d.id()),
+        "z took the members of now as its own member list"
+    );
     for n in [&leader, &d] {
         let mut roster = (*n.0.links.store.roster()).clone();
         roster.age_removals(24 * 3600);

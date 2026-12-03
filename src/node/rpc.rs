@@ -453,6 +453,10 @@ impl Node {
             }));
         }
         if matches!(p.method.as_str(), "membership" | "confirm_member") {
+            // A node that knows it was removed has no member list to tell anybody.
+            if self.0.removed.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Status::unavailable(super::REMOVED));
+            }
             let store = &self.0.links.store;
             let roster = store.roster();
             let id = crate::auth::node_id(&key);
@@ -499,16 +503,10 @@ impl Node {
         if p.method == "removal_roster" && self.removed_member(&key) {
             self.require_serving()?;
             self.require_may_return(crate::auth::node_id(&key)).await?;
-            let (mut roster, index) = self
-                .0
-                .links
-                .store
-                .admission_async()
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
-            roster.invites.clear();
+            // The members' addresses and keys and the list's version: nothing that could pass for a member list.
+            let roster = self.0.links.store.roster();
+            let state: (u64, Vec<crate::Peer>) = (roster.version(), roster.peers.values().cloned().collect());
             self.require_serving()?;
-            let state = (roster, index);
             return Ok(Response::new(Packet {
                 method: String::new(),
                 data: crate::codec::to_vec(&state).map_err(failed)?,

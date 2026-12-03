@@ -93,6 +93,12 @@ impl Links {
             .peers
             .get(&id)
             .ok_or_else(|| not_connected("unknown peer"))?;
+        self.get_peer(p)
+    }
+    /// A link to a peer that may not be in this node's member list (a removed node handing over to the members
+    /// of now).
+    pub fn get_peer(&self, p: &crate::Peer) -> Result<Link> {
+        let id = p.id;
         let mut cache = self.cache.lock().unwrap();
         if let Some(link) = cache.get(&id) {
             return Ok(link.clone());
