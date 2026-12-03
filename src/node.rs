@@ -4857,12 +4857,27 @@ async fn a_removed_node_s_rows_reach_the_member_that_can_store_them() {
         panic!()
     };
     let db = first.connection().unwrap();
+    // Compared as bytes: the id is the table, a NUL and the row's id.
     db.execute_batch(
         "CREATE TRIGGER stray.failing BEFORE INSERT ON records
-         WHEN substr(NEW.id,1,10)='mail'||char(0)||'busy-'
+         WHEN substr(CAST(NEW.id AS BLOB),1,10)=x'6D61696C00627573792D'
          BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
     )
     .unwrap();
+    // The fixture itself: the busy rows, and only they, fail there (a text comparison would stop at the NUL
+    // between table and id, and never match).
+    let insert = |id: &str| {
+        db.execute_batch("BEGIN").unwrap();
+        let done = db.execute(
+            "INSERT INTO stray.records(id, addr, value, blob) VALUES(?, '', '', 0)",
+            [format!("mail\0{id}")],
+        );
+        db.execute_batch("ROLLBACK").unwrap();
+        done
+    };
+    let busy = insert("busy-probe").expect_err("the busy trigger does not fire");
+    assert!(busy.to_string().contains("disk I/O error"), "{busy}");
+    insert("gone-probe").unwrap();
     for id in ids.iter().filter(|id| id.starts_with("gone")) {
         db.execute(
             "INSERT INTO stray.__murm_released VALUES(?)",
