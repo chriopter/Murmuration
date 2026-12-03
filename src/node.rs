@@ -461,6 +461,10 @@ impl Node {
             heartbeat_interval: 650,
             election_timeout_min: ELECTION_MIN_MS,
             election_timeout_max: ELECTION_MAX_MS,
+            // A voter asks first whether it could win (Pre-Vote) and raises its term only then: one that is cut off
+            // on its own does not count up terms, and on its return the leader stays, instead of stepping down for
+            // a term nobody can win in (with two voters, the one with the shorter log; seen in split tests).
+            enable_pre_vote: Some(true),
             ..Default::default()
         }
         .validate()
@@ -7446,6 +7450,47 @@ async fn the_upgrade_check_names_what_keeps_the_mesh_from_an_update() {
         n.stop().await.unwrap();
     }
     let _ = x.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_cut_off_alone_does_not_depose_the_leader_when_it_returns() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (_dir, leader, followers) = wan_cluster().await;
+    let lone = &followers[1];
+    let term = |n: &Node| n.0.raft.metrics().borrow_watched().current_term;
+    let before = term(&leader);
+    // Nothing reaches it and nothing leaves it.
+    let cut = |rate| {
+        for n in [&leader, &followers[0]] {
+            n.0.links.get(lone.id()).unwrap().lost[0].store(rate, Relaxed);
+            lone.0.links.get(n.id()).unwrap().lost[0].store(rate, Relaxed);
+        }
+    };
+    cut(1000);
+    // Several of its election timeouts.
+    sleep(Duration::from_millis(3 * ELECTION_MAX_MS)).await;
+    let raised = term(lone);
+    cut(0);
+    timeout(Duration::from_secs(15), async {
+        while lone.leader() != Some(leader.id()) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the returning voter does not follow the leader");
+    assert_eq!(raised, before, "the lone voter counted up terms");
+    assert_eq!(
+        (leader.leader(), term(&leader)),
+        (Some(leader.id()), before),
+        "the leader stepped down for the returning voter"
+    );
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
