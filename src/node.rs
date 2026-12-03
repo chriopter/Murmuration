@@ -3991,15 +3991,44 @@ impl Node {
         tracing::info!("member joined");
         self.0.links.store.admission_async().await
     }
+    /// Remove the member of this name. The name is resolved to the member's id here when this node knows it, and the
+    /// remove then acts on that id only: a retry within this call cannot hit a later node that took the name. A
+    /// caller that tries again after `TimedOut` should use `remove_id` with the id it meant.
     pub async fn remove(&self, name: &str) -> Result<()> {
+        let id = self
+            .0
+            .links
+            .store
+            .roster()
+            .peers
+            .values()
+            .find(|p| p.name == name)
+            .map(|p| p.id);
+        self.remove_target(RemoveTarget {
+            name: Some(name.to_owned()),
+            id,
+        })
+        .await
+    }
+    /// Remove the member with this id. Safe to repeat: once it is removed, a repeat finds no such member.
+    pub async fn remove_id(&self, id: u64) -> Result<()> {
+        self.remove_target(RemoveTarget {
+            name: None,
+            id: Some(id),
+        })
+        .await
+    }
+    async fn remove_target(&self, target: RemoveTarget) -> Result<()> {
         let leader = self
             .leader()
             .ok_or_else(|| retry_write("leader election in progress"))?;
+        let itself = target.id == Some(self.id())
+            || target.id.is_none() && target.name.as_deref() == Some(self.0.peer.name.as_str());
         if leader == self.id() {
-            self.remove_member(name).await?;
+            self.remove_member(&target).await?;
         } else {
-            let index = self.0.links.get(leader)?.call_once("remove", &name).await?;
-            if name != self.0.peer.name {
+            let index = self.0.links.get(leader)?.call_once("remove", &target).await?;
+            if !itself {
                 self.0
                     .links
                     .store
@@ -4031,16 +4060,22 @@ impl Node {
         Ok(response.log_id.index)
     }
 
-    async fn remove_member(&self, name: &str) -> Result<u64> {
+    async fn remove_member(&self, target: &RemoveTarget) -> Result<u64> {
         let known = self.0.links.store.roster();
-        if let Some(peer) = known.peers.values().find(|p| p.name == name) {
+        if let Some(peer) = known.peers.values().find(|p| target.names(p)) {
             // The leader itself, for example a voter elected after a remove of it was cut short: another voter
             // takes over and removes it.
             if peer.id == self.id() {
                 // Refused here rather than after leadership has moved for nothing.
                 self.require_majority_without(peer.id, true, true).await?;
                 let next = self.hand_over_leadership().await?;
-                return self.0.links.get(next)?.call("remove", &name).await;
+                // Sent on: once it may have left, a lost answer is an unknown outcome (TimedOut), never "not run";
+                // and it names this node's id, so that it can only ever remove this node.
+                let onward = RemoveTarget {
+                    name: target.name.clone(),
+                    id: Some(peer.id),
+                };
+                return self.0.links.get(next)?.call_once("remove", &onward).await;
             }
             self.require_majority_without(peer.id, true, true).await?;
         }
@@ -4054,9 +4089,9 @@ impl Node {
             .roster()
             .peers
             .values()
-            .find(|p| p.name == name)
+            .find(|p| target.names(p))
             .cloned()
-            .ok_or_else(|| not_found("unknown member"))?;
+            .ok_or_else(|| not_found(target.missing()))?;
         self.remove_registered(peer.id).await
     }
 
@@ -4269,6 +4304,25 @@ impl Node {
         self.0.links.evict(id);
         self.0.links.reset_channel(id);
         Ok(removed.log_id.index)
+    }
+}
+
+/// Whom a remove means: a member by name, by id, or both (then both must match).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RemoveTarget {
+    name: Option<String>,
+    id: Option<u64>,
+}
+impl RemoveTarget {
+    fn names(&self, p: &crate::Peer) -> bool {
+        self.id.is_none_or(|id| p.id == id) && self.name.as_ref().is_none_or(|name| p.name == *name)
+    }
+    fn missing(&self) -> String {
+        match (&self.name, self.id) {
+            (Some(name), Some(_)) => format!("no member {name} with that key: removed already, or the name is another node's now"),
+            (_, Some(id)) => format!("no member with id {id}: removed already"),
+            _ => "unknown member".into(),
+        }
     }
 }
 
@@ -6440,6 +6494,131 @@ fn joiner_config(dir: &tempfile::TempDir, like: &Node) -> Config {
     cfg.node.data_dir = dir.path().join("joiner");
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_leader_whose_removal_answer_is_lost_is_not_said_to_be_unsent() {
+    let (_dir, leader, followers) = wan_cluster_with(&["a", "b", "c", "d"]).await;
+    leader
+        .execute_synced("CREATE TABLE t(id)", &[])
+        .await
+        .unwrap();
+    // Whoever takes over removes the old leader, then the connection breaks before its answer leaves.
+    for f in &followers {
+        rpc::HOLD_REMOVE_ANSWERS.lock().unwrap().insert(f.id(), false);
+    }
+    let asking = followers.last().unwrap().clone();
+    let name = leader.0.peer.name.clone();
+    let removal = tokio::spawn(async move { asking.remove(&name).await });
+    timeout(Duration::from_secs(40), async {
+        while !rpc::HOLD_REMOVE_ANSWERS.lock().unwrap().values().any(|held| *held) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nobody took over the remove");
+    rpc::HOLD_REMOVE_ANSWERS.lock().unwrap().clear();
+    let error = timeout(Duration::from_secs(30), removal)
+        .await
+        .expect("remove hangs")
+        .unwrap()
+        .expect_err("answered without an answer");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a remove that ran is said to be safe to send again: {error}"
+    );
+    // It did run.
+    let old = leader.id();
+    timeout(Duration::from_secs(20), async {
+        while followers[0].0.links.store.roster().peers.contains_key(&old) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the old leader was not removed after all");
+    let _ = leader.stop().await;
+    for n in followers.iter() {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_reaches_a_new_leader_that_has_not_applied_its_invite_yet() {
+    let (dir, leader, followers) = wan_cluster().await;
+    let token = leader.invite().await.unwrap();
+    let next = &followers[0];
+    leader.0.raft.trigger().transfer_leader(next.id()).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while next.leader() != Some(next.id()) || leader.leader() != Some(next.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leadership did not move");
+    // As a leader just elected: it has the invite in its log, but has not applied it yet.
+    rpc::HIDE_INVITES.lock().unwrap().insert(next.id());
+    let joined = timeout(
+        Duration::from_secs(20),
+        Node::join(joiner_config(&dir, &leader), &token),
+    )
+    .await
+    .expect("join hangs");
+    rpc::HIDE_INVITES.lock().unwrap().remove(&next.id());
+    let joined = joined.unwrap_or_else(|e| panic!("a valid invite was refused: {e}"));
+    for n in followers.iter().chain([&leader, &joined]) {
+        n.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_idempotent_write_of_the_spec_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::from_toml(include_str!("../murmur.example.toml")).unwrap();
+    cfg.node.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.node.data_dir = dir.path().join("only");
+    let node = Node::found(cfg).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while node.leader() != Some(node.id()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for sql in [
+        "CREATE TABLE ops(id TEXT PRIMARY KEY)",
+        "CREATE TABLE acct(n INTEGER)",
+        "INSERT INTO acct VALUES(0)",
+    ] {
+        node.execute_synced(sql, &[]).await.unwrap();
+    }
+    let balance = || -> i64 {
+        node.connection()
+            .unwrap()
+            .query_row("SELECT n FROM synchronized.acct", [], |r| r.get(0))
+            .unwrap()
+    };
+    let run = |first: &str| {
+        node.transaction_synced(vec![
+            (first.to_owned(), Vec::new()),
+            ("UPDATE acct SET n = n + 1".to_owned(), Vec::new()),
+        ])
+    };
+    // SPEC: the id first, a plain INSERT; the second run fails on it and changes nothing.
+    run("INSERT INTO ops(id) VALUES('op-1')").await.unwrap();
+    let Err(again) = run("INSERT INTO ops(id) VALUES('op-1')").await else {
+        panic!("the same write ran twice");
+    };
+    assert!(again.to_string().contains("UNIQUE"), "{again}");
+    assert_eq!(balance(), 1);
+    // What the SPEC said before: with ON CONFLICT DO NOTHING the second run increments again.
+    for _ in 0..2 {
+        run("INSERT INTO ops(id) VALUES('op-2') ON CONFLICT DO NOTHING")
+            .await
+            .unwrap();
+    }
+    assert_eq!(balance(), 3);
+    node.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

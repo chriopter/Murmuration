@@ -70,6 +70,14 @@ pub(super) static HOLD_WRITE_ANSWERS: std::sync::Mutex<BTreeSet<u64>> =
 #[cfg(test)]
 pub(super) static HELD_WRITE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Leaders that answer a remove only once it is taken out of here, then break the connection; `true` once held.
+#[cfg(test)]
+pub(super) static HOLD_REMOVE_ANSWERS: std::sync::Mutex<BTreeMap<u64, bool>> =
+    std::sync::Mutex::new(BTreeMap::new());
+/// Members that do not see invites until they have applied what they committed (as a leader just elected).
+#[cfg(test)]
+pub(super) static HIDE_INVITES: std::sync::Mutex<BTreeSet<u64>> =
+    std::sync::Mutex::new(BTreeSet::new());
 /// Snapshots from these senders wait at the receiver until they are taken out again; `true` once one waits.
 #[cfg(test)]
 pub(super) static HOLD_SNAPSHOTS_FROM: std::sync::Mutex<BTreeMap<u64, bool>> =
@@ -560,7 +568,8 @@ impl Node {
                 self.0
                     .links
                     .get(leader)?
-                    .call("admit", &(peer, signature, invite, fresh))
+                    // Sent on: a lost answer is an unknown outcome, not a refusal of this node.
+                    .call_once("admit", &(peer, signature, invite, fresh))
                     .await
             }
             None => Err(super::retry_write("leader election in progress")),
@@ -797,8 +806,20 @@ impl Node {
                 )
             }
             "remove" => {
-                let name: String = arg!();
-                reply!(self.remove_member(&name).await?)
+                let target: super::RemoveTarget = arg!();
+                let removed = self.remove_member(&target).await?;
+                #[cfg(test)]
+                if let Some(held) = HOLD_REMOVE_ANSWERS.lock().unwrap().get_mut(&self.id()) {
+                    *held = true;
+                }
+                #[cfg(test)]
+                if HOLD_REMOVE_ANSWERS.lock().unwrap().contains_key(&self.id()) {
+                    while HOLD_REMOVE_ANSWERS.lock().unwrap().contains_key(&self.id()) {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("the test breaks the connection here");
+                }
+                reply!(removed)
             }
             "offer" => {
                 let keys: Vec<(String, Option<i64>)> = arg!();

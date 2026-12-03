@@ -137,6 +137,9 @@ pub(crate) struct Link {
     pub copy_delay_ms: Arc<AtomicU64>,
     #[cfg(test)]
     pub copy_pages: Arc<AtomicU64>,
+    // Read index requests sent on this link.
+    #[cfg(test)]
+    pub read_asks: Arc<AtomicU64>,
     // Per mille of requests (and of replies) that never arrive.
     #[cfg(test)]
     pub lost: Arc<[AtomicU64; 2]>,
@@ -393,10 +396,15 @@ impl Link {
         m: &str,
         v: &T,
     ) -> Result<R> {
-        let reply = self.send(m, v).await?;
+        let reply = self.exchange(m, v).await?;
+        // Sent: from here on nothing this side finds out makes the request unsent.
+        let unknown = |e: std::io::Error| {
+            crate::timed_out(format!("{e}; the request was sent: its outcome is unknown"))
+        };
+        self.require_current().map_err(unknown)?;
         let reply = reply.map_err(|status| self.once_failure(status))?;
         self.note_success();
-        crate::codec::from_slice(&reply.data)
+        crate::codec::from_slice(&reply.data).map_err(unknown)
     }
     /// What a failed `call_once` says. Only an error the peer's handler wrote itself (marked `answered`) keeps its
     /// kind. Response headers say nothing: tonic copies them onto an error of the body that follows (a stream reset
@@ -451,6 +459,20 @@ impl Link {
         m: &str,
         v: &T,
     ) -> Result<std::result::Result<Packet, tonic::Status>> {
+        let reply = self.exchange(m, v).await?;
+        self.require_current()?;
+        Ok(reply)
+    }
+    // An error of its own (Err) comes only before the request is sent.
+    async fn exchange<T: Serialize + Sync>(
+        &self,
+        m: &str,
+        v: &T,
+    ) -> Result<std::result::Result<Packet, tonic::Status>> {
+        #[cfg(test)]
+        if m == "read_index" {
+            self.read_asks.fetch_add(1, Ordering::Relaxed);
+        }
         #[cfg(test)]
         if matches!(m, "merge_batch" | "offer" | "send_missing") {
             if matches!(m, "merge_batch" | "offer") {
@@ -503,7 +525,6 @@ impl Link {
                 Err(status)
             }
         };
-        self.require_current()?;
         Ok(reply)
     }
 
