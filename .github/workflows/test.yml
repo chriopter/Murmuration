@@ -31,6 +31,4 @@ jobs:
             target
           key: cargo-${{ hashFiles('Cargo.lock') }}
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Left out here: forty members in one process. On the runner (4 vCPUs) every reader waits for the dead hint,
-      # alone or with the rest, at 5da2024 already; it passes on a workstation. Run it there before a release.
-      - run: cargo test --locked -- --skip forty_members_read_past_a_dead_hint_within_five_seconds
+      - run: cargo test --locked

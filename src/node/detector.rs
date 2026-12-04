@@ -903,12 +903,15 @@ mod tests {
             .iter()
             .filter(|x| x.id() != dead.id() && x.id() != holder.id())
             .collect();
-        // Still so after the election, until the regular timeout takes over.
+        // Still so after the election, until the regular timeout takes over. A read that waits for the dead hint
+        // waits for its lookup's deadline; one that reads past it costs only the search of the other members, which
+        // all readers at once (their first connections to most of them included) make take seconds on a slow
+        // machine. So the bound is half that deadline, not what a read past the hint takes here.
         for _ in 0..4 {
             let reads = join_all(readers.iter().map(|x| async {
                 let hint = [dead.id()];
                 let read = x.get_stray_from_ids("mail", "kept", &hint);
-                timeout(Duration::from_secs(1), read).await
+                timeout(crate::mesh::CALL_DEADLINE / 2, read).await
             }))
             .await;
             let slow = reads.iter().filter(|r| r.is_err()).count();
