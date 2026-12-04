@@ -514,6 +514,18 @@ Redraw: `python3 -I dev/loc-chart.py`
 
 </details>
 
+**Checks and updates:** CI (`.github/workflows/test.yml`) runs clippy with `-D warnings` and the tests on every push
+and pull request. Dependabot (`.github/dependabot.yml`) opens update PRs weekly: one for the minor and patch releases
+of the crates, one for the GitHub Actions, and one per major release. Merge them with **Squash and merge** (main
+requires signed commits and a linear history; GitHub signs the squash). Oy follows Murmur's main by its own workflow.
+
+| Pin | Where | Watched by |
+|---|---|---|
+| crates.io crates | `Cargo.toml`, `Cargo.lock` | Dependabot `cargo`; openraft held at `=0.10.1` (Cargo.toml says why), later releases offered |
+| GitHub Actions (major tags) | `.github/workflows/test.yml` | Dependabot `github-actions` |
+
+Not pinned: Rust (the runner's stable) and protoc (apt on the runner).
+
 **Later:**
 - 👑 **Preferred leader:** `preferred_leader = "fra-1"`; leadership returns to that node while it is live, so one fast server takes the synced writes
 

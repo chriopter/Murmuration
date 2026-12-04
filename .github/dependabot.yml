@@ -1,0 +1,21 @@
+# Weekly update PRs (README.md, Development): minor and patch releases in one PR per ecosystem, each major on its own.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      # Cargo.toml: 0.10.2 needs transport changes first; a later release is offered again.
+      - dependency-name: openraft
+        versions: ["0.10.2"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
