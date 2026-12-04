@@ -236,6 +236,9 @@ async fn mesh(dir: &Path, size: usize) -> (Vec<Node>, Vec<PathBuf>) {
                     name: cfg.node.id.clone(),
                     expires: u64::MAX,
                     via: vec![first.contact()],
+                    role: Default::default(),
+                    markers: Vec::new(),
+                    issued: 0,
                 })
                 .unwrap();
             Node::join(cfg, &authorization).await.unwrap()

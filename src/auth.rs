@@ -320,18 +320,28 @@ pub struct Contact {
     pub addr: String,
     pub key: Vec<u8>,
 }
-/// What an operator signs: this node key may join this mesh under this name until `expires`.
+/// What an operator signs: this node key may join this mesh under this name, in this role, until `expires`. For a
+/// member already, the same grant (signed later than the one that set its role and markers) replaces them
+/// (`Node::apply_grant`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub mesh: String,
     /// Key id of the node (SHA-256 of its public key).
     pub node: Vec<u8>,
     pub name: String,
-    /// Unix seconds; after this, the authorization admits no join (it changes nothing else).
+    /// Unix seconds; after this, the authorization admits no join and changes no role (it changes nothing else).
     pub expires: u64,
     /// Members the joiner may join through. Signed too: the joiner's config pins the operator key, so the joiner
-    /// trusts these members only because the operator named them.
+    /// trusts these members only because the operator named them. Empty in a grant that only changes a role.
     pub via: Vec<Contact>,
+    /// Whether the node may become a voter. Recorded in its member record; only a later grant changes it.
+    pub role: crate::Role,
+    /// Labels for the application (for example `backup`), recorded in the member record as signed; a later grant
+    /// replaces them with its own. Sorted, at most 16 of 1 to 32 characters `a-z`, `0-9`, `-`.
+    pub markers: Vec<String>,
+    /// Unix seconds, when the operator signed it. Of two grants for one member, the one issued later decides its
+    /// role: a grant issued no later than the one that set the role changes nothing, so an old one cannot be replayed.
+    pub issued: u64,
 }
 /// A join authorization: a grant, signed by an operator key. Its text form is what `murmur authorize` writes and
 /// `murmur join` reads.
@@ -622,6 +632,8 @@ fn a_member_accepts_only_member_keys_and_authorized_joiners_before_expiry() {
             name: "m".into(),
             addr: "127.0.0.1:1".parse().unwrap(),
             key: member.key(),
+            role: Default::default(),
+            markers: Vec::new(),
         },
     );
     store.seed(roster, None).unwrap();
@@ -631,6 +643,9 @@ fn a_member_accepts_only_member_keys_and_authorized_joiners_before_expiry() {
         name: "j".into(),
         expires,
         via: vec![],
+        role: Default::default(),
+        markers: Vec::new(),
+        issued: 0,
     };
     let authorized = joiner
         .with_authorization(&testing::operator().authorize(&grant(joiner.key(), 100)).unwrap())
@@ -675,6 +690,8 @@ fn keys_and_signatures_have_the_ml_dsa_87_sizes() {
         name: "n".into(),
         addr: "127.0.0.1:1".parse().unwrap(),
         key: id.key(),
+        role: Default::default(),
+        markers: Vec::new(),
     };
     let s = id.sign(&p).unwrap();
     assert_eq!(s.len(), SIGNATURE_LEN);
@@ -713,6 +730,9 @@ fn keys_and_signatures_have_the_ml_dsa_87_sizes() {
                 addr: "fra-1.example.net:7400".into(),
                 key: vec![0; 32],
             }],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap();
     let text = a.to_text().unwrap();
@@ -737,6 +757,9 @@ fn an_authorization_admits_only_its_key_name_and_mesh_before_expiry() {
             name: "n".into(),
             expires: 100,
             via: vec![],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap();
     let t = testing::trust();
@@ -756,6 +779,9 @@ fn an_authorization_admits_only_its_key_name_and_mesh_before_expiry() {
         name: "n".into(),
         expires: u64::MAX,
         via: vec![],
+        role: Default::default(),
+        markers: Vec::new(),
+        issued: 0,
     })
     .unwrap();
     assert!(forged.admits(&t, &key, "n", 99).is_err(), "a changed grant kept its signature");
@@ -773,6 +799,9 @@ fn an_authorization_admits_only_its_key_name_and_mesh_before_expiry() {
             name: "n".into(),
             expires: 100,
             via: vec![],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap();
     assert!(b.admits(&rotated, &key, "n", 99).is_ok());
@@ -847,6 +876,8 @@ async fn nodes_speak_only_tls_1_3_with_ml_kem_1024_and_ml_dsa_87_member_keys() {
             name: name.into(),
             addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
             key: id.key(),
+            role: Default::default(),
+            markers: Vec::new(),
         });
     }
     store.seed(roster, None).unwrap();
@@ -927,6 +958,9 @@ async fn what_a_handshake_costs() {
                         addr: "fra-1.example.net:7400".into(),
                         key: vec![0; 32],
                     }],
+                    role: Default::default(),
+                    markers: Vec::new(),
+                    issued: 0,
                 })
                 .unwrap(),
         )
@@ -939,6 +973,8 @@ async fn what_a_handshake_costs() {
             name: name.into(),
             addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
             key: id.key(),
+            role: Default::default(),
+            markers: Vec::new(),
         });
     }
     store.seed(roster, None).unwrap();

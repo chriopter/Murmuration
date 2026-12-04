@@ -348,6 +348,8 @@ mod tests {
             zone: "z".into(),
             addr: "127.0.0.1:1".parse().unwrap(),
             key: vec![],
+            role: Default::default(),
+            markers: Vec::new(),
         }
     }
     fn after(start: Instant, ms: u64) -> Instant {

@@ -36,6 +36,8 @@ use tokio::{
 };
 mod detector;
 mod dispatch;
+#[cfg(test)]
+mod roles;
 mod rpc;
 pub(crate) use detector::Suspicion;
 
@@ -111,6 +113,12 @@ pub struct Member {
     /// A leave or a remove of this member began and has not ended (it is handing over, or that failed): finish it
     /// (`leave` again, or `remove_id`) before any other change of the members.
     pub retired: bool,
+    /// Whether it may become a voter, as the operator authorized it.
+    pub role: crate::Role,
+    /// The labels the operator signed for it (for example `backup`); Murmur keeps them, the application reads them.
+    pub markers: Vec<String>,
+    /// A voter, as this node knows the voters (after `read_barrier`, at least as recent as the leader's then).
+    pub voter: bool,
 }
 #[derive(Clone)]
 pub struct Node(Arc<Inner>);
@@ -325,12 +333,14 @@ impl Node {
                 .next()
                 .ok_or_else(|| err("cannot resolve advertised node address"))?;
         }
-        let peer = crate::Peer {
+        let mut peer = crate::Peer {
             id: crate::auth::node_id(&key),
             name: cfg.node.id.clone(),
             zone: cfg.node.zone.clone(),
             addr,
             key,
+            role: Default::default(),
+            markers: Vec::new(),
         };
         let mut contacted = BTreeSet::new();
         // Removed while it held rows no member has: it starts only to hand them over.
@@ -370,6 +380,9 @@ impl Node {
                 if grant.via.is_empty() {
                     return Err(refused("the join authorization names no member to join through"));
                 }
+                // Its record asks for the role and markers the operator signed, and the leader admits no other.
+                peer.role = grant.role;
+                peer.markers = grant.markers.clone();
                 // Its certificate carries the authorization: members accept the handshake of an authorized key.
                 let joining = identity.with_authorization(authorization)?;
                 let request: JoinRequest = (
@@ -403,6 +416,8 @@ impl Node {
                             name: contact.addr.clone(),
                             addr,
                             key: contact.key.clone(),
+                            role: Default::default(),
+                            markers: Vec::new(),
                         };
                         Link::new(&member, &joining)?
                             .call_as_guest::<_, (Roster, u64)>("join", &request)
@@ -1091,6 +1106,15 @@ impl Node {
     pub fn members(&self) -> Vec<Member> {
         let roster = self.0.links.store.roster();
         let ttl = Self::live_ttl(roster.peers.len());
+        let voters: BTreeSet<u64> = self
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
         let seen = self.0.links.seen.lock().unwrap();
         roster
             .peers
@@ -1099,6 +1123,9 @@ impl Node {
                 id: p.id,
                 generation: roster.generation(p.id),
                 retired: roster.is_retired(p.id),
+                role: p.role,
+                markers: p.markers.clone(),
+                voter: voters.contains(&p.id),
                 name: p.name.clone(),
                 zone: p.zone.clone(),
                 live: p.id == self.id()
@@ -4132,33 +4159,272 @@ impl Node {
                 .membership_config
                 .clone();
         }
-        let live = self.live_members();
-        let mut voters: BTreeSet<_> = m
-            .membership()
-            .voter_ids()
-            .filter(|id| peers.iter().any(|p| p.id == *id))
-            .collect();
-        for p in peers {
-            if voters.len() >= self.0.cfg.cluster.voters {
-                break;
-            }
-            if live.contains(&p.id) {
-                voters.insert(p.id);
-            }
-        }
+        let (voters, retain) = choose_voters(
+            &m.membership().voter_ids().collect(),
+            &peers,
+            &self.live_members(),
+            self.0.cfg.cluster.voters,
+        );
         if !voters.is_empty() && voters != m.membership().voter_ids().collect() {
             self.0
                 .raft
-                .change_membership(voters, false)
+                .change_membership(voters, retain)
+                .await
+                .map_err(err)?;
+        }
+        // A leader that is no voter (it made itself a learner as the only voter, and was cut short before it handed
+        // over) leads on until it hands over: to a live voter of the committed set, chosen by the clock, so that one
+        // that does not take it is not asked for ever.
+        let next = {
+            let live = self.live_members();
+            let metrics = self.0.raft.metrics();
+            let m = metrics.borrow_watched();
+            let committed = m.committed_membership_config.membership();
+            let voters: Vec<u64> = committed
+                .voter_ids()
+                .filter(|id| live.contains(id))
+                .collect();
+            (committed.get_joint_config().len() == 1
+                && !committed.voter_ids().any(|id| id == self.id())
+                && !voters.is_empty())
+            .then(|| voters[crate::auth::now() as usize % voters.len()])
+        };
+        if let Some(next) = next {
+            self.0
+                .raft
+                .trigger()
+                .transfer_leader(next)
                 .await
                 .map_err(err)?;
         }
         Ok(())
     }
+    /// Set a member's role and markers with an operator authorization for its key and name (`Grant::role`,
+    /// `Grant::markers`), issued after the one that set them before (`murmur authorize ... --role`, no `--via`
+    /// needed; `murmur grant <file>`). Sent on to the leader, which checks it with the operator keys it pins and writes
+    /// it to the log. A voter made a learner leaves the voters at once, if the voters now and after the change keep a
+    /// majority that answers; a member made a voter or `auto` takes the next free seat. Repeating the same
+    /// authorization is answered as done.
+    pub async fn apply_grant(&self, authorization: &crate::auth::Authorization) -> Result<()> {
+        let leader = self
+            .leader()
+            .ok_or_else(|| retry_write("leader election in progress"))?;
+        if leader == self.id() {
+            self.change_grant(authorization).await?;
+        } else {
+            let index: u64 = self
+                .0
+                .links
+                .get(leader)?
+                .call_once("grant", authorization)
+                .await?;
+            self.0
+                .links
+                .store
+                .wait_applied(index, FOLLOWER_APPLY_WAIT, &mut self.0.stop.subscribe())
+                .await
+                .map_err(|e| confirmed_unapplied(index, e))?;
+        }
+        Ok(())
+    }
+    // At the leader: returns the index through which the change is in the log.
+    pub(super) async fn change_grant(
+        &self,
+        authorization: &crate::auth::Authorization,
+    ) -> Result<u64> {
+        if self.leader() != Some(self.id()) {
+            return Err(retry_write("forward to leader: not the leader"));
+        }
+        let grant = authorization.verify(&crate::auth::Trust::of(&self.0.cfg)?)?;
+        let voter = |id| {
+            self.0
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == id)
+        };
+        let member = |roster: &Roster| -> Result<crate::Peer> {
+            let peer = roster
+                .peers
+                .values()
+                .find(|p| p.key == grant.node)
+                .cloned()
+                .ok_or_else(|| not_found("no member has the node key of this authorization"))?;
+            if peer.name != grant.name {
+                return Err(refused(format!(
+                    "the authorization is for name {:?}, the member with that key is {:?}",
+                    grant.name, peer.name
+                )));
+            }
+            Ok(peer)
+        };
+        let roster = self.0.links.store.roster();
+        let peer = member(&roster)?;
+        // The same authorization again (its answer was lost): done already.
+        if peer.role == grant.role
+            && peer.markers == grant.markers
+            && roster.role_issued(peer.id) == grant.issued
+        {
+            return Ok(roster.version());
+        }
+        if grant.issued <= roster.role_issued(peer.id) {
+            return Err(refused(
+                "the member's role and markers were set by an authorization issued later than (or at the same second as) this one; sign a new one",
+            ));
+        }
+        if grant.expires <= crate::auth::now() {
+            return Err(refused("the authorization has expired"));
+        }
+        crate::config::check_markers(&grant.markers)?;
+        if grant.role == crate::Role::Learner && voter(peer.id) {
+            self.require_demotion(&roster, peer.id).await?;
+            if peer.id == self.id() {
+                // As for a remove of the leader: refused here rather than after leadership has moved for nothing,
+                // then another voter takes over and makes the change. The only voter makes it itself, and steps
+                // down once the voters after it have taken it.
+                match self.hand_over_leadership().await {
+                    Ok(next) => {
+                        return self
+                            .0
+                            .links
+                            .get(next)?
+                            .call_once("grant", authorization)
+                            .await;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let written = {
+            let _guard = self
+                .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
+                .await?;
+            // Asked again under the lock: a removal or another change may have come between.
+            let roster = self.0.links.store.roster();
+            let peer = member(&roster)?;
+            if grant.issued <= roster.role_issued(peer.id) {
+                return Err(refused(
+                    "the member's role or markers changed meanwhile; sign a new authorization",
+                ));
+            }
+            self.client_write_classified(Command::Grant {
+                id: peer.id,
+                key: peer.key,
+                role: grant.role,
+                markers: grant.markers.clone(),
+                issued: grant.issued,
+            })
+            .await?
+        };
+        if !written.response {
+            return Err(refused(
+                "the member's role or markers changed meanwhile, or it was removed",
+            ));
+        }
+        tracing::info!(member = %grant.name, role = %grant.role, markers = ?grant.markers, "grant applied");
+        // A demoted voter leaves the voters now, and a free seat is taken: the leader's own round would do it too,
+        // within seconds.
+        self.bounded_by_majority(self.update_membership()).await?;
+        self.0.membership_work.notify_one();
+        // The only voter made itself a learner: Raft lets it lead on, the new voter hearing its heartbeats and
+        // never standing, and the leader would sit where no voter is. It hands over now.
+        if !voter(self.id()) && self.leader() == Some(self.id()) {
+            self.hand_over_leadership().await?;
+        }
+        Ok(written.log_id.index)
+    }
+    // A voter made a learner leaves the voters, and a live member may take its seat in the same change. The voters
+    // of now and those after it must each have a majority that answers (and stays), or the change could neither be
+    // completed nor taken back.
+    async fn require_demotion(&self, roster: &Roster, id: u64) -> Result<()> {
+        let configs = self
+            .0
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .clone();
+        if configs.len() > 1 {
+            return Err(err(
+                "refused: a change of the voters is under way; try again once it has ended",
+            ));
+        }
+        let now: BTreeSet<u64> = configs.iter().flatten().copied().collect();
+        let mut peers: Vec<crate::Peer> = roster.peers.values().cloned().collect();
+        for p in peers.iter_mut().filter(|p| p.id == id) {
+            p.role = crate::Role::Learner;
+        }
+        let (next, _) = choose_voters(
+            &now,
+            &peers,
+            &self.live_members(),
+            self.0.cfg.cluster.voters,
+        );
+        let name = |id: &u64| {
+            roster
+                .peers
+                .get(id)
+                .map_or(id.to_string(), |p| p.name.clone())
+        };
+        if next.is_empty() {
+            return Err(err(format!(
+                "refused: {} is the only voter and no live member may take its seat; first make another member \
+                 voter or auto (with a seat free: cluster.voters), or remove it",
+                name(&id)
+            )));
+        }
+        let all: Vec<u64> = now.union(&next).copied().collect();
+        let answers = join_all(all.iter().map(|&voter| async move {
+            let up = if voter == self.id() {
+                self.staying()
+            } else {
+                timeout(Duration::from_secs(1), async {
+                    self.0
+                        .links
+                        .get(voter)?
+                        .call::<_, bool>("staying", &())
+                        .await
+                })
+                .await
+                .is_ok_and(|r| r.is_ok_and(|staying| staying))
+            };
+            (voter, up)
+        }))
+        .await;
+        for (set, when) in [(&now, "now"), (&next, "after the change")] {
+            let up = set
+                .iter()
+                .filter(|v| answers.contains(&(**v, true)))
+                .count();
+            if up <= set.len() / 2 {
+                let down: Vec<_> = set
+                    .iter()
+                    .filter(|v| !answers.contains(&(**v, true)))
+                    .map(name)
+                    .collect();
+                return Err(err(format!(
+                    "refused: only {up} of the {} voters {when} answer, a majority is {}; first bring back {}",
+                    set.len(),
+                    set.len() / 2 + 1,
+                    down.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
     // A join as a member received it: the record names the key its certificate showed and is signed by that key,
-    // and an operator key this node pins authorized exactly that key, under that name, for this mesh. Returns the
-    // authorization's token and its expiry, which only a new admission must be within.
-    pub(super) fn check_join(&self, request: &JoinRequest) -> Result<(Vec<u8>, u64)> {
+    // and an operator key this node pins authorized exactly that key, under that name and in that role, for this
+    // mesh. Returns the authorization's token and its grant, whose expiry only a new admission must be within.
+    pub(super) fn check_join(
+        &self,
+        request: &JoinRequest,
+    ) -> Result<(Vec<u8>, crate::auth::Grant)> {
         let (peer, public, signature, authorization) = request;
         if peer.id != crate::auth::node_id(&peer.key)
             || crate::auth::key_id(public) != peer.key
@@ -4168,14 +4434,28 @@ impl Node {
         }
         let grant =
             authorization.grant_for(&crate::auth::Trust::of(&self.0.cfg)?, &peer.key, &peer.name)?;
-        Ok((authorization.token()?, grant.expires))
+        if grant.role != peer.role {
+            return Err(refused(format!(
+                "the join authorization is for role {}, not {}",
+                grant.role, peer.role
+            )));
+        }
+        if grant.markers != peer.markers {
+            return Err(refused(format!(
+                "the join authorization is for markers {:?}, not {:?}",
+                grant.markers, peer.markers
+            )));
+        }
+        crate::config::check_markers(&grant.markers)?;
+        Ok((authorization.token()?, grant))
     }
     async fn admit(
         &self,
         peer: crate::Peer,
         token: Vec<u8>,
-        expires: u64,
+        grant: crate::auth::Grant,
     ) -> Result<(crate::synchronized::Roster, u64)> {
+        let (expires, issued) = (grant.expires, grant.issued);
         // The lock may be held by a membership change that waits for voters that are gone.
         let _guard = self
             .bounded_by_majority(async { Ok(self.0.membership_lock.lock().await) })
@@ -4254,6 +4534,7 @@ impl Node {
                 signer_key: self.0.links.identity.public_key().to_vec(),
                 token,
                 admitted: now,
+                issued,
             })
             .await?
         {
@@ -4585,6 +4866,39 @@ impl Node {
     }
 }
 
+/// The voters: those of now that are still members and may vote (a learner-only member leaves them), then free seats
+/// up to `seats` for live members, `voter` before `auto`, in id order; a learner-only member never gets one. A voter
+/// that is down keeps its seat. Also whether members leaving the voters stay as learners (`retain`): yes when they
+/// are all still members (demoted), no when one was removed.
+fn choose_voters(
+    current: &BTreeSet<u64>,
+    peers: &[crate::Peer],
+    live: &[u64],
+    seats: usize,
+) -> (BTreeSet<u64>, bool) {
+    let role = |id: &u64| peers.iter().find(|p| p.id == *id).map(|p| p.role);
+    let mut voters: BTreeSet<u64> = current
+        .iter()
+        .copied()
+        .filter(|id| role(id).is_some_and(|r| r != crate::Role::Learner))
+        .collect();
+    for wanted in [crate::Role::Voter, crate::Role::Auto] {
+        for p in peers.iter().filter(|p| p.role == wanted) {
+            if voters.len() >= seats {
+                break;
+            }
+            if live.contains(&p.id) {
+                voters.insert(p.id);
+            }
+        }
+    }
+    let retain = current
+        .iter()
+        .filter(|id| !voters.contains(id))
+        .all(|id| role(id).is_some());
+    (voters, retain)
+}
+
 /// Whom a remove means: a member by name, by id, or both (then both must match).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RemoveTarget {
@@ -4904,6 +5218,9 @@ fn grant(key: &[u8], name: &str, via: &Node, expires: u64) -> crate::auth::Autho
                 addr: via.0.peer.addr.to_string(),
                 key: via.0.peer.key.clone(),
             }],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap()
 }
@@ -4914,6 +5231,20 @@ fn authorize(cfg: &Config, via: &Node) -> crate::auth::Authorization {
         .unwrap()
         .key();
     grant(&key, &cfg.node.id, via, crate::auth::now() + 3600)
+}
+// A grant for an admission made directly at the leader in a test: role auto, valid until `expires`.
+#[cfg(test)]
+fn test_grant(expires: u64) -> crate::auth::Grant {
+    crate::auth::Grant {
+        mesh: String::new(),
+        node: Vec::new(),
+        name: String::new(),
+        expires,
+        via: Vec::new(),
+        role: Default::default(),
+        markers: Vec::new(),
+        issued: 0,
+    }
 }
 // A join request of a new node `name` (its key in `dir`) through member `via`, and a link to `via` that shows the
 // authorization in its handshake, as `Node::join` sends it.
@@ -4927,6 +5258,8 @@ fn raw_join(dir: &std::path::Path, name: &str, via: &Node) -> (crate::Peer, Join
         zone: String::new(),
         addr: "127.0.0.1:1".parse().unwrap(),
         key: key.clone(),
+        role: Default::default(),
+        markers: Vec::new(),
     };
     let authorization = grant(&key, name, via, crate::auth::now() + 3600);
     let request = (
@@ -6453,9 +6786,12 @@ async fn an_admission_behind_a_stuck_membership_change_fails_in_time() {
     // As a membership change that waits for the voters that are gone.
     let held = leader.0.membership_lock.lock().await;
     let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
-    let answer = timeout(limit, leader.admit(peer, token, crate::auth::now() + 3600))
-        .await
-        .expect("admission hangs");
+    let answer = timeout(
+        limit,
+        leader.admit(peer, token, test_grant(crate::auth::now() + 3600)),
+    )
+    .await
+    .expect("admission hangs");
     let Err(error) = answer else {
         panic!("admitted without a majority")
     };
@@ -6700,6 +7036,8 @@ fn join_request(name: &str) -> (crate::Peer, Vec<u8>) {
         name: name.into(),
         addr: "127.0.0.1:9".parse().unwrap(),
         key,
+        role: Default::default(),
+        markers: Vec::new(),
     };
     (peer, b"token".to_vec())
 }
@@ -6731,9 +7069,12 @@ async fn an_admission_that_replaces_a_member_fails_in_time_without_a_majority() 
         }
     });
     let limit = Duration::from_millis(2 * ELECTION_MAX_MS + 1500);
-    let answer = timeout(limit, leader.admit(peer, token, crate::auth::now() + 3600))
-        .await
-        .expect("admission hangs");
+    let answer = timeout(
+        limit,
+        leader.admit(peer, token, test_grant(crate::auth::now() + 3600)),
+    )
+    .await
+    .expect("admission hangs");
     let Err(error) = answer else {
         panic!("admitted without a majority")
     };
@@ -6823,6 +7164,8 @@ async fn a_join_whose_answer_was_lost_is_answered_again_with_its_authorization()
         zone: String::new(),
         addr: "127.0.0.1:2".parse().unwrap(),
         key: identity.key(),
+        role: Default::default(),
+        markers: Vec::new(),
     };
     let expiring = grant(&late.key, "late", &leader, crate::auth::now() + 3);
     let request = (
@@ -7408,7 +7751,11 @@ async fn a_removed_key_never_joins_again_even_with_a_fresh_authorization() {
     peer.key = followers[i].0.peer.key.clone();
     peer.id = z;
     let refused = leader
-        .admit(peer, b"fresh".to_vec(), crate::auth::now() + 3600)
+        .admit(
+            peer,
+            b"fresh".to_vec(),
+            test_grant(crate::auth::now() + 3600),
+        )
         .await
         .map(|_| ())
         .expect_err("the leader admitted a removed key");
@@ -7793,6 +8140,9 @@ async fn a_wiped_voter_retrying_its_join_at_a_new_leader_is_refused() {
             name: cfg.node.id.clone(),
             expires: crate::auth::now() + 3600,
             via: vec![leader.contact(), a.contact()],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap();
     let joiner = Node::join(cfg.clone(), &authorization).await.unwrap();
@@ -7871,6 +8221,9 @@ async fn a_join_refused_by_one_member_it_names_tries_the_next() {
                 name: cfg.node.id.clone(),
                 expires: crate::auth::now() + 3600,
                 via,
+                role: Default::default(),
+                markers: Vec::new(),
+                issued: 0,
             })
             .unwrap()
     };
@@ -8013,6 +8366,9 @@ async fn an_operator_key_is_replaced_by_the_pins_in_the_config() {
             name: c.node.id.clone(),
             expires: crate::auth::now() + 3600,
             via: vec![via.contact()],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap()
     };
@@ -8087,6 +8443,8 @@ fn what_a_join_and_an_admission_weigh() {
         name: format!("hub-{i:03}"),
         addr: format!("10.0.{}.{}:7400", i / 250, i % 250).parse().unwrap(),
         key,
+        role: Default::default(),
+        markers: Vec::new(),
     };
     let me = peer(1, joiner.key());
     let authorization = crate::auth::testing::operator()
@@ -8099,6 +8457,9 @@ fn what_a_join_and_an_admission_weigh() {
                 addr: "fra-1.example.net:7400".into(),
                 key: leader.key(),
             }],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap();
     let request: JoinRequest = (
@@ -8115,6 +8476,7 @@ fn what_a_join_and_an_admission_weigh() {
         signer_key: leader.public_key().to_vec(),
         peer: me.clone(),
         signer: 1,
+        issued: 0,
     })
     .unwrap()
     .len();
@@ -8650,7 +9012,7 @@ async fn proposed_on_a_cut_off_leader(
     let (peer, token) = join_request("late");
     let second = tokio::spawn(async move {
         admitter
-            .admit(peer, token, crate::auth::now() + 3600)
+            .admit(peer, token, test_grant(crate::auth::now() + 3600))
             .await
             .map(|_| ())
     });

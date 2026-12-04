@@ -44,6 +44,18 @@ pub enum Command {
         signer: u64,
         signer_key: Vec<u8>,
         signature: Vec<u8>,
+        /// When the operator signed the authorization (`Grant::issued`): a role change must be signed later.
+        issued: u64,
+    },
+    /// A member's role and markers (`peer.role`, `peer.markers`), set by an operator authorization for its key and
+    /// name that was issued after the one that set them before. Checked by the leader like an admission; applied from
+    /// the log alone.
+    Grant {
+        id: u64,
+        key: Vec<u8>,
+        role: crate::Role,
+        markers: Vec<String>,
+        issued: u64,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +70,7 @@ impl std::fmt::Display for Command {
             Self::Admitted { .. } => "admit",
             Self::Remove(_) | Self::Removal { .. } => "remove",
             Self::Retire { .. } => "retire",
+            Self::Grant { .. } => "grant",
         })
     }
 }
@@ -1234,7 +1247,8 @@ impl RaftStateMachine<C> for Store {
                             cmd @ (Command::Admitted { .. }
                             | Command::Remove(_)
                             | Command::Removal { .. }
-                            | Command::Retire { .. }),
+                            | Command::Retire { .. }
+                            | Command::Grant { .. }),
                         ) => {
                             if meta::<u64>(&tx, "roster_through")?.is_some_and(|i| id.index <= i) {
                                 true
@@ -1245,6 +1259,7 @@ impl RaftStateMachine<C> for Store {
                                     Command::Remove(id) => {
                                         r.peers.remove(&id).is_some_and(|peer| {
                                             r.removed.insert(peer.key);
+                                            r.forget_role(id);
                                             true
                                         })
                                     }
@@ -1252,9 +1267,17 @@ impl RaftStateMachine<C> for Store {
                                         r.peers.remove(&id).is_some_and(|peer| {
                                             r.removed.insert(peer.key);
                                             r.removed_at(id, at);
+                                            r.forget_role(id);
                                             true
                                         })
                                     }
+                                    Command::Grant {
+                                        id,
+                                        key,
+                                        role,
+                                        markers,
+                                        issued,
+                                    } => r.set_grant(id, &key, role, markers, issued),
                                     Command::Admitted {
                                         token,
                                         admitted,
@@ -1262,6 +1285,7 @@ impl RaftStateMachine<C> for Store {
                                         signer,
                                         signer_key,
                                         signature,
+                                        issued,
                                     } => {
                                         let valid = r.peers.get(&signer).is_some_and(|p| {
                                             p.key == crate::auth::key_id(&signer_key)
@@ -1282,6 +1306,7 @@ impl RaftStateMachine<C> for Store {
                                             // By the time in the entry: the same on every member.
                                             r.forget_admissions_before(admitted);
                                             r.admitted(peer.id, &token, admitted);
+                                            r.role_issued_at(peer.id, issued);
                                             r.register(peer);
                                             true
                                         } else {
@@ -1457,6 +1482,8 @@ const VERSION: &str = "version:";
 pub(crate) const JOIN_RETRY_SECS: u64 = 300;
 // Also there: "removed at:<id>" -> the leader's time of that removal.
 const REMOVED_AT: &str = "removed at:";
+// And "role at:<id>" -> when the operator signed the authorization that set the member's role and markers.
+const ROLE_AT: &str = "role at:";
 impl Roster {
     /// The log index of the last change of the members: the same list has the same version everywhere.
     pub fn version(&self) -> u64 {
@@ -1497,6 +1524,40 @@ impl Roster {
                 .aliases
                 .get(&format!("admitted at:{id}"))
                 .is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_SECS)
+    }
+    /// When the operator signed the authorization that set the member's role and markers (0 if none is kept).
+    pub fn role_issued(&self, id: u64) -> u64 {
+        self.aliases
+            .get(&format!("{ROLE_AT}{id}"))
+            .copied()
+            .unwrap_or(0)
+    }
+    fn role_issued_at(&mut self, id: u64, issued: u64) {
+        self.aliases.insert(format!("{ROLE_AT}{id}"), issued);
+    }
+    fn forget_role(&mut self, id: u64) {
+        self.aliases.remove(&format!("{ROLE_AT}{id}"));
+    }
+    /// A member's role and markers from an authorization issued after the one that set them; anything else changes
+    /// nothing.
+    pub fn set_grant(
+        &mut self,
+        id: u64,
+        key: &[u8],
+        role: crate::Role,
+        markers: Vec<String>,
+        issued: u64,
+    ) -> bool {
+        let later = issued > self.role_issued(id);
+        match self.peers.get_mut(&id) {
+            Some(peer) if peer.key == key && later => {
+                peer.role = role;
+                peer.markers = markers;
+                self.role_issued_at(id, issued);
+                true
+            }
+            _ => false,
+        }
     }
     /// When each recently removed member was removed, by the clock of the leader that removed it: the same for
     /// every member, also for one that was away or joined later.
@@ -1919,6 +1980,8 @@ async fn ahead_of_its_log() -> (tempfile::TempDir, Store, Vec<EntryOf<C>>, Store
             zone: String::new(),
             addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
             key,
+            role: Default::default(),
+            markers: Vec::new(),
         };
         (id, peer)
     };
@@ -1948,6 +2011,7 @@ async fn ahead_of_its_log() -> (tempfile::TempDir, Store, Vec<EntryOf<C>>, Store
                 signer_key: a.public_key().to_vec(),
                 peer: joiner,
                 signer: a_peer.id,
+                issued: 0,
             },
         ),
     ];
@@ -2328,6 +2392,8 @@ fn admitted_under(
             zone: "z".into(),
             addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
             key,
+            role: Default::default(),
+            markers: Vec::new(),
         };
         (id, peer)
     };
@@ -2399,6 +2465,7 @@ async fn an_admission_records_its_authorization_and_forgets_those_that_can_no_lo
             signer,
             signer_key,
             signature,
+            issued: 0,
         },
         now,
         true,
@@ -2421,6 +2488,7 @@ async fn an_admission_of_a_removed_key_or_with_a_wrong_signer_key_is_not_applied
         signer,
         signer_key,
         signature,
+        issued: 0,
     };
     // Removed before: the same key comes back.
     let (mut start, log, joiner, _) = admitted_under(admit, now, false);
@@ -2437,6 +2505,7 @@ async fn an_admission_of_a_removed_key_or_with_a_wrong_signer_key_is_not_applied
             peer,
             signer,
             signer_key: stranger.public_key().to_vec(),
+            issued: 0,
         },
         now,
         false,

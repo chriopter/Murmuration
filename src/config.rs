@@ -10,6 +10,62 @@ pub struct Peer {
     pub name: String,
     pub addr: SocketAddr,
     pub key: Vec<u8>,
+    /// Whether it may hold a vote, as the operator authorized it (`Grant::role`); a later authorization changes it.
+    #[serde(default)]
+    pub role: Role,
+    /// Labels the operator signed for it (`Grant::markers`), for the application to read; Murmur keeps them only.
+    #[serde(default)]
+    pub markers: Vec<String>,
+}
+/// Markers: at most 16, each 1 to 32 of `a-z`, `0-9` and `-`, sorted, none twice; `murmur authorize` sorts them.
+pub fn check_markers(markers: &[String]) -> Result<()> {
+    let label = |m: &String| {
+        (1..=32).contains(&m.len())
+            && m.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if markers.len() > 16 || !markers.iter().all(label) || !markers.windows(2).all(|w| w[0] < w[1])
+    {
+        return Err(crate::refused(
+            "markers are at most 16 labels of 1 to 32 characters a-z, 0-9 and -, sorted, none twice",
+        ));
+    }
+    Ok(())
+}
+/// Whether a member may become a voter. The operator sets it in the authorization (`Grant::role`), so a node cannot
+/// give itself a vote; the member record carries it, and a later authorization for the same key changes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// A voter when a seat is free (`cluster.voters` of the leader), as every member was before roles.
+    #[default]
+    Auto,
+    /// Takes a free seat before any `auto` member. It does not push a voter out: seats are never taken away from a
+    /// member that holds one, down or not.
+    Voter,
+    /// Never a voter: it follows the log, serves reads and sends writes on to the leader, and no majority waits for
+    /// it. It is not given a free seat, not when a voter is removed or leaves, and not among the first members.
+    Learner,
+}
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Voter => "voter",
+            Self::Learner => "learner",
+        })
+    }
+}
+impl std::str::FromStr for Role {
+    type Err = std::io::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "voter" => Ok(Self::Voter),
+            "learner" => Ok(Self::Learner),
+            _ => Err(err(format!("a role is auto, voter or learner, not {s:?}"))),
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

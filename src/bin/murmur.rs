@@ -32,7 +32,19 @@ async fn main() -> Result<()> {
                 _ => return Err(std::io::Error::other("expected node-key new | public")),
             }
         }
-        Some("leave" | "remove" | "members" | "status") => {
+        Some("leave" | "remove" | "members" | "status" | "grant") => {
+            // A grant sends the authorization itself, not the name of its file: the node's working directory is not
+            // this one's.
+            let args = match args.as_slice() {
+                [s, file] if s == "grant" => vec![
+                    s.clone(),
+                    fs::read_to_string(file).await?.trim().to_string(),
+                ],
+                [s, ..] if s == "grant" => {
+                    return Err(std::io::Error::other("expected grant <authorization file>"));
+                }
+                _ => args,
+            };
             let answer = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 let mut socket = UnixStream::connect(path).await?;
                 socket.write_all(&serde_json::to_vec(&args)?).await?;
@@ -101,7 +113,7 @@ async fn main() -> Result<()> {
         _ => {
             return Err(std::io::Error::other(
                 "expected start [--new-mesh], join <authorization file>, members, status, remove <id> <generation>, \
-                 leave, node-key new|public, operator-key new|public <file>, or authorize",
+                 grant <authorization file>, leave, node-key new|public, operator-key new|public <file>, or authorize",
             ));
         }
     }
@@ -112,12 +124,13 @@ async fn admin(mut socket: UnixStream, node: &Node) -> Result<bool> {
     use tokio::time::{Duration, timeout};
     let budget = Duration::from_secs(3);
     let mut line = String::new();
+    // An authorization (role) is about 10 KB as text.
     timeout(
         budget,
-        BufReader::new((&mut socket).take(8193)).read_line(&mut line),
+        BufReader::new((&mut socket).take(65537)).read_line(&mut line),
     )
     .await??;
-    if line.len() > 8192 {
+    if line.len() > 65536 {
         return Err(std::io::Error::other("admin command too long"));
     }
     let cmd: Vec<String> = serde_json::from_str(&line)?;
@@ -133,6 +146,10 @@ async fn admin(mut socket: UnixStream, node: &Node) -> Result<bool> {
                 "remove takes the id and the generation of the member: murmur remove <id> <generation>, as murmur members lists them",
             )),
             [s] if s == "leave" => node.leave().await.map(|_| "ok".into()),
+            [s, text] if s == "grant" => node
+                .apply_grant(&Authorization::from_text(text)?)
+                .await
+                .map(|_| "ok".into()),
             _ => Err(std::io::Error::other("invalid admin command")),
         }
     })
@@ -176,11 +193,16 @@ async fn members(node: &Node) -> String {
         Ok(()) => String::new(),
         Err(e) => format!("# this node's own view, not confirmed with the leader: {e}\n"),
     };
-    out.push_str("id\tgeneration\tname\tzone\tlive\tretired");
+    out.push_str("id\tgeneration\tname\tzone\tlive\tretired\trole\tvoter\tmarkers");
     for m in node.members() {
+        let markers = if m.markers.is_empty() {
+            "-".to_string()
+        } else {
+            m.markers.join(",")
+        };
         out.push_str(&format!(
-            "\n{}\t{}\t{}\t{}\t{}\t{}",
-            m.id, m.generation, m.name, m.zone, m.live, m.retired
+            "\n{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{markers}",
+            m.id, m.generation, m.name, m.zone, m.live, m.retired, m.role, m.voter
         ));
     }
     out
@@ -284,17 +306,20 @@ fn key_id(text: &str) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-// murmur authorize --operator-key FILE --node-pub HEX|FILE --name N --via HOST:PORT=KEYID... [--mesh M] [--valid 1h]
-//                  [--out FILE]
+// murmur authorize --operator-key FILE --node-pub HEX|FILE --name N --via HOST:PORT=KEYID... [--role R]
+//                  [--marker M...] [--mesh M] [--valid 1h] [--out FILE]
+// Without --via: an authorization that only sets the role and markers of a member (murmur grant FILE).
 async fn authorize(args: &[String]) -> Result<()> {
     let usage = || {
         std::io::Error::other(
-            "expected authorize --operator-key FILE --node-pub HEX|FILE --name NAME --via HOST:PORT=KEYID \
-             [--via ...] [--mesh MESH] [--valid 1h] [--out FILE]",
+            "expected authorize --operator-key FILE --node-pub HEX|FILE --name NAME [--via HOST:PORT=KEYID ...] \
+             [--role auto|voter|learner] [--marker LABEL ...] [--mesh MESH] [--valid 1h] [--out FILE] (without \
+             --via it only sets the role and markers of a member: murmur grant FILE)",
         )
     };
     let (mut operator, mut node, mut name, mut mesh, mut out) = (None, None, None, None, None);
-    let (mut valid, mut via) = (3600, Vec::new());
+    let (mut valid, mut via, mut role, mut markers) =
+        (3600, Vec::new(), murmur::Role::Auto, Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(usage)?;
@@ -307,6 +332,8 @@ async fn authorize(args: &[String]) -> Result<()> {
             "--mesh" => mesh = Some(value.clone()),
             "--valid" => valid = duration(value)?,
             "--out" => out = Some(value.clone()),
+            "--role" => role = value.parse()?,
+            "--marker" => markers.push(value.clone()),
             "--via" => {
                 let (addr, key) = value.rsplit_once('=').ok_or_else(usage)?;
                 via.push(Contact {
@@ -325,8 +352,13 @@ async fn authorize(args: &[String]) -> Result<()> {
         return Err(usage());
     };
     if via.is_empty() {
-        return Err(usage());
+        eprintln!(
+            "no --via: this authorization joins no node, it only sets the role and markers of a member (murmur grant)"
+        );
     }
+    markers.sort();
+    markers.dedup();
+    murmur::check_markers(&markers)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?
@@ -338,6 +370,9 @@ async fn authorize(args: &[String]) -> Result<()> {
             name,
             expires: now + valid,
             via,
+            role,
+            markers,
+            issued: now,
         })?
         .to_text()?;
     match out {

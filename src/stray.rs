@@ -1891,6 +1891,8 @@ fn legacy_placement_survives_migration_and_a_repair_batch() {
             zone: String::new(),
             key: vec![],
             addr: "127.0.0.1:1".parse().unwrap(),
+            role: Default::default(),
+            markers: Vec::new(),
         });
     }
     source.bind_legacy_nodes(&roster).unwrap();

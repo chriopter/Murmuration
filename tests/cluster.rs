@@ -33,6 +33,9 @@ fn authorize(c: &Config, via: &Node) -> Authorization {
             name: c.node.id.clone(),
             expires: now() + 3600,
             via: vec![via.contact()],
+            role: Default::default(),
+            markers: Vec::new(),
+            issued: 0,
         })
         .unwrap()
 }
@@ -1558,6 +1561,8 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         "cli",
         "--via",
         &via,
+        "--role",
+        "learner",
         "--valid",
         "10m",
         "--out",
@@ -1598,8 +1603,70 @@ async fn cli_logs_join_and_acknowledges_admin_commands() {
         };
         let fields: Vec<String> = line.split('\t').map(String::from).collect();
         let (id, generation) = (fields[0].clone(), fields[1].clone());
-        if fields[4..] != ["true", "false"] {
+        // Live, not retired, learner-only as authorized, no voter, no markers.
+        if fields[4..] != ["true", "false", "learner", "false", "-"] {
             eprintln!("murmur members returned {line}");
+            return false;
+        }
+        // The operator changes its role: an authorization without --via, signed later than the join's (seconds).
+        sleep(Duration::from_millis(1100)).await;
+        let role = c.dir.join("cli.role");
+        let signed = command()
+            .args([
+                "authorize",
+                "--operator-key",
+                operator_key.to_str().unwrap(),
+                "--node-pub",
+                &node_key,
+                "--name",
+                "cli",
+                "--role",
+                "auto",
+                "--marker",
+                "backup",
+                "--out",
+                role.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let changed = command()
+            .args(["grant", role.to_str().unwrap()])
+            .output()
+            .unwrap();
+        if !signed.status.success() || !changed.status.success() || changed.stdout != b"ok\n" {
+            eprintln!("murmur authorize/grant returned {signed:?} {changed:?}");
+            return false;
+        }
+        let listed = command().arg("members").output().unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout).to_string();
+        let line = text
+            .lines()
+            .find(|l| l.split('\t').nth(2) == Some("cli"))
+            .unwrap_or_default();
+        if !line.ends_with("\tauto\tfalse\tbackup")
+            || c.nodes[0]
+                .members()
+                .iter()
+                .find(|m| m.name == "cli")
+                .map(|m| m.role)
+                != Some(murmur::Role::Auto)
+        {
+            eprintln!("the role and marker did not change: {line}");
+            return false;
+        }
+        // The same file again: done already. Sent again with a role file that is no authorization: refused.
+        let again = command()
+            .args(["grant", role.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let garbage = c.dir.join("cli.garbage");
+        std::fs::write(&garbage, "no authorization").unwrap();
+        let refused = command()
+            .args(["grant", garbage.to_str().unwrap()])
+            .output()
+            .unwrap();
+        if again.stdout != b"ok\n" || refused.status.success() {
+            eprintln!("murmur grant again/garbage returned {again:?} {refused:?}");
             return false;
         }
         let status = command().arg("status").output().unwrap();
@@ -2285,6 +2352,10 @@ async fn file_reads_use_preferred_or_requested_copy_and_fall_back_after_release(
             live: i != 1,
             generation: 0,
             retired: false,
+            role: murmur::Role::Auto,
+            markers: Vec::new(),
+            // Not what this test is about.
+            voter: roster.iter().any(|m| m.id == c.nodes[i].id() && m.voter),
         }));
     }
     bytes.clear();

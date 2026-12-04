@@ -570,8 +570,8 @@ impl Node {
     ) -> Result<(crate::synchronized::Roster, u64)> {
         match self.leader() {
             Some(leader) if leader == self.id() => {
-                let (token, expires) = self.check_join(&request)?;
-                self.admit(request.0, token, expires).await
+                let (token, grant) = self.check_join(&request)?;
+                self.admit(request.0, token, grant).await
             }
             Some(leader) => {
                 self.0
@@ -592,7 +592,10 @@ impl Node {
             return Ok(());
         }
         Err(
-            if matches!(method, "write" | "remove" | "retire" | "join" | "admit") {
+            if matches!(
+                method,
+                "write" | "remove" | "retire" | "join" | "admit" | "grant"
+            ) {
                 Status::deadline_exceeded(format!(
                     "{}; the outcome is unknown, it may be committed",
                     super::OLD_COPY
@@ -822,8 +825,14 @@ impl Node {
                 if self.leader() != Some(self.id()) {
                     return Err(super::retry_write("forward to leader: not the leader"));
                 }
-                let (token, expires) = self.check_join(&request)?;
-                reply!(self.admit(request.0, token, expires).await?)
+                let (token, grant) = self.check_join(&request)?;
+                reply!(self.admit(request.0, token, grant).await?)
+            }
+            // A grant for a member (role, markers) a member received and sends on: checked again here, written only by
+            // the leader.
+            "grant" => {
+                let authorization: crate::auth::Authorization = arg!();
+                reply!(self.change_grant(&authorization).await?)
             }
             "first_copy" => reply!(self.first_copy(arg!()).await?),
             "handoff" => reply!(self.handoff_copy(arg!()).await?),
