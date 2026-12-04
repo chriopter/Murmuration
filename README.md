@@ -105,6 +105,8 @@ mesh   = "example"                  # the mesh's name; join authorizations name 
 # SHA-256 of each operator public key whose join authorizations count (murmur operator-key public)
 operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
 voters = 5                          # the closest nodes elect the leader
+# redundancy = 3                    # instead of voters: voters = 3, and stray tables without parity keep
+#                                   # 2 copies in 2 zones (what survives the loss of one node or zone)
 seeds  = ["fra-1.example.net:7400"] # nodes to contact at start
 
 [tables.account]                    # synced: agreed by all nodes via the leader
@@ -154,7 +156,7 @@ murmur leave           # leaving the mesh for good: hands over leadership and it
 murmur members         # id, generation, name, zone, live, retired, role, voter, markers of every member
 murmur grant fra-9.auth # a member's role and markers, from an authorization without --via (murmur authorize ... --role learner)
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
-murmur status          # members, this node, and "safe to upgrade: yes/no" with the reasons
+murmur status          # members, this node, serving: yes/no (why), the seats and whether they survive the loss of any one zone, and "safe to upgrade: yes/no" with the reasons
 ```
 
 </details>
