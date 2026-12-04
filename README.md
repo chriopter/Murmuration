@@ -523,7 +523,7 @@ requires signed commits and a linear history; GitHub signs the squash). Oy follo
 
 | Pin | Where | Watched by |
 |---|---|---|
-| crates.io crates | `Cargo.toml`, `Cargo.lock` | Dependabot `cargo`; openraft held at `=0.10.1` (Cargo.toml says why), later releases offered |
+| crates.io crates | `Cargo.toml`, `Cargo.lock` | Dependabot `cargo` |
 | GitHub Actions (major tags) | `.github/workflows/test.yml` | Dependabot `github-actions` |
 
 Not pinned: Rust (the runner's stable) and protoc (apt on the runner).

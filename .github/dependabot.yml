@@ -8,10 +8,6 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
-    ignore:
-      # Cargo.toml: 0.10.2 needs transport changes first; a later release is offered again.
-      - dependency-name: openraft
-        versions: ["0.10.2"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

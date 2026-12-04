@@ -51,6 +51,19 @@ pub(crate) fn is_transport_error(e: &std::io::Error) -> bool {
             | std::io::ErrorKind::BrokenPipe
     )
 }
+#[test]
+fn a_broken_connection_is_a_transport_error_and_a_refusal_is_not() {
+    let broken = std::io::Error::other("error reading a body from connection");
+    let broken = tonic::Status::from_error(Box::new(broken));
+    assert_eq!(broken.code(), tonic::Code::Unknown);
+    assert!(is_transport_error(&status_err(broken)));
+    for answered in [
+        tonic::Status::unknown("its own error"),
+        tonic::Status::internal("its own error"),
+    ] {
+        assert!(!is_transport_error(&status_err(answered)));
+    }
+}
 pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
     use std::io::ErrorKind;
     use tonic::Code;
@@ -61,6 +74,12 @@ pub(crate) fn status_err(status: tonic::Status) -> std::io::Error {
         Code::Aborted => ErrorKind::WouldBlock,
         Code::ResourceExhausted => ErrorKind::ResourceBusy,
         Code::PermissionDenied => ErrorKind::PermissionDenied,
+        // Made here from the connection, not received from the other node (which sends no source): the connection
+        // broke while the call was out (a body that could not be read, a stream reset), as when the other node
+        // dies. Its outcome is unknown, and the node does not answer: a transport error.
+        Code::Unknown | Code::Internal if std::error::Error::source(&status).is_some() => {
+            ErrorKind::TimedOut
+        }
         _ => ErrorKind::Other,
     };
     std::io::Error::new(kind, status.to_string())

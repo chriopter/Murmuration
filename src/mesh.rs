@@ -353,6 +353,14 @@ impl Link {
         })
     }
 
+    // Test only: whether this message is lost (per mille of `lost[way]`).
+    #[cfg(test)]
+    fn dropped(lost: &Arc<[AtomicU64; 2]>, way: usize) -> bool {
+        let rate = lost[way].load(Ordering::Relaxed);
+        let mut dice = [0; 8];
+        aws_lc_rs::rand::fill(&mut dice).unwrap();
+        u64::from_ne_bytes(dice) % 1000 < rate
+    }
     #[cfg(test)]
     async fn wire(lost: Arc<[AtomicU64; 2]>, way: usize) {
         let rate = lost[way].load(Ordering::Relaxed);
@@ -612,12 +620,12 @@ impl Link {
             _ => self.bulk_client()?,
         };
         let mut req = self.request(packet);
-        let deadline = Duration::from_secs(match m {
-            "append" => 2,
-            "offer" => 30,
-            "send_missing" => 20,
-            _ => 10,
-        });
+        let deadline = match m {
+            "append" => Duration::from_secs(2),
+            "offer" => Duration::from_secs(30),
+            "send_missing" => Duration::from_secs(20),
+            _ => CALL_DEADLINE,
+        };
         req.set_timeout(deadline);
         self.require_current()?;
         self.note_rpc_start();
@@ -758,19 +766,15 @@ impl RaftNetworkV2<C> for Link {
                     .buffered(64)
             };
             self.note_rpc_start();
+            let packets = fenced_frames(packets, self.store.clone())
+                .inspect(move |_| sent.send_modify(|n| *n += 1));
+            // Test only: a lost request is sent (counted) and never arrives, as on a network; the watchdog then ends
+            // the call as it would there.
             #[cfg(test)]
             let packets = {
                 let lost = self.lost.clone();
-                packets.then(move |packet| {
-                    let lost = lost.clone();
-                    async move {
-                        Link::wire(lost, 0).await;
-                        packet
-                    }
-                })
+                packets.filter(move |_| std::future::ready(!Link::dropped(&lost, 0)))
             };
-            let packets = fenced_frames(packets, self.store.clone())
-                .inspect(move |_| sent.send_modify(|n| *n += 1));
             let setup = option.soft_ttl().max(Duration::from_secs(3));
             let opened = tokio::time::timeout(setup, client.append(self.request(packets)))
                 .await
@@ -795,23 +799,31 @@ impl RaftNetworkV2<C> for Link {
             let replies = futures_util::stream::try_unfold(
                 (response, sent_count, 0),
                 move |(mut stream, mut sent_count, received)| async move {
-                    let Some(packet) = next_append_reply(
-                        &mut stream,
-                        &mut sent_count,
-                        received,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .map_err(|e| {
+                    // Loops only in tests, past a lost reply.
+                    #[cfg_attr(not(test), allow(clippy::never_loop))]
+                    let packet = loop {
+                        let Some(packet) = next_append_reply(
+                            &mut stream,
+                            &mut sent_count,
+                            received,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .map_err(|e| {
+                            #[cfg(test)]
+                            link.append_timeouts.fetch_add(1, Ordering::Relaxed);
+                            unreachable(e)
+                        })?
+                        else {
+                            return Ok(None);
+                        };
+                        // Test only: a lost reply does not come; it is still owed, and the watchdog ends the call.
                         #[cfg(test)]
-                        link.append_timeouts.fetch_add(1, Ordering::Relaxed);
-                        unreachable(e)
-                    })?
-                    else {
-                        return Ok(None);
+                        if Self::dropped(&link.lost, 1) {
+                            continue;
+                        }
+                        break packet;
                     };
-                    #[cfg(test)]
-                    Self::wire(link.lost.clone(), 1).await;
                     let packet = packet.map_err(|s| unreachable(link.handle_status(s)))?;
                     // Nor is an acknowledgement counted any more.
                     link.require_current().map_err(unreachable)?;
@@ -944,7 +956,14 @@ async fn next_append_reply<S: Stream + Unpin>(
         }
         tokio::select! {
             packet = replies.next() => return Ok(packet),
-            changed = sent.changed() => if changed.is_err() { return Ok(replies.next().await); },
+            // The input ended (replication stopped): the other node ends its answer once it has read the rest. Bounded
+            // as an answer owed, so that the call ends also when it never does (openraft 0.10.2 polls a stopped
+            // replication's call until its stream ends).
+            changed = sent.changed() => if changed.is_err() {
+                return tokio::time::timeout(timeout, replies.next())
+                    .await
+                    .map_err(|_| crate::timed_out("append reply stalled after the last request"));
+            },
         }
     }
 }
@@ -981,6 +1000,25 @@ async fn append_watchdog_allows_idle_and_progress_but_bounds_unanswered_work() {
     );
     sender.abort();
 }
+
+#[tokio::test]
+async fn append_watchdog_bounds_a_stream_that_never_ends_after_the_last_request() {
+    let (tx, mut count) = tokio::sync::watch::channel(0);
+    let mut silent = futures_util::stream::pending::<u64>();
+    let budget = Duration::from_millis(100);
+    tx.send_replace(2);
+    drop(tx);
+    let waited = tokio::time::timeout(
+        20 * budget,
+        next_append_reply(&mut silent, &mut count, 2, budget),
+    )
+    .await;
+    let error = waited.expect("the watchdog ends the call").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+/// How long a call waits for a peer that does not answer (appends, offers and missing-row transfers have their own).
+pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) fn file_chunks(
     reader: impl tokio::io::AsyncRead,
