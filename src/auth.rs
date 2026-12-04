@@ -193,6 +193,15 @@ impl Identity {
     pub fn public_key(&self) -> &[u8] {
         &self.public
     }
+    /// Sign any record the way a member record is signed (tests: a record of Murmur 0.1's layout).
+    #[cfg(test)]
+    pub(crate) fn sign_record<T: Serialize>(&self, record: &T) -> Result<Vec<u8>> {
+        sign_with(
+            &self.pair,
+            PEER_CONTEXT,
+            &serde_json::to_vec(record).map_err(err)?,
+        )
+    }
     /// Sign a member record (a join, an admission).
     pub fn sign(&self, p: &Peer) -> Result<Vec<u8>> {
         sign_with(&self.pair, PEER_CONTEXT, &serde_json::to_vec(p).map_err(err)?)
@@ -225,9 +234,13 @@ impl Identity {
         Ok(Arc::new(c))
     }
 }
-/// Whether `signature` is the signature of the key `public` over member record `p`.
+/// Whether `signature` is the signature of the key `public` over member record `p`: as this version encodes it, or,
+/// for a record Murmur 0.1 could have written (role `auto`, no markers), as that version did (its log's admissions).
 pub fn signed(public: &[u8], p: &Peer, signature: &[u8]) -> bool {
-    serde_json::to_vec(p).is_ok_and(|record| verify_with(public, PEER_CONTEXT, &record, signature))
+    let check = |record: serde_json::Result<Vec<u8>>| {
+        record.is_ok_and(|record| verify_with(public, PEER_CONTEXT, &record, signature))
+    };
+    check(serde_json::to_vec(p)) || p.as_01().is_some_and(|old| check(serde_json::to_vec(&old)))
 }
 
 /// TLS 1.3 with ML-KEM-1024 as the only key exchange, from the aws-lc-rs provider.

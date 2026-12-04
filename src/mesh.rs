@@ -266,6 +266,21 @@ fn handshake_refused(status: &tonic::Status) -> bool {
 /// Set by a Murmur server on every error its handler returns (`Mesh::call`), and on nothing else: an error status that
 /// carries it is the handler's own answer, not a transport failure.
 pub(crate) const ANSWERED: &str = "answered";
+/// Every request and answer names the version of what nodes say to each other. A node takes neither from a node
+/// that names another or none (Murmur 0.1 named none): records whose layout changed would be read wrong, not refused.
+/// A mesh switches versions all at once (all its nodes stopped, then started on the new one).
+pub(crate) const WIRE: &str = "murmur-wire";
+pub(crate) const WIRE_VERSION: &str = "2";
+pub(crate) fn same_wire(headers: &tonic::metadata::MetadataMap) -> bool {
+    headers
+        .get(WIRE)
+        .is_some_and(|v| v.as_bytes() == WIRE_VERSION.as_bytes())
+}
+pub(crate) fn other_wire() -> String {
+    format!(
+        "the other node runs another Murmur version (wire {WIRE_VERSION} here); a mesh changes versions all at once"
+    )
+}
 /// On a refusal: which one, where the caller acts on it (`too-late`: a removed node's return window is over).
 pub(crate) const REFUSAL: &str = "refusal";
 // The connection broke as soon as it was used (broken pipe, reset), before any answer.
@@ -376,6 +391,10 @@ impl Link {
     }
     pub(crate) fn request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert(
+            WIRE,
+            tonic::metadata::MetadataValue::from_static(WIRE_VERSION),
+        );
         if let Some(store) = &self.store {
             store.stamp(self.id, request.metadata_mut().as_mut());
         }
@@ -386,9 +405,13 @@ impl Link {
             store.note(self.id, headers.as_ref());
         }
     }
-    pub(crate) fn answer<T>(&self, response: tonic::Response<T>) -> T {
+    pub(crate) fn answer<T>(&self, response: tonic::Response<T>) -> Result<T> {
+        if !same_wire(response.metadata()) {
+            // It may have run the request (a node of before reads it): the outcome is unknown.
+            return Err(crate::timed_out(other_wire()));
+        }
         self.note(response.metadata());
-        response.into_inner()
+        Ok(response.into_inner())
     }
     pub(crate) fn handle_status(&self, status: tonic::Status) -> std::io::Error {
         self.note(status.metadata());
@@ -454,7 +477,7 @@ impl Link {
         tokio::pin!(upload);
         let reply = loop {
             tokio::select! {
-                result = &mut upload => break self.answer(result.map_err(|s| self.handle_status(s))?),
+                result = &mut upload => break self.answer(result.map_err(|s| self.handle_status(s))?)?,
                 _ = progress.notified() => (),
                 _ = tokio::time::sleep(Duration::from_secs(10)) => return Err(crate::timed_out("file upload stalled")),
             }
@@ -611,7 +634,9 @@ impl Link {
             .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("peer did not reply")));
         // Answers and refusals both name the sender's member list and what it knows of this node.
         let reply = match reply {
-            Ok(response) => Ok(self.answer(response)),
+            Ok(response) => self
+                .answer(response)
+                .map_err(|e| tonic::Status::deadline_exceeded(e.to_string())),
             Err(status) => {
                 self.note(status.metadata());
                 Err(status)
@@ -764,7 +789,7 @@ impl RaftNetworkV2<C> for Link {
                     return Err(unreachable(e));
                 }
             };
-            let response = self.answer(response);
+            let response = self.answer(response).map_err(unreachable)?;
             self.require_current().map_err(unreachable)?;
             let link = &*self;
             let replies = futures_util::stream::try_unfold(
@@ -856,7 +881,7 @@ impl RaftNetworkV2<C> for Link {
             let mut client = self.bulk_client()?;
             self.note_rpc_start();
             let reply = client.upload(self.request(stream)).await;
-            let reply = self.answer(reply.map_err(|st| self.handle_status(st))?);
+            let reply = self.answer(reply.map_err(|st| self.handle_status(st))?)?;
             self.require_current()?;
             self.note_success();
             drop(s.snapshot);

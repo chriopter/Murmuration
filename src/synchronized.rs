@@ -33,6 +33,16 @@ pub enum Command {
         id: u64,
         at: u64,
     },
+    /// An admission as Murmur 0.1 (58fccc4) wrote it: read from a log of that version, applied as `Admitted` with role
+    /// `auto`, no markers, issued 0. Never written. Its place in the enum is that version's.
+    Admitted01 {
+        token: Vec<u8>,
+        admitted: u64,
+        peer: crate::config::Peer01,
+        signer: u64,
+        signer_key: Vec<u8>,
+        signature: Vec<u8>,
+    },
     /// An admission, signed by the leader that took it (`signer`, whose full public key is `signer_key`), with the
     /// authorization it came with (`token`, its SHA-256) and the leader's time of it, so that a join whose answer was
     /// lost can be repeated. The operator authorization itself is checked by the leader before: its pinned keys
@@ -67,11 +77,35 @@ impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
             Self::Sql { .. } | Self::SqlNext(_) => "synced SQL",
-            Self::Admitted { .. } => "admit",
+            Self::Admitted { .. } | Self::Admitted01 { .. } => "admit",
             Self::Remove(_) | Self::Removal { .. } => "remove",
             Self::Retire { .. } => "retire",
             Self::Grant { .. } => "grant",
         })
+    }
+}
+impl Command {
+    // An entry of Murmur 0.1 as this version applies it.
+    fn upgraded(self) -> Self {
+        match self {
+            Self::Admitted01 {
+                token,
+                admitted,
+                peer,
+                signer,
+                signer_key,
+                signature,
+            } => Self::Admitted {
+                token,
+                admitted,
+                peer: peer.into(),
+                signer,
+                signer_key,
+                signature,
+                issued: 0,
+            },
+            other => other,
+        }
     }
 }
 openraft::declare_raft_types!(pub C: D=Command,R=bool,Node=BasicNode);
@@ -92,6 +126,8 @@ pub struct Store {
     rosters: Arc<Mutex<std::collections::BTreeMap<u64, u64>>>,
 }
 
+// The layout of this data dir's member records and log (meta "format"); Murmur 0.1 wrote none.
+const FORMAT: u64 = 2;
 fn encode_meta(v: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(err)
 }
@@ -127,6 +163,16 @@ struct SnapshotHeader {
 }
 
 impl Store {
+    /// Whether Murmur 0.1 ran this data dir last: it has a member list and no format mark. Marks it as this version's
+    /// (a new data dir too), so that the answer is true once.
+    pub(crate) fn take_01(&self) -> Result<bool> {
+        let c = self.meta.lock().unwrap();
+        let marked = meta::<u64>(&c, "format")?.is_some();
+        let members = meta::<serde_json::Value>(&c, "roster")?
+            .is_some_and(|r| r["peers"].as_object().is_some_and(|p| !p.is_empty()));
+        set(&c, "format", &FORMAT)?;
+        Ok(!marked && members)
+    }
     pub fn events(&self) -> &crate::events::Events {
         &self.events
     }
@@ -1245,6 +1291,7 @@ impl RaftStateMachine<C> for Store {
                         Normal(Command::SqlNext(operations)) => apply(id.index - 1, operations)?,
                         Normal(
                             cmd @ (Command::Admitted { .. }
+                            | Command::Admitted01 { .. }
                             | Command::Remove(_)
                             | Command::Removal { .. }
                             | Command::Retire { .. }
@@ -1254,7 +1301,7 @@ impl RaftStateMachine<C> for Store {
                                 true
                             } else {
                                 let mut r: Roster = meta(&tx, "roster")?.unwrap_or_default();
-                                let changed = match cmd {
+                                let changed = match cmd.upgraded() {
                                     Command::Retire { id: old, heir } => r.retire(old, heir),
                                     Command::Remove(id) => {
                                         r.peers.remove(&id).is_some_and(|peer| {
@@ -2512,4 +2559,123 @@ async fn an_admission_of_a_removed_key_or_with_a_wrong_signer_key_is_not_applied
     );
     let (_b, roster) = replayed(start, &log).await;
     assert!(!roster.peers.contains_key(&joiner.id), "an admission no member signed was applied");
+}
+
+// A log of Murmur 0.1 (58fccc4), read by this version after a mesh switched in place: its entries decode, and an
+// admission in it (a member record without role or markers, signed in that layout) is applied as a member `auto`.
+#[tokio::test]
+async fn a_log_of_murmur_0_1_is_read_and_its_admissions_applied() {
+    use openraft::vote::RaftLeaderIdExt;
+    // That version's commands, in its order and layout.
+    #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum Command01 {
+        Sql {
+            base: u64,
+            operations: Vec<Operation>,
+        },
+        Remove(u64),
+        Retire {
+            id: u64,
+            heir: u64,
+        },
+        SqlNext(Vec<Operation>),
+        Removal {
+            id: u64,
+            at: u64,
+        },
+        Admitted {
+            token: Vec<u8>,
+            admitted: u64,
+            peer: crate::config::Peer01,
+            signer: u64,
+            signer_key: Vec<u8>,
+            signature: Vec<u8>,
+        },
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let identity = |name: &str| {
+        let id = crate::auth::Identity::create(&dir.path().join(format!("{name}.key"))).unwrap();
+        let key = id.key();
+        let peer = crate::config::Peer01 {
+            id: crate::auth::node_id(&key),
+            name: name.into(),
+            zone: "z".into(),
+            addr: format!("127.0.0.{}:1", name.len()).parse().unwrap(),
+            key,
+        };
+        (id, peer)
+    };
+    let (a, a_peer) = identity("a");
+    let (_, joiner) = identity("joiner");
+    let mut start = Roster::default();
+    start.register(a_peer.clone().into());
+    let now = crate::auth::now();
+    let old = |command: &Command01| {
+        let cmd: Command =
+            crate::codec::from_slice(&crate::codec::to_vec(command).unwrap()).unwrap();
+        cmd
+    };
+    // A write of that version reads as the same write.
+    let write = old(&Command01::Sql {
+        base: 0,
+        operations: vec![Operation::Ddl(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)".into(),
+        )],
+    });
+    assert!(matches!(&write, Command::Sql { base: 0, operations } if operations.len() == 1));
+    let admitted = |signature: Vec<u8>| {
+        old(&Command01::Admitted {
+            token: b"token".to_vec(),
+            admitted: now,
+            peer: joiner.clone(),
+            signer: a_peer.id,
+            signer_key: a.public_key().to_vec(),
+            signature,
+        })
+    };
+    let signed_then = admitted(a.sign_record(&joiner).unwrap());
+    assert!(
+        matches!(signed_then, Command::Admitted01 { .. }),
+        "{signed_then:?}"
+    );
+    let at = |index| {
+        openraft::LogId::new(
+            <<C as openraft::RaftTypeConfig>::LeaderId as RaftLeaderIdExt>::new_committed(
+                1, a_peer.id,
+            ),
+            index,
+        )
+    };
+    let log = vec![
+        EntryOf::<C>::new_blank(at(1)),
+        EntryOf::<C>::new_normal(at(2), write),
+        EntryOf::<C>::new_normal(at(3), signed_then),
+    ];
+    // Stored and read back as a log of this version stores it.
+    for e in &log {
+        let back: EntryOf<C> = crate::codec::from_slice(&crate::codec::to_vec(e).unwrap()).unwrap();
+        assert_eq!(back.log_id(), e.log_id());
+    }
+    let (_d, roster) = replayed(start.clone(), &log).await;
+    let member = roster
+        .peers
+        .get(&joiner.id)
+        .expect("the admission of 0.1 was not applied");
+    assert_eq!(
+        (member.role, member.markers.len(), member.name.as_str()),
+        (crate::Role::Auto, 0, "joiner")
+    );
+    assert_eq!(roster.role_issued(joiner.id), 0);
+    // A signature that is not the signer's over that record is refused as before.
+    let forged = admitted(a.sign_record(&("not", "the record")).unwrap());
+    let (_d, roster) = replayed(
+        start,
+        &[log[0].clone(), EntryOf::<C>::new_normal(at(2), forged)],
+    )
+    .await;
+    assert!(
+        !roster.peers.contains_key(&joiner.id),
+        "a forged admission of 0.1 was applied"
+    );
 }

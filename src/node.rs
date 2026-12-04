@@ -39,6 +39,8 @@ mod dispatch;
 #[cfg(test)]
 mod roles;
 mod rpc;
+#[cfg(test)]
+mod upgrade;
 pub(crate) use detector::Suspicion;
 
 const POINT_PROBES: usize = 8;
@@ -273,6 +275,13 @@ impl Node {
                 let meta = Connection::open(dir.join("synchronized.db")).map_err(err)?;
                 let store = Store::init_at(app_path, meta, app)?;
                 let mut target = Target::open(dir.clone(), &tables, store.events().clone())?;
+                // Last run by Murmur 0.1 (the whole mesh switched to this version in place): its saved repair view and
+                // sweep hold member records of that layout. They are left; the first sweep is a full one, as after a
+                // change of the parity rules. Everything else of the data dir is read as it is.
+                if store.take_01()? {
+                    tracing::warn!("data dir of Murmur 0.1: read in place; its repair view is left, a full sweep follows");
+                    target.forget_repair_state()?;
+                }
                 target.bind_legacy_nodes(&store.roster())?;
                 Connection::open(dir.join("local.db"))
                     .map_err(err)?
@@ -2761,7 +2770,7 @@ impl Node {
         #[cfg(test)]
         link.lose_request().await;
         let stream = client.query(link.request(packet)).await;
-        let mut stream = link.answer(stream.map_err(|s| link.handle_status(s))?);
+        let mut stream = link.answer(stream.map_err(|s| link.handle_status(s))?)?;
         while let Some(chunk) = stream.message().await.map_err(|s| link.handle_status(s))? {
             let hits: Vec<Row> = crate::codec::from_slice(&chunk.data)?;
             visit(hits).await?;
@@ -3047,7 +3056,7 @@ impl Node {
             .await
             .map_err(|s| link.handle_status(s))?;
         link.note_success();
-        Ok(Box::pin(packet_reader(link.answer(response))))
+        Ok(Box::pin(packet_reader(link.answer(response)?)))
     }
     pub async fn open_stray_file_from(
         &self,
@@ -4432,8 +4441,11 @@ impl Node {
         {
             return Err(refused("identity mismatch"));
         }
-        let grant =
-            authorization.grant_for(&crate::auth::Trust::of(&self.0.cfg)?, &peer.key, &peer.name)?;
+        let grant = authorization.grant_for(
+            &crate::auth::Trust::of(&self.0.cfg)?,
+            &peer.key,
+            &peer.name,
+        )?;
         if grant.role != peer.role {
             return Err(refused(format!(
                 "the join authorization is for role {}, not {}",

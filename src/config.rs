@@ -32,6 +32,42 @@ pub fn check_markers(markers: &[String]) -> Result<()> {
     }
     Ok(())
 }
+/// A member record as Murmur 0.1 (58fccc4) wrote it into the log: no role, no markers. Read from a data dir of that
+/// version (a whole mesh switched to this one in place); never written.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Peer01 {
+    #[serde(default)]
+    pub zone: String,
+    pub id: u64,
+    pub name: String,
+    pub addr: SocketAddr,
+    pub key: Vec<u8>,
+}
+impl From<Peer01> for Peer {
+    fn from(p: Peer01) -> Self {
+        Self {
+            zone: p.zone,
+            id: p.id,
+            name: p.name,
+            addr: p.addr,
+            key: p.key,
+            role: Role::Auto,
+            markers: Vec::new(),
+        }
+    }
+}
+impl Peer {
+    /// The record as Murmur 0.1 encoded it, for a role and markers that version could have meant: `auto`, none.
+    pub(crate) fn as_01(&self) -> Option<Peer01> {
+        (self.role == Role::Auto && self.markers.is_empty()).then(|| Peer01 {
+            zone: self.zone.clone(),
+            id: self.id,
+            name: self.name.clone(),
+            addr: self.addr,
+            key: self.key.clone(),
+        })
+    }
+}
 /// Whether a member may become a voter. The operator sets it in the authorization (`Grant::role`), so a node cannot
 /// give itself a vote; the member record carries it, and a later authorization for the same key changes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -612,6 +612,12 @@ impl Target {
             .map_err(err)?;
         Ok(())
     }
+    /// Forget the saved repair view and any sweep under way: the next sweep is a full one.
+    pub fn forget_repair_state(&self) -> Result<()> {
+        self.db
+            .execute_batch("DELETE FROM __murm_repair_view; DELETE FROM __murm_sweep;")
+            .map_err(err)
+    }
     pub fn save_repair_view(&self, bytes: &[u8]) -> Result<()> {
         let tx = self.db.unchecked_transaction().map_err(err)?;
         tx.execute("REPLACE INTO __murm_repair_view VALUES(1,?)", [bytes])

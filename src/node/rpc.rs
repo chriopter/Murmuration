@@ -38,11 +38,23 @@ where
         let answer = self.service.call(request);
         Box::pin(async move {
             let mut answer = answer.await?;
+            answer.headers_mut().insert(
+                crate::mesh::WIRE,
+                tonic::codegen::http::HeaderValue::from_static(crate::mesh::WIRE_VERSION),
+            );
             if let Ok(peer) = peer {
                 store.stamp(peer, answer.headers_mut());
             }
             Ok(answer)
         })
+    }
+}
+// A request of another version (or of Murmur 0.1, which names none) is not read.
+fn same_wire<T>(req: &Request<T>) -> std::result::Result<(), Status> {
+    if crate::mesh::same_wire(req.metadata()) {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition(crate::mesh::other_wire()))
     }
 }
 fn peer_key<T>(req: &Request<T>) -> std::result::Result<Vec<u8>, Status> {
@@ -123,6 +135,7 @@ impl Mesh for Node {
         &self,
         req: Request<tonic::Streaming<Packet>>,
     ) -> std::result::Result<Response<PacketStream>, Status> {
+        same_wire(&req)?;
         let sender = self.require_member(&req)?;
         let node = self.clone();
         // Frames arrive in log order. The leader can send the next batch while its
@@ -216,6 +229,7 @@ impl Mesh for Node {
         &self,
         req: Request<tonic::Streaming<Packet>>,
     ) -> std::result::Result<Response<Packet>, Status> {
+        same_wire(&req)?;
         let (sender, member) = match self.require_member(&req) {
             Ok(sender) => (sender, true),
             Err(_) if self.removed_member(&peer_key(&req)?) && !self.0.links.store.stale() => {
@@ -371,6 +385,7 @@ impl Mesh for Node {
         &self,
         req: Request<Packet>,
     ) -> std::result::Result<Response<PacketStream>, Status> {
+        same_wire(&req)?;
         let sender = self.require_member(&req)?;
         self.note_inbound_peer(sender);
         let query: crate::query::Query =
@@ -399,6 +414,7 @@ impl Mesh for Node {
         &self,
         req: Request<Packet>,
     ) -> std::result::Result<Response<PacketStream>, Status> {
+        same_wire(&req)?;
         let sender = self.require_member(&req)?;
         self.note_inbound_peer(sender);
         let packet = req.into_inner();
@@ -423,7 +439,11 @@ impl Mesh for Node {
     }
 }
 impl Node {
-    async fn answer_call(&self, req: Request<Packet>) -> std::result::Result<Response<Packet>, Status> {
+    async fn answer_call(
+        &self,
+        req: Request<Packet>,
+    ) -> std::result::Result<Response<Packet>, Status> {
+        same_wire(&req)?;
         let key = peer_key(&req)?;
         if self.0.links.store.stale() {
             return Err(Status::unavailable(super::OLD_COPY));
