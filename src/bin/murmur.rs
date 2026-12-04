@@ -216,6 +216,33 @@ async fn status(node: &Node) -> String {
         node.id(),
         node.leaving()
     ));
+    let serving = node.serving();
+    match serving.stale_reason {
+        None => out.push_str("\nserving: yes"),
+        Some(why) => out.push_str(&format!("\nserving: no ({why})")),
+    }
+    let seats = node.seat_map();
+    let held: Vec<String> = seats
+        .members
+        .iter()
+        .filter(|m| m.voter)
+        .map(|m| {
+            format!(
+                "{} ({})",
+                m.name,
+                if m.zone.is_empty() { "-" } else { &m.zone }
+            )
+        })
+        .collect();
+    out.push_str(&format!("\nseats: {}", held.join(", ")));
+    if seats.survives_zone_loss() {
+        out.push_str("\nsurvives the loss of any one zone: yes");
+    } else {
+        out.push_str(&format!(
+            "\nsurvives the loss of any one zone: no (the loss of {} takes the majority)",
+            seats.weak_zones.join(" or ")
+        ));
+    }
     if let Some(n) = node.handover_pending().await {
         out.push_str(&format!("\nremoved; rows still to hand over: {n}"));
     }

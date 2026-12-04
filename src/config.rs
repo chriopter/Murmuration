@@ -122,6 +122,14 @@ pub struct ClusterConfig {
     /// (`murmur operator-key public`). Changed by editing the config and restarting the node.
     #[serde(default)]
     pub operator_keys: Vec<String>,
+    /// How many failures the mesh is set up for, as one number N (default 3 when `voters` is not set either):
+    /// `voters` = N, and every stray table without `parity` keeps copies on ⌊(N-1)/2⌋+1 members in as many zones,
+    /// so that its rows survive what the voters survive. `voters` and a table's `parity` stay as overrides; one
+    /// that survives less than N promises is refused.
+    #[serde(default)]
+    pub redundancy: Option<usize>,
+    /// The voter seats. Not set (0): `redundancy`'s. An override: at least `redundancy` when both are set.
+    #[serde(default)]
     pub voters: usize,
     pub seeds: Vec<String>,
     #[serde(default = "default_repair_grace")]
@@ -173,8 +181,63 @@ impl Config {
             }
             err(e)
         })?;
-        cfg.validate()?;
+        let mut cfg = cfg;
+        cfg.resolve()?;
         Ok(cfg)
+    }
+    /// The settings `redundancy` derives (`voters`, the parity of stray tables without one), checked against the
+    /// overrides; then `validate`. Without `redundancy`, a config that sets `voters` reads as before.
+    pub(crate) fn resolve(&mut self) -> Result<()> {
+        let c = &mut self.cluster;
+        if c.redundancy == Some(0) {
+            return Err(err("cluster.redundancy is at least 1"));
+        }
+        let derived = c.voters == 0 || c.redundancy.is_some();
+        let n = c
+            .redundancy
+            .unwrap_or(if c.voters == 0 { 3 } else { c.voters });
+        if c.voters == 0 {
+            c.voters = n;
+        } else if let Some(r) = c.redundancy
+            && c.voters < r
+        {
+            return Err(err(format!(
+                "cluster.voters = {} survives fewer failures than cluster.redundancy = {r} promises: set voters to at \
+                 least {r}, or leave it out",
+                c.voters
+            )));
+        }
+        if derived {
+            let copies = Self::copies(n);
+            for (name, table) in &mut self.tables {
+                if let Table::Stray { parity, .. } = table {
+                    match parity {
+                        None => {
+                            *parity = Some(Parity {
+                                nodes: Some(copies),
+                                zones: Some(copies),
+                                share: None,
+                            })
+                        }
+                        Some(p)
+                            if p.nodes.is_some_and(|x| x < copies)
+                                || p.zones.is_some_and(|z| z < copies) =>
+                        {
+                            return Err(err(format!(
+                                "tables.{name}.parity keeps fewer copies or zones than cluster.redundancy = {n} needs \
+                                 (at least {copies} of each): raise it, or leave parity out to take that"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        self.validate()
+    }
+    /// The copies (and zones) of a stray row that survive what `n` voters survive: ⌊(n-1)/2⌋ failures.
+    pub fn copies(n: usize) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(n.saturating_sub(1) / 2 + 1).expect("at least one")
     }
     pub fn table(&self, name: &str) -> &Table {
         self.tables.get(name).unwrap_or(&Table::Local {})
@@ -314,5 +377,69 @@ fn repair_grace_defaults_to_sixty_and_accepts_only_unsigned_seconds() {
     assert_eq!(parse("0").unwrap().cluster.repair_grace_secs, 0);
     for invalid in ["-1", "2.5", "4294967296"] {
         assert!(parse(invalid).is_err());
+    }
+}
+
+#[test]
+fn redundancy_derives_voters_and_parity_and_refuses_what_contradicts_it() {
+    let example = include_str!("../murmur.example.toml");
+    // The example's cluster without its voters, and without its tables.
+    let base = example[..example.find("[tables.").unwrap()].replace("voters = 5", "");
+    let with = |cluster: &str, tables: &str| {
+        Config::from_toml(&format!(
+            "{}\n{tables}",
+            base.replace("[cluster]", &format!("[cluster]\n{cluster}"))
+        ))
+    };
+    let stray = "[tables.mail]\ntype='stray'\n";
+    let parity = |c: &Config| match c.table("mail") {
+        Table::Stray {
+            parity: Some(p), ..
+        } => (p.nodes.map(|n| n.get()), p.zones.map(|n| n.get())),
+        _ => (None, None),
+    };
+    // Nothing set: redundancy 3, voters 3, two copies in two zones.
+    let c = with("", stray).unwrap();
+    assert_eq!((c.cluster.voters, parity(&c)), (3, (Some(2), Some(2))));
+    for (n, copies) in [(1, 1), (3, 2), (5, 3), (7, 4)] {
+        let c = with(&format!("redundancy = {n}"), stray).unwrap();
+        assert_eq!(
+            (c.cluster.voters, parity(&c)),
+            (n, (Some(copies), Some(copies))),
+            "redundancy {n}"
+        );
+    }
+    // Overrides that keep the promise; and the voters of before, which read as before (no parity derived).
+    let c = with("redundancy = 3\nvoters = 5", stray).unwrap();
+    assert_eq!(c.cluster.voters, 5);
+    let c = with(
+        "redundancy = 3",
+        "[tables.mail]\ntype='stray'\nparity.nodes=3\nparity.zones=2",
+    )
+    .unwrap();
+    assert_eq!(parity(&c), (Some(3), Some(2)));
+    let c = with("voters = 3", stray).unwrap();
+    assert_eq!((c.cluster.voters, parity(&c)), (3, (None, None)));
+    // Contradictions, refused with what to do.
+    for (cluster, tables, says) in [
+        (
+            "redundancy = 3\nvoters = 1",
+            stray,
+            "voters = 1 survives fewer failures",
+        ),
+        (
+            "redundancy = 5",
+            "[tables.mail]\ntype='stray'\nparity.nodes=2",
+            "tables.mail.parity keeps fewer",
+        ),
+        (
+            "redundancy = 3",
+            "[tables.mail]\ntype='stray'\nparity.zones=1",
+            "tables.mail.parity keeps fewer",
+        ),
+        ("redundancy = 0", stray, "at least 1"),
+    ] {
+        let e = with(cluster, tables).unwrap_err();
+        assert!(e.to_string().contains(says), "{cluster} {tables}: {e}");
     }
 }

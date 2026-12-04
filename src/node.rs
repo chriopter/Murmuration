@@ -37,6 +37,8 @@ use tokio::{
 mod detector;
 mod dispatch;
 #[cfg(test)]
+mod health;
+#[cfg(test)]
 mod roles;
 mod rpc;
 #[cfg(test)]
@@ -102,6 +104,46 @@ pub struct SyncProgress {
     pub behind: u64,
     /// Since the leader was last heard (a follower), or since a majority last answered (the leader).
     pub leader_heard: Option<Duration>,
+}
+/// Whether this node should take clients now (`Node::serving`), and why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serving {
+    pub serving: bool,
+    /// Why it does not: no leader known, the leader not heard (a follower) or no majority answering (the leader) for
+    /// longer than `STALE_AFTER`, more than `SERVING_BEHIND` entries behind what the leader last said it committed,
+    /// leaving, removed, an older copy, or stopped on its own.
+    pub stale_reason: Option<String>,
+}
+/// How long the leader may go unheard (a follower or learner), or a majority unanswered (the leader), before a node
+/// stops serving: two of the longest election timeouts.
+pub const STALE_AFTER: Duration = Duration::from_millis(2 * ELECTION_MAX_MS);
+/// How far behind the leader's committed index, as the leader last said it, a node may be and still serve.
+pub const SERVING_BEHIND: u64 = 256;
+/// The voter seats as this node knows them (`Node::seat_map`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatMap {
+    /// Every member: its zone, its role, whether it holds a seat.
+    pub members: Vec<Member>,
+    /// Zones whose loss alone would take the voters' majority (empty: the mesh survives the loss of any one zone).
+    pub weak_zones: Vec<String>,
+}
+impl SeatMap {
+    /// Whether the voters left after the loss of any one zone are still a majority.
+    pub fn survives_zone_loss(&self) -> bool {
+        self.weak_zones.is_empty()
+    }
+}
+// Zones whose voters are so many that the others are no majority of all the voters.
+fn weak_zones<'a>(voter_zones: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    let total = voter_zones.clone().count();
+    let mut zones: Vec<&str> = voter_zones.clone().collect();
+    zones.sort();
+    zones.dedup();
+    zones
+        .into_iter()
+        .filter(|z| total - voter_zones.clone().filter(|v| v == z).count() <= total / 2)
+        .map(String::from)
+        .collect()
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Member {
@@ -253,8 +295,8 @@ impl Node {
         let socket = TcpListener::bind(cfg.node.listen).await?;
         Self::launch(cfg, socket, Launch::Join(authorization)).await
     }
-    async fn launch(cfg: Config, socket: TcpListener, mode: Launch<'_>) -> Result<Self> {
-        cfg.validate()?;
+    async fn launch(mut cfg: Config, socket: TcpListener, mode: Launch<'_>) -> Result<Self> {
+        cfg.resolve()?;
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
         let tables = cfg.tables.clone();
@@ -1040,6 +1082,86 @@ impl Node {
             leader_committed,
             behind: leader_committed.saturating_sub(applied),
             leader_heard,
+        }
+    }
+    /// Whether this node should take clients now. A node cut off from its leader still has its own data and says lag
+    /// 0, but writes and synced reads through it wait and fail: it serves only while it has heard the leader (or, the
+    /// leader, a majority) within `STALE_AFTER` and is no more than `SERVING_BEHIND` entries behind what the leader
+    /// last said it committed. It serves again on its own once that holds again. For health checks (load balancers,
+    /// tunnel rotation).
+    pub fn serving(&self) -> Serving {
+        let no = |why: String| Serving {
+            serving: false,
+            stale_reason: Some(why),
+        };
+        if let Some(fault) = self.fault() {
+            return no(fault.to_string());
+        }
+        if self.0.links.store.stale() {
+            return no(OLD_COPY.into());
+        }
+        if self.0.removed.load(std::sync::atomic::Ordering::Relaxed) {
+            return no("removed from the mesh".into());
+        }
+        if self.leaving() {
+            return no("leaving the mesh".into());
+        }
+        let Some(leader) = self.leader() else {
+            return no("no leader known".into());
+        };
+        let progress = self.sync_progress();
+        let alone = leader == self.id() && {
+            let metrics = self.0.raft.metrics();
+            let m = metrics.borrow_watched();
+            m.membership_config
+                .membership()
+                .voter_ids()
+                .all(|id| id == self.id())
+        };
+        let ms = |d: Duration| d.as_millis();
+        match progress.leader_heard {
+            _ if alone => {}
+            Some(heard) if heard <= STALE_AFTER => {}
+            heard if leader == self.id() => {
+                return no(match heard {
+                    Some(d) => format!(
+                        "leader without a majority: none answered for {} ms (at most {} ms)",
+                        ms(d),
+                        ms(STALE_AFTER)
+                    ),
+                    None => "leader without a majority: none answered yet".into(),
+                });
+            }
+            heard => {
+                return no(match heard {
+                    Some(d) => format!(
+                        "the leader was last heard {} ms ago (at most {} ms)",
+                        ms(d),
+                        ms(STALE_AFTER)
+                    ),
+                    None => "the leader was not heard yet".into(),
+                });
+            }
+        }
+        if progress.behind > SERVING_BEHIND {
+            return no(format!(
+                "{} entries behind what the leader last said it committed (at most {SERVING_BEHIND})",
+                progress.behind
+            ));
+        }
+        Serving {
+            serving: true,
+            stale_reason: None,
+        }
+    }
+    /// The voter seats: every member with its zone, role and seat, and the zones whose loss alone would take the
+    /// voters' majority.
+    pub fn seat_map(&self) -> SeatMap {
+        let members = self.members();
+        let weak_zones = weak_zones(members.iter().filter(|m| m.voter).map(|m| m.zone.as_str()));
+        SeatMap {
+            members,
+            weak_zones,
         }
     }
     /// What should keep the mesh from being stopped for an update now, as the leader's member list tells it (after
@@ -4879,9 +5001,11 @@ impl Node {
 }
 
 /// The voters: those of now that are still members and may vote (a learner-only member leaves them), then free seats
-/// up to `seats` for live members, `voter` before `auto`, in id order; a learner-only member never gets one. A voter
-/// that is down keeps its seat. Also whether members leaving the voters stay as learners (`retain`): yes when they
-/// are all still members (demoted), no when one was removed.
+/// up to `seats` for live members, `voter` before `auto`; among them the one whose zone holds the fewest seats yet
+/// (a zone without a seat first), then id order: seats spread over zones, so that the loss of one zone takes no
+/// majority when another choice exists. A learner-only member never gets one. A voter that is down keeps its seat,
+/// and no seat is taken away to spread them. Also whether members leaving the voters stay as learners (`retain`):
+/// yes when they are all still members (demoted), no when one was removed.
 fn choose_voters(
     current: &BTreeSet<u64>,
     peers: &[crate::Peer],
@@ -4894,14 +5018,24 @@ fn choose_voters(
         .copied()
         .filter(|id| role(id).is_some_and(|r| r != crate::Role::Learner))
         .collect();
+    let zone = |id: &u64| {
+        peers
+            .iter()
+            .find(|p| p.id == *id)
+            .map_or("", |p| p.zone.as_str())
+    };
     for wanted in [crate::Role::Voter, crate::Role::Auto] {
-        for p in peers.iter().filter(|p| p.role == wanted) {
-            if voters.len() >= seats {
-                break;
-            }
-            if live.contains(&p.id) {
-                voters.insert(p.id);
-            }
+        let mut pool: Vec<&crate::Peer> = peers
+            .iter()
+            .filter(|p| p.role == wanted && live.contains(&p.id) && !voters.contains(&p.id))
+            .collect();
+        while voters.len() < seats && !pool.is_empty() {
+            // The first (in id order) of those whose zone holds the fewest seats now.
+            let held = |z: &str| voters.iter().filter(|v| zone(v) == z).count();
+            let next = (0..pool.len())
+                .min_by_key(|&i| held(&pool[i].zone))
+                .expect("not empty");
+            voters.insert(pool.remove(next).id);
         }
     }
     let retain = current

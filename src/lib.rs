@@ -18,7 +18,9 @@ pub use auth::{
     node_key_id,
 };
 pub use config::{ClusterConfig, Config, NodeConfig, Parity, Peer, Role, Table, check_markers};
-pub use node::{Member, Node, StrayQueryResult, SyncProgress};
+pub use node::{
+    Member, Node, SERVING_BEHIND, STALE_AFTER, SeatMap, Serving, StrayQueryResult, SyncProgress,
+};
 pub use rusqlite::types::Value;
 pub use stray::Row;
 pub use value::WriteResult;
