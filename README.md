@@ -32,7 +32,7 @@ A messenger in three locations, sender on Frankfurt:
 
 - 📎 **Files:** any size on stray records, e.g. attachments; stored where the record is
 - 🔐 **Sync service:** one port, mutual TLS 1.3 with ML-KEM-1024 only, ML-DSA-87 key per node, no CA
-- ➕ **Nodes:** `authorize` / `join`, `leave` / `remove`; joins signed by an operator key
+- ➕ **Nodes:** `authorize` / `join`, `leave` / `remove`; joins signed by an operator key, with a role (`learner`: never a voter)
 - 🩹 **Self-healing:** new leader in seconds, copies rebuilt, nodes catch up
 - ⚙️ **One TOML config:** [murmur.example.toml](murmur.example.toml)
 
@@ -84,7 +84,7 @@ Murmur is a Rust library; your app runs the node in its own process.
 3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, &authorization)` to add a server and `Node::start(cfg)` to restart one.
 4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`; `murmur leave` when a server leaves the mesh for good, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both). To restart a node, stop its process and `murmur start` it
 
-**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key.
+**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key. Roles and markers (`--role`, `--marker`) changed the authorization, the member list and the log again: a mesh of the version before them is set up anew too.
 
 ### murmur.toml
 
@@ -151,7 +151,8 @@ murmur node-key new    # on a new server: its key, prints the key id
 murmur authorize --operator-key op.key --node-pub <key id> --name fra-2 --via fra-1.example.net:7400=<key id of fra-1> --out fra-2.auth
 murmur join fra-2.auth # on the new server, with an empty data dir
 murmur leave           # leaving the mesh for good: hands over leadership and its copies (not for a restart)
-murmur members         # id, generation, name, zone, live, retired of every member
+murmur members         # id, generation, name, zone, live, retired, role, voter, markers of every member
+murmur grant fra-9.auth # a member's role and markers, from an authorization without --via (murmur authorize ... --role learner)
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
 murmur status          # members, this node, and "safe to upgrade: yes/no" with the reasons
 ```
@@ -215,16 +216,17 @@ parity.zones = 2         # in at least 2 zones
 | Operator key | operator's machine, once | `murmur operator-key new op.key` prints the pin for `operator_keys`; keep the file's seed in a password manager, not on a node |
 | First node | new server | `murmur start --new-mesh` (becomes leader; makes its key) |
 | Node key | new server | `murmur node-key new` prints the key id (`murmur node-key public` again later) |
-| Authorize | operator's machine | `murmur authorize --operator-key op.key --node-pub <key id> --name <name> --via <host:port>=<key id of a member> [--via ...] [--valid 1h] --out <file>` |
+| Authorize | operator's machine | `murmur authorize --operator-key op.key --node-pub <key id> --name <name> --via <host:port>=<key id of a member> [--via ...] [--role auto\|voter\|learner] [--marker <label> ...] [--valid 1h] --out <file>` |
+| Change a role or markers | operator's machine, then any node | `murmur authorize ... --role learner [--marker backup] --out <file>` without `--via`, then `murmur grant <file>` |
 | Join | new server | `murmur join <file>` with an empty `data_dir`; it catches up on its own |
 | Restart a node | that node | stop the process (the service manager), then `murmur start`; not `murmur leave`, which retires the node for good |
 | Update Murmur | every node | all nodes together; members must run the same version, so no node-by-node updates. First `murmur status` must say `safe to upgrade: yes` |
-| List the members | any node | `murmur members`: id, generation, name, zone, live, retired |
+| List the members | any node | `murmur members`: id, generation, name, zone, live, retired, role, voter, markers |
 | Retire a dead node | any node | `murmur remove <id> <generation>`, both from `murmur members` |
 | Replace a lost or restored disk | any node, then that server | `murmur remove <id> <generation>`, then a new key, a new authorization and `murmur join <file>` with an empty `data_dir` |
 | Replace the operator key | every node | new `murmur operator-key new`, its pin into `operator_keys` of every node, the old pin out, restart each node: stop the process, `murmur start` (no `leave`) |
 
-`members`, `status`, `leave` and `remove` talk to the running node over `admin.sock` in `data_dir`; `operator-key` and `authorize` need no node and no config (`authorize` takes `--mesh`, or reads it from the config if there is one). A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
+`members`, `status`, `leave`, `remove` and `grant` talk to the running node over `admin.sock` in `data_dir`; `operator-key` and `authorize` need no node and no config (`authorize` takes `--mesh`, or reads it from the config if there is one). A `remove` that times out prints the command to repeat once `murmur members` still lists the member.
 
 `remove` and `leave` of a voter are refused when the voters that answer, without that node, would be no majority; the error names the numbers and the voters that do not answer. A removed node may hand over what it holds for 23 hours; its key never joins again: keep it running until it has handed over, then stop it and join the server anew with a new key, an empty data dir and a new authorization. Tombstones stay 48 hours after a removal. See SPEC, Pilot operating rules.
 
@@ -260,7 +262,7 @@ let cfg = Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
 let node = Node::found(cfg).await?;        // First node of a new mesh
 ```
 
-Use `Node::join(cfg, &authorization)` to add a server (`murmur::Authorization::from_text` reads the file `murmur authorize` wrote; `murmur::OperatorKey::authorize` makes one in code, `Node::contact()` gives a member to name in its `via`) and `Node::start(cfg)` to restart a node with its saved roster. `murmur::new_node_key(path)` makes a node key.
+Use `Node::join(cfg, &authorization)` to add a server (`murmur::Authorization::from_text` reads the file `murmur authorize` wrote; `murmur::OperatorKey::authorize` makes one in code, `Node::contact()` gives a member to name in its `via`; its `Grant` sets `role`, `markers` and `issued`, the Unix seconds of signing) and `Node::start(cfg)` to restart a node with its saved roster. `murmur::new_node_key(path)` makes a node key.
 
 All calls return `std::io::Result`. Errors that may pass on retry keep their `io::ErrorKind`: `NotConnected`, `TimedOut`, `WouldBlock` (for example during a leader election); a missing row is `NotFound`. A synced write that failed with `NotConnected` or `WouldBlock` did not run and can be sent again; one that failed with `TimedOut` may have run, or may still run later: a read that does not show it proves nothing. Send it again only if running it twice does no harm: keep receipts in a table such as `CREATE TABLE ops(id TEXT PRIMARY KEY NOT NULL)` (without `NOT NULL` a NULL id is taken every time), and make the first statement of the transaction `INSERT OR ABORT INTO ops(id) VALUES(?)` with an id chosen by the client before the first try, so that a second run fails on it and, all or nothing, changes nothing. Write `OR ABORT`: a column declared `ON CONFLICT IGNORE` or `REPLACE` would otherwise skip the duplicate and let the rest run again. That includes a write the leader confirmed but this follower could not apply within 5 s, and a write whose leader stopped while committing it. `start` and `join` refuse with `PermissionDenied` when no retry can help (no node key, an older copy of the data dir, a removed node, a key that was a member, a data dir that already has a member list, an authorization that is expired, for another key, name or mesh, or signed by an operator key that is not pinned): a service manager should not restart then, but tell the operator. A running node that stops on its own says why in `node.fault()`.
 
@@ -373,7 +375,8 @@ let n: i64 = node.connection()?.query_row("SELECT count(*) FROM synchronized.acc
 node.id();            // this node
 node.leader();        // current leader, if any
 node.read_barrier().await?; // every synced write confirmed before is visible to local reads now
-node.members();       // every node: id, name, zone, live, generation, retired (a leave or remove not ended)
+node.members();       // every node: id, name, zone, live, generation, retired (a leave or remove not ended), role, voter, markers
+node.apply_grant(&authorization).await?; // a member's role and markers, from an operator authorization issued later
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 ```
@@ -404,6 +407,7 @@ Rule of thumb: if a row changes after it is written, it is synced. If it is writ
 
 - **Add:** `murmur node-key new` on the new server, `murmur authorize` on the operator's machine (key, name, members to join through, valid 1 hour by default), then `murmur join <file>` on the new server. The leader checks the operator's signature and that the key was never a member, then signs the new key into the member list. A key that was a member never joins again.
 - **Remove:** `murmur members`, note the member's id and generation, then `murmur remove <id> <generation>`. Refused when the voters that answer would no longer be a majority. If it times out, it prints the exact command to repeat.
+- **Roles:** `murmur authorize ... --role learner` admits a node that is never a voter: it follows, serves reads and sends writes on, and no write waits for it (a far-away server, a cheap read replica). `voter` takes a free seat before `auto` (the default). To change a role later, sign a new authorization for the member's key and name, without `--via`, and run `murmur grant <file>` on any member; a voter made a learner leaves the voters at once if the rest keep a majority. An authorization older than the one that set the role changes nothing. `--marker <label>` (repeatable) signs labels into the member record for the application, for example `backup` for the node that runs backups; a later grant replaces role and markers together.
 - **Restart:** stop the process and `murmur start` it; it catches up on its own, and a voter's absence costs at most an election. Not `murmur leave`: that retires the node for good, and its key never joins again.
 
 #### What is not protected
