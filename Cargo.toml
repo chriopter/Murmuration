@@ -10,7 +10,9 @@ tokio-stream = {version="0.1", features=["net"]}
 tonic = {version="0.14", features=["tls-aws-lc","tls-connect-info"]}
 tonic-prost = "0.14"
 prost = "0.14"
-openraft = {version="0.10.1", default-features=false, features=["serde","tokio-rt"]}
+# Exactly 0.10.1: 0.10.2 changed what a transport must do (stalled RPCs, the end of stream_append); with it, Oy's
+# hub answers 503 to a write while one node of three is down (oy server/tests/murmur.rs, a_photo_goes_up_while_a_node_is_down).
+openraft = {version="=0.10.1", default-features=false, features=["serde","tokio-rt"]}
 rusqlite = {version="0.43",features=["bundled","hooks","backup","serialize","session"]}
 serde = {version="1",features=["derive"]}
 postcard = {version="1", default-features=false, features=["alloc"]}
