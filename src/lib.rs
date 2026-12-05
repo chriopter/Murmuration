@@ -17,9 +17,13 @@ pub use auth::{
     Authorization, Contact, Grant, OperatorKey, from_hex, key_id_hex, new_node_key, new_operator_key,
     node_key_id,
 };
-pub use config::{ClusterConfig, Config, NodeConfig, Parity, Peer, Role, Table, check_markers};
+pub use config::{
+    ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table, TableDefault,
+    check_markers,
+};
 pub use node::{
     Member, Node, SERVING_BEHIND, STALE_AFTER, SeatMap, Serving, StrayQueryResult, SyncProgress,
+    TableReport,
 };
 pub use rusqlite::types::Value;
 pub use stray::Row;

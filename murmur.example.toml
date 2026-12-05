@@ -22,7 +22,7 @@ type = "synced"
 
 [tables.message]                    # stray: instant local write, copies follow
 type   = "stray"
-schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"
+schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"  # deprecated: the app registers it (Config::stray_schema)
 parity.nodes = 3                    # at least 3 copies
 parity.share = 0.3                  # or 30 % of all nodes; the higher wins
 parity.zones = 2                    # in at least 2 zones

@@ -138,6 +138,16 @@ pub struct ClusterConfig {
 fn default_repair_grace() -> u32 {
     60
 }
+/// Where a stray table's schema comes from (`Config::schema_source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaSource {
+    /// Registered by the application (`Config::stray_schema`).
+    Application,
+    /// The config's `schema` (deprecated).
+    Config,
+    /// None: the table is `id, value`.
+    None,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parity {
@@ -158,24 +168,94 @@ pub enum Table {
     Synced {},
     Stray {
         parity: Option<Parity>,
-        /// Idempotent CREATE TABLE / CREATE INDEX statements executed locally at startup.
-        /// Use an id TEXT PRIMARY KEY and scalar application columns.
+        /// Deprecated: register the schema from the application instead (`Config::stray_schema`). Idempotent CREATE
+        /// TABLE / CREATE INDEX / CREATE TRIGGER statements executed locally at startup; an id TEXT PRIMARY KEY and
+        /// scalar application columns. A schema the application registers for the table replaces this one.
         schema: Option<String>,
     },
 }
+/// What a table that `[tables]` does not list is: `[tables] default = "synced"` or `"local"`. Not set: as before
+/// (a table not listed is no stray table; synced and local are where the application writes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableDefault {
+    Synced,
+    Local,
+}
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawConfig")]
 pub struct Config {
     pub node: NodeConfig,
     pub cluster: ClusterConfig,
-    #[serde(default)]
     pub tables: BTreeMap<String, Table>,
+    /// `[tables] default`: what the tables not listed are.
+    pub table_default: Option<TableDefault>,
+    /// Stray schemas the application registered (`stray_schema`), by table.
+    registered: BTreeMap<String, String>,
+    /// Test only: the full repair sweep this often instead of hourly.
+    #[cfg(test)]
+    pub(crate) full_repair_every: Option<std::time::Duration>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    node: NodeConfig,
+    cluster: ClusterConfig,
+    #[serde(default)]
+    tables: BTreeMap<String, toml::Value>,
+}
+impl TryFrom<RawConfig> for Config {
+    type Error = std::io::Error;
+    // `[tables]`: `default = "synced"` (or "local") and one entry per table, as a section (`[tables.x]`) or inline
+    // (`x = { type = "stray" }`). A table named `default` is still a table: only a string there is the default.
+    fn try_from(raw: RawConfig) -> Result<Self> {
+        let mut tables = BTreeMap::new();
+        let mut table_default = None;
+        for (name, value) in raw.tables {
+            if name == "default"
+                && let toml::Value::String(kind) = &value
+            {
+                table_default = Some(match kind.as_str() {
+                    "synced" => TableDefault::Synced,
+                    "local" => TableDefault::Local,
+                    _ => {
+                        return Err(err(format!(
+                            "tables.default is \"synced\" or \"local\", not {kind:?}: a stray table is listed with its \
+                             own entry"
+                        )));
+                    }
+                });
+                continue;
+            }
+            let table = Table::deserialize(value).map_err(|e: toml::de::Error| {
+                for (old, new) in [("min_nodes", "nodes"), ("min_zones", "zones")] {
+                    if e.message().starts_with(&format!("unknown field `{old}`")) {
+                        return err(format!(
+                            "tables.{name}: {e}\nrename parity.{old} to parity.{new}"
+                        ));
+                    }
+                }
+                err(format!("tables.{name}: {}", e.message()))
+            })?;
+            tables.insert(name, table);
+        }
+        Ok(Self {
+            node: raw.node,
+            cluster: raw.cluster,
+            tables,
+            table_default,
+            registered: BTreeMap::new(),
+            #[cfg(test)]
+            full_repair_every: None,
+        })
+    }
 }
 impl Config {
     pub fn from_toml(input: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(input).map_err(|e: toml::de::Error| {
             for (old, new) in [("min_nodes", "nodes"), ("min_zones", "zones")] {
-                if e.message().starts_with(&format!("unknown field `{old}`")) {
+                if e.message().contains(&format!("unknown field `{old}`"))
+                    && !e.message().contains("\nrename")
+                {
                     return err(format!("{e}\nrename parity.{old} to parity.{new}"));
                 }
             }
@@ -185,6 +265,65 @@ impl Config {
         cfg.resolve()?;
         Ok(cfg)
     }
+    /// The schema of the stray table `table`, from the application (as it creates its synced tables): idempotent
+    /// CREATE TABLE / CREATE INDEX / CREATE TRIGGER statements, run on this node's stray database at start, before
+    /// any copy arrives. Call it before `Node::start` / `Node::join`. The table stays declared in the config
+    /// (`type = "stray"` and its parity): the config says what a table is, the application what it looks like.
+    /// Every node holds copies, so every node's application registers the same schema; a node without it keeps the
+    /// table as `id, value` (the default of a stray table without a schema). Replaces the table's `schema` in the
+    /// config, which is deprecated.
+    pub fn stray_schema(&mut self, table: &str, sql: impl Into<String>) -> Result<()> {
+        if !matches!(self.tables.get(table), Some(Table::Stray { .. })) {
+            return Err(err(format!(
+                "{table} is not a stray table here: declare it in the config ([tables] {table} = {{ type = \"stray\" }}) \
+                 and register only its schema"
+            )));
+        }
+        self.registered.insert(table.to_owned(), sql.into());
+        Ok(())
+    }
+    /// Where the schema of a stray table comes from: the application's (`stray_schema`), the config's (deprecated),
+    /// or none (`id, value`).
+    pub fn schema_source(&self, table: &str) -> Option<SchemaSource> {
+        match self.tables.get(table) {
+            Some(Table::Stray { schema, .. }) => Some(if self.registered.contains_key(table) {
+                SchemaSource::Application
+            } else if schema.is_some() {
+                SchemaSource::Config
+            } else {
+                SchemaSource::None
+            }),
+            _ => None,
+        }
+    }
+    /// The stray tables as a node opens them: the application's schema where it registered one. Says (in the log)
+    /// where a schema in the config is still used, and where the application's replaces a different one.
+    pub(crate) fn effective_tables(&self) -> BTreeMap<String, Table> {
+        let mut tables = self.tables.clone();
+        for (name, table) in &mut tables {
+            let Table::Stray { schema, .. } = table else {
+                continue;
+            };
+            let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            match (self.registered.get(name), schema.as_deref()) {
+                (Some(app), Some(old)) if words(app) != words(old) => tracing::warn!(
+                    table = %name,
+                    "tables.{name}.schema in the config differs from the schema the application registers: the \
+                     application's is used; remove the config's"
+                ),
+                (None, Some(_)) => tracing::warn!(
+                    table = %name,
+                    "tables.{name}.schema in the config is deprecated: the application registers it \
+                     (Config::stray_schema)"
+                ),
+                _ => {}
+            }
+            if let Some(app) = self.registered.get(name) {
+                *schema = Some(app.clone());
+            }
+        }
+        tables
+    }
     /// The settings `redundancy` derives (`voters`, the parity of stray tables without one), checked against the
     /// overrides; then `validate`. Without `redundancy`, a config that sets `voters` reads as before.
     pub(crate) fn resolve(&mut self) -> Result<()> {
@@ -192,7 +331,12 @@ impl Config {
         if c.redundancy == Some(0) {
             return Err(err("cluster.redundancy is at least 1"));
         }
+        // Redundancy promised (set, or the default without voters): parity below it is refused.
         let derived = c.voters == 0 || c.redundancy.is_some();
+        // A config that lists only its exceptions (`[tables] default`) is of this version: its stray tables without
+        // parity always take the derived one (from `voters` when `redundancy` is not set), never every node by
+        // accident. Without `default`, `voters` alone reads as before.
+        let fill = derived || self.table_default.is_some();
         let n = c
             .redundancy
             .unwrap_or(if c.voters == 0 { 3 } else { c.voters });
@@ -207,7 +351,7 @@ impl Config {
                 c.voters
             )));
         }
-        if derived {
+        if fill {
             let copies = Self::copies(n);
             for (name, table) in &mut self.tables {
                 if let Table::Stray { parity, .. } = table {
@@ -220,8 +364,9 @@ impl Config {
                             })
                         }
                         Some(p)
-                            if p.nodes.is_some_and(|x| x < copies)
-                                || p.zones.is_some_and(|z| z < copies) =>
+                            if derived
+                                && (p.nodes.is_some_and(|x| x < copies)
+                                    || p.zones.is_some_and(|z| z < copies)) =>
                         {
                             return Err(err(format!(
                                 "tables.{name}.parity keeps fewer copies or zones than cluster.redundancy = {n} needs \
@@ -239,8 +384,12 @@ impl Config {
     pub fn copies(n: usize) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(n.saturating_sub(1) / 2 + 1).expect("at least one")
     }
+    /// What `name` is: as listed, else `[tables] default`, else local (no stray table).
     pub fn table(&self, name: &str) -> &Table {
-        self.tables.get(name).unwrap_or(&Table::Local {})
+        self.tables.get(name).unwrap_or(match self.table_default {
+            Some(TableDefault::Synced) => &Table::Synced {},
+            _ => &Table::Local {},
+        })
     }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.node.id.trim().is_empty()
@@ -441,5 +590,120 @@ fn redundancy_derives_voters_and_parity_and_refuses_what_contradicts_it() {
     ] {
         let e = with(cluster, tables).unwrap_err();
         assert!(e.to_string().contains(says), "{cluster} {tables}: {e}");
+    }
+}
+
+#[test]
+fn a_lean_config_lists_only_what_is_not_synced() {
+    let example = include_str!("../murmur.example.toml");
+    let base = &example[..example.find("[tables.").unwrap()];
+    let lean = |tables: &str| Config::from_toml(&format!("{base}\n[tables]\n{tables}"));
+    let c = lean(
+        "default = \"synced\"\nmail = { type = \"stray\", parity = { nodes = 2, zones = 2 } }\nclock = { type = \"local\" }",
+    )
+    .unwrap();
+    assert_eq!(c.table_default, Some(TableDefault::Synced));
+    assert!(matches!(c.table("account"), Table::Synced {}));
+    assert!(matches!(c.table("clock"), Table::Local {}));
+    let Table::Stray {
+        parity: Some(p), ..
+    } = c.table("mail")
+    else {
+        panic!("mail is stray")
+    };
+    assert_eq!(
+        (p.nodes.map(|n| n.get()), p.zones.map(|n| n.get())),
+        (Some(2), Some(2))
+    );
+    // Inline or as a section: the same table.
+    let s = Config::from_toml(&format!(
+        "{base}\n[tables.mail]\ntype = \"stray\"\nparity.nodes = 2\nparity.zones = 2"
+    ))
+    .unwrap();
+    assert_eq!(
+        format!("{:?}", s.table("mail")),
+        format!("{:?}", c.table("mail"))
+    );
+    // Without a default, a table not listed is what it was: no stray table, local to `table`.
+    assert_eq!(s.table_default, None);
+    assert!(matches!(s.table("account"), Table::Local {}));
+    assert!(matches!(
+        lean("default = \"local\"").unwrap().table("x"),
+        Table::Local {}
+    ));
+    // A table named default is a table; only a string there is the default.
+    // With a default, a stray table without parity takes redundancy's (here from voters = 5: 3 in 3), also
+    // where the config sets voters and no redundancy.
+    let Table::Stray {
+        parity: Some(p), ..
+    } = lean("default = \"synced\"\nmail = { type = \"stray\" }")
+        .unwrap()
+        .table("mail")
+        .clone()
+    else {
+        panic!("derived")
+    };
+    assert_eq!(
+        (p.nodes.map(|n| n.get()), p.zones.map(|n| n.get())),
+        (Some(3), Some(3))
+    );
+    let d = lean("default = { type = \"stray\" }").unwrap();
+    assert!(matches!(d.table("default"), Table::Stray { .. }));
+    assert_eq!(d.table_default, None);
+    for (tables, says) in [
+        (
+            "default = \"stray\"",
+            "tables.default is \"synced\" or \"local\"",
+        ),
+        (
+            "default = \"syncd\"",
+            "tables.default is \"synced\" or \"local\"",
+        ),
+        (
+            "mail = { type = \"stray\", store = 1 }",
+            "tables.mail: unknown field `store`",
+        ),
+        (
+            "mail = { type = \"roaming\" }",
+            "tables.mail: unknown variant `roaming`",
+        ),
+        (
+            "mail = { type = \"stray\", parity = { min_nodes = 2 } }",
+            "rename parity.min_nodes to parity.nodes",
+        ),
+    ] {
+        let e = lean(tables).unwrap_err().to_string();
+        assert!(e.contains(says), "{tables}: {e}");
+    }
+}
+
+#[test]
+fn the_application_registers_a_stray_schema_and_it_replaces_the_configs() {
+    let example = include_str!("../murmur.example.toml");
+    let mut c = Config::from_toml(example).unwrap();
+    // The example lists message (stray, with a schema), news (stray, none), account (synced), stat (local).
+    assert_eq!(c.schema_source("message"), Some(SchemaSource::Config));
+    assert_eq!(c.schema_source("news"), Some(SchemaSource::None));
+    assert_eq!(c.schema_source("account"), None);
+    let sql = "CREATE TABLE IF NOT EXISTS news(id TEXT PRIMARY KEY, title TEXT)";
+    c.stray_schema("news", sql).unwrap();
+    c.stray_schema(
+        "message",
+        "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT, at INTEGER)",
+    )
+    .unwrap();
+    assert_eq!(c.schema_source("news"), Some(SchemaSource::Application));
+    assert_eq!(c.schema_source("message"), Some(SchemaSource::Application));
+    let effective = c.effective_tables();
+    let schema = |t: &str| match &effective[t] {
+        Table::Stray { schema, .. } => schema.clone(),
+        _ => None,
+    };
+    assert_eq!(schema("news").as_deref(), Some(sql));
+    assert!(schema("message").unwrap().contains("at INTEGER"));
+    // Only a table the config declares stray: the config says what a table is.
+    for table in ["account", "stat", "unlisted"] {
+        let e = c.stray_schema(table, sql).unwrap_err().to_string();
+        assert!(e.contains("is not a stray table here"), "{table}: {e}");
     }
 }

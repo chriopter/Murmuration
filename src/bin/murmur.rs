@@ -243,6 +243,15 @@ async fn status(node: &Node) -> String {
             seats.weak_zones.join(" or ")
         ));
     }
+    match node.tables() {
+        Ok(tables) => {
+            out.push_str("\ntables:");
+            for t in tables {
+                out.push_str(&format!("\n  {}", t.line()));
+            }
+        }
+        Err(e) => out.push_str(&format!("\ntables: not read ({e})")),
+    }
     if let Some(n) = node.handover_pending().await {
         out.push_str(&format!("\nremoved; rows still to hand over: {n}"));
     }

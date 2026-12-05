@@ -38,6 +38,8 @@ mod detector;
 mod dispatch;
 #[cfg(test)]
 mod health;
+mod tables;
+pub use tables::TableReport;
 #[cfg(test)]
 mod roles;
 mod rpc;
@@ -299,7 +301,7 @@ impl Node {
         cfg.resolve()?;
         let dir = cfg.node.data_dir.clone();
         let key_path = dir.join(&cfg.node.key);
-        let tables = cfg.tables.clone();
+        let tables = cfg.effective_tables();
         let trust = crate::auth::Trust::of(&cfg)?;
         let founding = matches!(mode, Launch::Found);
         let (identity, store, mut target, (repair_queue, fresh_queue, repair_reader), checkpoints) =
@@ -798,6 +800,7 @@ impl Node {
                 return Err(error);
             }
         }
+        n.log_tables();
         Ok(n)
     }
 
@@ -1784,7 +1787,7 @@ impl Node {
             let live = self.live_members();
             let mut changed = std::mem::take(&mut self.0.links.seen.lock().unwrap().changed);
             let full = crate::stray::now().saturating_sub(last_full)
-                >= FULL_REPAIR_INTERVAL.as_secs() as i64;
+                >= self.full_repair_interval().as_secs() as i64;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2349,6 +2352,13 @@ impl Node {
             }
         }
         Ok(())
+    }
+    fn full_repair_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(every) = self.0.cfg.full_repair_every {
+            return every;
+        }
+        FULL_REPAIR_INTERVAL
     }
     async fn queue_repairs(
         &self,
@@ -5422,8 +5432,12 @@ async fn wan_cluster_configured(
     names: &[&str],
     tables: &str,
 ) -> (tempfile::TempDir, Node, Vec<Node>) {
+    wan_cluster_of(names, test_config(tables)).await
+}
+// As `wan_cluster_configured`, from a config made beforehand (a schema registered, say).
+#[cfg(test)]
+async fn wan_cluster_of(names: &[&str], mut cfg: Config) -> (tempfile::TempDir, Node, Vec<Node>) {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = test_config(tables);
     cfg.node.listen = "127.0.0.1:0".parse().unwrap();
     cfg.node.data_dir = dir.path().join("leader");
     cfg.cluster.voters = 3;
@@ -10347,6 +10361,124 @@ async fn a_follower_that_receives_no_entries_says_how_far_behind_it_is() {
         .entry_delay_ms
         .store(0, Relaxed);
     for n in followers.iter().chain([&leader]) {
+        n.stop().await.unwrap();
+    }
+}
+
+// A table's parity changed in the config and rolled out node by node (each node restarted with the new config, as
+// an operator does). Writes go on throughout, and every row keeps at least one copy. A node that still runs the old
+// parity is no holder of a row's new copy and lets go of one it receives, so rows reach the new parity at the full
+// sweep after the rollout: hourly, here every 20 s. Lowered, the extra copies go the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_parity_change_rolled_out_node_by_node_reaches_every_row_at_the_next_full_sweep() {
+    const EVERY: Duration = Duration::from_secs(20);
+    let schema = "CREATE TABLE IF NOT EXISTS mail(id TEXT PRIMARY KEY, body TEXT)";
+    let lean = |n: usize| {
+        let example = include_str!("../murmur.example.toml");
+        let mut c = Config::from_toml(&format!(
+            "{}\n[tables]\nmail = {{ type = \"stray\", parity = {{ nodes = {n} }} }}",
+            &example[..example.find("[tables.").unwrap()]
+        ))
+        .unwrap();
+        c.stray_schema("mail", schema).unwrap();
+        c
+    };
+    let mut cfg = test_config("");
+    cfg.tables = lean(2).tables;
+    cfg.stray_schema("mail", schema).unwrap();
+    cfg.full_repair_every = Some(EVERY);
+    let (_dir, leader, followers) = wan_cluster_of(&["b", "c", "d"], cfg).await;
+    let mut nodes: Vec<Node> = std::iter::once(leader).chain(followers).collect();
+    let write = |node: Node, from: usize, to: usize| async move {
+        for i in from..to {
+            node.put_stray(
+                "mail",
+                crate::Row {
+                    id: format!("m{i}"),
+                    value: "{\"body\":\"x\"}".into(),
+                    blob: None,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+    };
+    // Copies of each row over all nodes.
+    let each = |nodes: &[Node], rows: usize| {
+        let mut count = vec![0; rows];
+        for n in nodes {
+            let db = n.connection().unwrap();
+            let mut stmt = db
+                .prepare("SELECT CAST(substr(id, 2) AS INTEGER) FROM stray.mail")
+                .unwrap();
+            for i in stmt.query_map([], |r| r.get::<_, i64>(0)).unwrap() {
+                count[i.unwrap() as usize] += 1;
+            }
+        }
+        count
+    };
+    // (fewest, most) copies of rows `from..to`.
+    let span = |count: &[usize], from: usize, to: usize| {
+        let rows = &count[from..to];
+        (*rows.iter().min().unwrap(), *rows.iter().max().unwrap())
+    };
+    let copies = |nodes: &[Node], rows: usize| span(&each(nodes, rows), 0, rows);
+    let settle = |nodes: Vec<Node>,
+                  rows: usize,
+                  want: usize,
+                  within: Duration,
+                  what: &'static str| async move {
+        let started = Instant::now();
+        let mut last = (0, 0);
+        let reached = timeout(within, async {
+            loop {
+                last = copies(&nodes, rows);
+                if last == (want, want) {
+                    return;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        eprintln!("{what}: copies {last:?} after {:?}", started.elapsed());
+        assert!(reached.is_ok(), "{what}: copies {last:?}, not {want} each");
+        nodes
+    };
+    let mut written = 40;
+    write(nodes[1].clone(), 0, written).await;
+    nodes = settle(nodes, written, 2, Duration::from_secs(30), "parity 2").await;
+    for (n, old, what) in [(3, 2, "raised to 3"), (2, 3, "lowered to 2")] {
+        let before = written;
+        let mut fewest = usize::MAX;
+        for i in 0..nodes.len() {
+            let node = nodes[i].clone();
+            let mut c = node.0.cfg.clone();
+            c.node.listen = node.0.peer.addr;
+            c.tables = lean(n).tables;
+            node.stop().await.unwrap();
+            nodes[i] = Node::start(c).await.unwrap();
+            // Mid-rollout: written on a node with the new parity and on one with the old.
+            let other = nodes[(i + 1) % nodes.len()].clone();
+            write(nodes[i].clone(), written, written + 5).await;
+            write(other, written + 5, written + 10).await;
+            written += 10;
+            fewest = fewest.min(span(&each(&nodes, written), 0, before).0);
+        }
+        // The rows from before keep what the old parity gave them throughout.
+        eprintln!("{what}: rows from before, fewest copies during the rollout {fewest}");
+        assert!(
+            fewest >= old.min(n),
+            "{what}: a row from before fell to {fewest} copies"
+        );
+        // The rows written during the rollout, a few seconds after its end.
+        sleep(Duration::from_secs(3)).await;
+        let during = span(&each(&nodes, written), before, written);
+        eprintln!("{what}: rows written during the rollout, 3 s after: copies {during:?}");
+        assert!(during.0 >= 1);
+        nodes = settle(nodes, written, n, 3 * EVERY + Duration::from_secs(30), what).await;
+    }
+    for n in &nodes {
         n.stop().await.unwrap();
     }
 }
