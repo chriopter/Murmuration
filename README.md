@@ -125,7 +125,7 @@ type = "synced"
 
 [tables.message]                    # stray: instant local write, copies follow
 type   = "stray"
-schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"
+schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)"  # deprecated: the app registers it
 parity.nodes = 3                    # at least 3 copies
 parity.share = 0.3                  # or 30 % of all nodes; the higher wins
 parity.zones = 2                    # in at least 2 zones
@@ -137,6 +137,21 @@ type = "stray"
 type = "local"
 ```
 
+Or only what is not synced, one line each; the stray schemas come from the app (`Config::stray_schema`):
+
+```toml
+[cluster]
+# ...
+redundancy = 3                      # voters 3; stray tables without parity: 2 copies in 2 zones
+
+[tables]
+default = "synced"                  # a table not listed is synced
+message = { type = "stray" }        # 2 copies in 2 zones, from redundancy
+upload  = { type = "stray", parity = { nodes = 3, zones = 3 } }
+news    = { type = "stray", parity = { share = 1.0 } }
+stat    = { type = "local" }
+```
+
 </details>
 
 
@@ -144,7 +159,8 @@ type = "local"
 <summary><b>Use it from Rust</b></summary>
 
 ```rust
-let cfg = murmur::Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
+let mut cfg = murmur::Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
+cfg.stray_schema("message", "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, body TEXT)")?;
 let node = murmur::Node::found(cfg).await?; // First node of a new mesh
 
 node.execute_synced("INSERT INTO account(name) VALUES (?1)", &[murmur::Value::Text("alice".into())]).await?;
@@ -171,7 +187,7 @@ murmur leave           # leaving the mesh for good: hands over leadership and it
 murmur members         # id, generation, name, zone, live, retired, role, voter, markers of every member
 murmur grant fra-9.auth # a member's role and markers, from an authorization without --via (murmur authorize ... --role learner)
 murmur remove <id> <generation>  # retire a dead node: that admission of it only
-murmur status          # members, this node, serving: yes/no (why), the seats and whether they survive the loss of any one zone, and "safe to upgrade: yes/no" with the reasons
+murmur status          # members, this node, serving: yes/no (why), the seats and whether they survive the loss of any one zone, every table (what it is, why, where it lives, what does not fit), and "safe to upgrade: yes/no" with the reasons
 ```
 
 </details>
@@ -297,7 +313,16 @@ A `UNIQUE` conflict fails the write on every node the same way, so the name goes
 
 #### Stray: fast, placed by parity
 
-A stray row has an `id`, its columns as a JSON object in `value`, and optionally a file. With a `schema` in the config, the columns land in a real SQL table you can query.
+A stray row has an `id`, its columns as a JSON object in `value`, and optionally a file. With a schema, the columns land in a real SQL table you can query. The app registers it before the node starts, on every node (each holds copies), as it creates its synced tables; the config only says the table is stray and its parity:
+
+```rust
+let mut cfg = Config::from_toml(&std::fs::read_to_string("murmur.toml")?)?;
+cfg.stray_schema("message", "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, to_user TEXT, body TEXT);
+                             CREATE INDEX IF NOT EXISTS message_to ON message(to_user)")?;
+let node = Node::start(cfg).await?;
+```
+
+`schema = "..."` in the config still works and is deprecated; a schema the app registers replaces it.
 
 ```rust
 node.put_stray("message", Row {
@@ -381,6 +406,7 @@ node.leader();        // current leader, if any
 node.read_barrier().await?; // every synced write confirmed before is visible to local reads now
 node.members();       // every node: id, name, zone, live, generation, retired (a leave or remove not ended), role, voter, markers
 node.apply_grant(&authorization).await?; // a member's role and markers, from an operator authorization issued later
+node.tables()?;       // every table: synced, stray or local, as listed, by default or as found; where it lives; what does not fit
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 ```
