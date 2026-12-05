@@ -35,6 +35,10 @@ A messenger in three locations, sender on Frankfurt:
 - ➕ **Nodes:** `authorize` / `join`, `leave` / `remove`; joins signed by an operator key, with a role (`learner`: never a voter)
 - 🩹 **Self-healing:** new leader in seconds, copies rebuilt, nodes catch up
 - ⚙️ **One TOML config:** [murmur.example.toml](murmur.example.toml)
+- 🛡️ **Redundancy:** one number, `redundancy = 3`: three voters spread over zones, and stray tables without their own
+  parity keep 2 copies in 2 zones; `murmur status` says whether the seats survive the loss of any one zone
+- 🚦 **Serving:** `Node::serving()` tells health checks whether a node should take clients (a leader is heard, the node
+  has caught up), so a node cut off from its leader drops out of rotation and comes back on its own
 
 📖 **Docs:** [guide](#guide) (run a mesh, use it from Rust, pick a mode) · [SPEC.md](SPEC.md) (guarantees)
 
@@ -62,6 +66,11 @@ Built on ★ [openraft](https://github.com/databendlabs/openraft) (leader), ★ 
 
 Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`. Data and generators: [dev/bench](dev/bench).
 
+**10 million messages** on 16 Hetzner nodes, with three `kill -9` (one of them the leader): **0 lost**, 0 received twice, 0 to the wrong recipient. Scaling is **not linear**: 3.5 times the rows on 4 times the nodes.
+
+<details>
+<summary><b>The 10-million run in detail</b></summary>
+
 **10 million messages** on 16 Hetzner nodes (2 vCPU, six places, Murmur 6699dd1), 3,533 per second for 50 minutes, with three `kill -9`, one of them the leader:
 
 | | |
@@ -75,18 +84,20 @@ Plain SQLite uses the same rows, WAL and `synchronous=NORMAL`. Data and generato
 
 A run of one million with a lossy link (5 to 8 % lost between Hillsboro and Singapore) also lost nothing, but its worst p99 was 6.7 s. Scaling is **not linear**: 3.5 times the rows on 4 times the nodes. Not tested here: network splits, lost disks and removing nodes under load.
 
-## Setup and configuration
+</details>
+
+
+## Setup
 
 Murmur is a Rust library; your app runs the node in its own process.
 
 1. **Add:** `murmur = { git = "https://github.com/chriopter/murmur" }` in `Cargo.toml`
-2. **Configure:** one `murmur.toml` per server, see below
-3. **Start:** Use `murmur::Node::found(cfg)` for the first node (`murmur start --new-mesh` in the CLI). Use `Node::join(cfg, &authorization)` to add a server and `Node::start(cfg)` to restart one.
-4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`; `murmur leave` when a server leaves the mesh for good, `murmur remove <id> <generation>` for a dead node (`murmur members` lists both). To restart a node, stop its process and `murmur start` it
+2. **Configure:** one `murmur.toml` per server; only `[node]` differs ([example](murmur.example.toml)). `redundancy = 3` survives the loss of one node or zone
+3. **Start:** `murmur::Node::found(cfg)` on the first server (`murmur start --new-mesh`), `Node::start(cfg)` to restart one
+4. **Grow:** `murmur node-key new` on the new server, `murmur authorize` with the operator key, `murmur join <file>`
 
-**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key. Roles and markers (`--role`, `--marker`, 0.2) changed the authorization, the member list and the log again; 0.2 reads a data dir of 0.1 as it is, so a mesh of 0.1 is updated in place: stop every node, start every node on 0.2 (Operations, One version).
-
-### murmur.toml
+<details>
+<summary><b>murmur.toml: every option</b></summary>
 
 Every option, with the four tables from the example:
 
@@ -126,6 +137,9 @@ type = "stray"
 type = "local"
 ```
 
+</details>
+
+
 <details>
 <summary><b>Use it from Rust</b></summary>
 
@@ -142,6 +156,7 @@ node.put_stray("message", murmur::Row {
 ```
 
 </details>
+
 
 <details>
 <summary><b>The murmur binary</b></summary>
@@ -161,13 +176,21 @@ murmur status          # members, this node, serving: yes/no (why), the seats an
 
 </details>
 
-More: the [guide](#guide) below (all calls, files, queries, events) · [SPEC.md](SPEC.md) (guarantees).
+
+<details>
+<summary><b>Upgrading from an earlier version</b></summary>
+
+**Breaking:** this version uses ML-DSA-87 keys and operator authorizations instead of Ed25519 keys and invites. It reads no data dir, key or invite of an earlier version: set up an existing mesh anew, every node with an empty data dir and a new key. Roles and markers (`--role`, `--marker`, 0.2) changed the authorization, the member list and the log again; 0.2 reads a data dir of 0.1 as it is, so a mesh of 0.1 is updated in place: stop every node, start every node on 0.2 (Operations, One version).
+
+</details>
+
 
 ## Guide
 
 How to run a mesh and use it from Rust. What each call guarantees is in [SPEC.md](SPEC.md).
 
-### 1. Run a mesh
+<details>
+<summary><b>1. Run a mesh</b></summary>
 
 #### Install
 
@@ -184,32 +207,7 @@ murmur = { git = "https://github.com/chriopter/murmur" }
 
 #### Configure
 
-One `murmur.toml` per node; only `[node]` differs between nodes. The binary reads `murmur.toml` from the working directory, or the file named in `MURMUR_CONFIG`. Full example: [murmur.example.toml](murmur.example.toml).
-
-```toml
-[node]
-id       = "fra-1"            # unique name in the mesh
-zone     = "eu"               # where it stands
-listen   = "0.0.0.0:7400"     # the one sync port
-data_dir = "/var/lib/murmur"  # SQLite files and the Raft log
-key      = "node.key"         # murmur node-key new; the founder's is made on its first start
-
-[cluster]
-mesh          = "example"     # the mesh's name; join authorizations name it
-operator_keys = ["<64 hex>"]  # SHA-256 of each operator public key (murmur operator-key public)
-voters = 5
-seeds  = ["fra-1.example.net:7400"]
-
-[tables.account]
-type = "synced"
-
-[tables.message]
-type   = "stray"
-schema = "CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, to_user TEXT, body TEXT)"
-parity.nodes = 2         # at least 2 copies
-parity.share = 0.3       # or 30 % of all nodes; the higher wins
-parity.zones = 2         # in at least 2 zones
-```
+One `murmur.toml` per node; only `[node]` differs between nodes. The binary reads `murmur.toml` from the working directory, or the file named in `MURMUR_CONFIG`. Full example: [murmur.example.toml](murmur.example.toml). Every option: [murmur.toml](#setup) above.
 
 #### Start, grow, shrink
 
@@ -253,7 +251,11 @@ Do not restore a data dir from a backup or snapshot: once the members have heard
 
 All SQLite files run in WAL mode. They can be opened read-only with `sqlite3` for debugging.
 
-### 2. Use it from Rust
+</details>
+
+
+<details>
+<summary><b>2. Use it from Rust</b></summary>
 
 #### Start a node
 
@@ -383,7 +385,11 @@ node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
 ```
 
-### 3. Choosing a mode
+</details>
+
+
+<details>
+<summary><b>3. Choosing a mode</b></summary>
 
 | Data | Mode | Why |
 |---|---|---|
@@ -393,6 +399,9 @@ node.fault();         // Some(PermissionDenied) once it stopped on its own: an o
 | counters, rate limits, caches | local | only this node cares |
 
 Rule of thumb: if a row changes after it is written, it is synced. If it is written once and there are many, it is stray.
+
+</details>
+
 
 ## Under the hood
 
@@ -486,7 +495,8 @@ Operational rules:
 
 </details>
 
-## Pilot operating rules
+<details>
+<summary><b>Pilot operating rules</b></summary>
 
 The full list, with the reasons, is in SPEC (Pilot operating rules).
 
@@ -503,6 +513,9 @@ The full list, with the reasons, is in SPEC (Pilot operating rules).
 - During an election (about 6 s) local reads keep working, synced writes fail with a retryable error, and `read_barrier` fails after 5 s.
 - Limits (SPEC): up to about 100 nodes, clock skew well under 25 h, and lost or restored disks never return.
 
+</details>
+
+
 ## Development
 
 <details>
@@ -516,6 +529,9 @@ Redraw: `python3 -I dev/loc-chart.py`
 
 </details>
 
+<details>
+<summary><b>Checks and updates</b></summary>
+
 **Checks and updates:** CI (`.github/workflows/test.yml`) runs clippy with `-D warnings` and the tests on every push
 and pull request. Dependabot (`.github/dependabot.yml`) opens update PRs weekly: one for the minor and patch releases
 of the crates, one for the GitHub Actions, and one per major release. Merge them with **Squash and merge** (main
@@ -527,6 +543,9 @@ requires signed commits and a linear history; GitHub signs the squash). Oy follo
 | GitHub Actions (major tags) | `.github/workflows/test.yml` | Dependabot `github-actions` |
 
 Not pinned: Rust (the runner's stable) and protoc (apt on the runner).
+
+</details>
+
 
 **Later:**
 - 👑 **Preferred leader:** `preferred_leader = "fra-1"`; leadership returns to that node while it is live, so one fast server takes the synced writes
