@@ -21,6 +21,7 @@ pub use config::{
     ClusterConfig, Config, NodeConfig, Parity, Peer, Role, SchemaSource, Table, TableDefault,
     check_markers,
 };
+pub use mesh::WIRE_VERSION;
 pub use node::{
     Member, Node, SERVING_BEHIND, STALE_AFTER, SeatMap, Serving, StrayQueryResult, SyncProgress,
     TableReport,
