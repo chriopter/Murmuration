@@ -409,6 +409,7 @@ node.apply_grant(&authorization).await?; // a member's role and markers, from an
 node.tables()?;       // every table: synced, stray or local, as listed, by default or as found; where it lives; what does not fit
 node.leave().await?;  // hand over and stop
 node.fault();         // Some(PermissionDenied) once it stopped on its own: an older copy, or removed and handed over
+murmur::WIRE_VERSION; // what nodes say to each other: builds of the same wire version run together, node by node
 ```
 
 </details>

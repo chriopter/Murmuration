@@ -270,7 +270,9 @@ pub(crate) const ANSWERED: &str = "answered";
 /// that names another or none (Murmur 0.1 named none): records whose layout changed would be read wrong, not refused.
 /// A mesh switches versions all at once (all its nodes stopped, then started on the new one).
 pub(crate) const WIRE: &str = "murmur-wire";
-pub(crate) const WIRE_VERSION: &str = "2";
+/// The version of what nodes say to each other. Nodes of the same wire version run together in one mesh (a mesh
+/// takes a new Murmur node by node); another wire version is refused by every node (a mesh changes it all at once).
+pub const WIRE_VERSION: &str = "2";
 pub(crate) fn same_wire(headers: &tonic::metadata::MetadataMap) -> bool {
     headers
         .get(WIRE)
