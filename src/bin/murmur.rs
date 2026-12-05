@@ -17,6 +17,14 @@ async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     // Commands of the operator's machine: no node config needed.
     match args.first().map(String::as_str) {
+        Some("--version" | "version") => {
+            println!(
+                "murmur {} wire {}",
+                env!("CARGO_PKG_VERSION"),
+                murmur::WIRE_VERSION
+            );
+            return Ok(());
+        }
         Some("operator-key") => return operator_key(&args[1..]),
         Some("authorize") => return authorize(&args[1..]).await,
         _ => {}

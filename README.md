@@ -562,12 +562,18 @@ Redraw: `python3 -I dev/loc-chart.py`
 **Checks and updates:** CI (`.github/workflows/test.yml`) runs clippy with `-D warnings` and the tests on every push
 and pull request. Dependabot (`.github/dependabot.yml`) opens update PRs weekly: one for the minor and patch releases
 of the crates, one for the GitHub Actions, and one per major release. Merge them with **Squash and merge** (main
-requires signed commits and a linear history; GitHub signs the squash). Oy follows Murmur's main by its own workflow.
+requires signed commits and a linear history; GitHub signs the squash).
+
+**Releases:** a signed tag `vX.Y.Z` on main, the version in `Cargo.toml` the same, is a release:
+`.github/workflows/release.yml` builds the `murmur` command (static musl, x86_64 and aarch64), the source tarball,
+`VERSION` and `SHA256SUMS`, and publishes them with notes (the commits since the tag before). Use a release with
+`tag = "vX.Y.Z"` in Cargo.toml; Oy follows the newest tag by its own workflow, a pull request that merges itself once
+its tests pass. `murmur --version` names the version and the wire version.
 
 | Pin | Where | Watched by |
 |---|---|---|
 | crates.io crates | `Cargo.toml`, `Cargo.lock` | Dependabot `cargo` |
-| GitHub Actions (major tags) | `.github/workflows/test.yml` | Dependabot `github-actions` |
+| GitHub Actions (major tags; by commit in `release.yml`) | `.github/workflows/` | Dependabot `github-actions` |
 
 Not pinned: Rust (the runner's stable) and protoc (apt on the runner).
 
